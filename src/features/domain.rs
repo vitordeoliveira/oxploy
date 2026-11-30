@@ -375,13 +375,18 @@ pub async fn resolve(host: &str) -> Resolution {
         return Resolution::Here;
     }
     let lookup = tokio::time::timeout(LOOKUP_TIMEOUT, tokio::net::lookup_host((host, 80))).await;
-    let mut found: Vec<IpAddr> = match lookup {
+    let found: Vec<IpAddr> = match lookup {
         Ok(Ok(addresses)) => addresses.map(|address| address.ip()).collect(),
         _ => return Resolution::Nowhere,
     };
+    resolution_of(found, &machine_addresses())
+}
+
+/// Where a name points, from the addresses it has and those that count as here.
+pub fn resolution_of(mut found: Vec<IpAddr>, here: &[IpAddr]) -> Resolution {
     found.sort();
     found.dedup();
-    let here: HashSet<IpAddr> = machine_addresses().into_iter().collect();
+    let here: HashSet<&IpAddr> = here.iter().collect();
     if found.is_empty() {
         Resolution::Nowhere
     } else if found.iter().any(|address| here.contains(address)) {
@@ -548,6 +553,20 @@ mod tests {
         for address in ["203.0.113.7", "104.28.0.1", "172.72.0.1", "2606:4701::1"] {
             assert!(!is_cloudflare(&address.parse().unwrap()), "{address}");
         }
+    }
+
+    #[test]
+    fn a_name_points_here_when_one_of_its_addresses_is_here() {
+        let here: IpAddr = "203.0.114.7".parse().unwrap();
+        let elsewhere: IpAddr = "198.51.100.9".parse().unwrap();
+        let cloudflare: IpAddr = "104.21.66.153".parse().unwrap();
+        assert_eq!(resolution_of(vec![elsewhere, here], &[here]), Resolution::Here);
+        assert_eq!(resolution_of(vec![cloudflare], &[here]), Resolution::Cloudflare);
+        assert_eq!(
+            resolution_of(vec![elsewhere, elsewhere], &[here]),
+            Resolution::Elsewhere(vec![elsewhere])
+        );
+        assert_eq!(resolution_of(Vec::new(), &[here]), Resolution::Nowhere);
     }
 
     fn stored(id: u64, host: &str) -> Domain {

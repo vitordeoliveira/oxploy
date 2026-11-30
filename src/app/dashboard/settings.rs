@@ -393,7 +393,7 @@ async fn mail_dns(cx: &Cx) -> Result<impl View> {
     let address = mail_server::address(&Caddy::get(cx).ports().public_ips);
     let found = match (&mail, address) {
         (Some(mail), Some(address)) if connected(cx) => Some(tokio::join!(
-            domain::resolve(&mail.host),
+            mail_server::a_record(&mail.host, address),
             mail_server::reverse(address, &mail.host),
             mail_server::port_25_open(),
         )),
@@ -422,7 +422,7 @@ async fn mail_dns(cx: &Cx) -> Result<impl View> {
                 </div>
                 check_line(check: &port)
                 field_description(
-                    "For now oxploy only checks these records. Receiving and sending email come next, for the domains each project adds."
+                    "oxploy asks the DNS servers in charge of each name, so a change shows here once they have it. Other mail servers may keep seeing the old value for a while. For now oxploy only checks these records: receiving and sending email come next, for the domains each project adds."
                 )
             } else {
                 <p class="flex items-start gap-2 rounded-lg bg-muted px-4 py-3 text-sm">

@@ -5,17 +5,24 @@
 //! Every domain's MX record points to that one hostname, because an address has a single
 //! PTR record: the name its reverse DNS gives, which receiving servers compare with the
 //! name the sending server greets them with.
+//!
+//! The records are checked at the DNS servers in charge of each name, not through this
+//! server's resolver. A resolver keeps an answer for as long as its TTL says, a day for
+//! many PTR records, and keeps "no such name" too, for half an hour at Cloudflare: asked
+//! before a record was made, it would go on saying it is missing.
 
 use std::net::{IpAddr, Ipv4Addr};
 use std::time::Duration;
 
 use hickory_resolver::TokioResolver;
-use hickory_resolver::proto::rr::RData;
+use hickory_resolver::config::{NameServerConfig, ResolverConfig};
+use hickory_resolver::net::runtime::TokioRuntimeProvider;
+use hickory_resolver::proto::rr::{Name, RData, RecordType};
 use tokio::net::TcpStream;
 use toasty::Db;
 use topcoat::{Result, context::Cx};
 
-use super::domain;
+use super::domain::{self, Resolution};
 use super::project::now;
 use crate::db::db;
 
@@ -79,6 +86,22 @@ pub fn address(public_ips: &[IpAddr]) -> Option<Ipv4Addr> {
     domain::generated_address(public_ips)
 }
 
+/// Looks up the A records of `host` and compares them with this server's `address`.
+pub async fn a_record(host: &str, address: Ipv4Addr) -> Resolution {
+    let Ok(name) = Name::from_ascii(format!("{host}.")) else {
+        return Resolution::Nowhere;
+    };
+    let found = lookup(name, RecordType::A)
+        .await
+        .into_iter()
+        .filter_map(|data| match data {
+            RData::A(a) => Some(IpAddr::V4(a.0)),
+            _ => None,
+        })
+        .collect();
+    domain::resolution_of(found, &[IpAddr::V4(address)])
+}
+
 /// Where the PTR record of the server's address points.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Reverse {
@@ -107,15 +130,81 @@ fn reverse_of(found: Option<&str>, host: &str) -> Reverse {
 /// The name the reverse DNS of `address` gives. `None` when it gives none, or the
 /// lookup fails or takes too long.
 async fn reverse_name(address: Ipv4Addr) -> Option<String> {
-    let resolver = TokioResolver::builder_tokio().ok()?.build().ok()?;
-    let lookup = tokio::time::timeout(CHECK_TIMEOUT, resolver.reverse_lookup(IpAddr::V4(address)))
+    lookup(Name::from(IpAddr::V4(address)), RecordType::PTR)
         .await
-        .ok()?
-        .ok()?;
-    lookup.answers().iter().find_map(|record| match &record.data {
-        RData::PTR(ptr) => Some(ptr.0.to_ascii()),
-        _ => None,
-    })
+        .into_iter()
+        .find_map(|data| match data {
+            RData::PTR(ptr) => Some(ptr.0.to_ascii()),
+            _ => None,
+        })
+}
+
+/// The records of type `kind` at `name`, asked of the DNS servers in charge of it, so
+/// the answer is what they hold now. When those cannot be found or reached, this
+/// server's own resolver answers instead. Empty when the name has none, or neither
+/// answers in time.
+async fn lookup(name: Name, kind: RecordType) -> Vec<RData> {
+    let Some(system) = TokioResolver::builder_tokio().ok().and_then(|builder| builder.build().ok()) else {
+        return Vec::new();
+    };
+    let servers = servers_in_charge(&system, &name).await;
+    if let Some(authoritative) = resolver_asking(&servers) {
+        match tokio::time::timeout(CHECK_TIMEOUT, authoritative.lookup(name.clone(), kind)).await {
+            Ok(Ok(found)) => return records(found.answers()),
+            Ok(Err(error)) if error.is_no_records_found() => return Vec::new(),
+            _ => {}
+        }
+    }
+    match tokio::time::timeout(CHECK_TIMEOUT, system.lookup(name, kind)).await {
+        Ok(Ok(found)) => records(found.answers()),
+        _ => Vec::new(),
+    }
+}
+
+/// The IPv4 addresses of the DNS servers in charge of the zone `name` is in: those of
+/// the closest name with NS records, from `name` itself up to the domain under the top
+/// level. They are looked up through `system`, since a zone's servers rarely change.
+/// The server reaches the internet over IPv4 only, so their IPv6 addresses are left out.
+async fn servers_in_charge(system: &TokioResolver, name: &Name) -> Vec<IpAddr> {
+    let mut zone = name.clone();
+    while zone.num_labels() >= 2 {
+        if let Ok(Ok(found)) = tokio::time::timeout(CHECK_TIMEOUT, system.ns_lookup(zone.clone())).await {
+            let mut addresses = Vec::new();
+            for data in records(found.answers()) {
+                let RData::NS(server) = data else { continue };
+                if let Ok(Ok(found)) = tokio::time::timeout(CHECK_TIMEOUT, system.ipv4_lookup(server.0)).await {
+                    addresses.extend(records(found.answers()).into_iter().filter_map(|data| match data {
+                        RData::A(a) => Some(IpAddr::V4(a.0)),
+                        _ => None,
+                    }));
+                }
+            }
+            if !addresses.is_empty() {
+                return addresses;
+            }
+        }
+        zone = zone.base_name();
+    }
+    Vec::new()
+}
+
+/// A resolver that asks only `servers`, and only for what they hold themselves.
+/// `None` when there are none.
+fn resolver_asking(servers: &[IpAddr]) -> Option<TokioResolver> {
+    if servers.is_empty() {
+        return None;
+    }
+    let config = ResolverConfig::from_name_servers(
+        servers.iter().map(|server| NameServerConfig::udp_and_tcp(*server)).collect(),
+    );
+    let mut builder = TokioResolver::builder_with_config(config, TokioRuntimeProvider::default());
+    builder.options_mut().recursion_desired = false;
+    builder.build().ok()
+}
+
+/// The data of DNS records.
+fn records(answers: &[hickory_resolver::proto::rr::Record]) -> Vec<RData> {
+    answers.iter().map(|record| record.data.clone()).collect()
 }
 
 /// A DNS name in lowercase and without the dot that ends a fully qualified one.
@@ -152,6 +241,20 @@ mod tests {
     #[ignore = "needs the internet"]
     async fn the_ptr_record_of_an_address_is_looked_up() {
         assert_eq!(reverse(Ipv4Addr::new(8, 8, 8, 8), "dns.google").await, Reverse::Host);
+    }
+
+    #[tokio::test]
+    #[ignore = "needs the internet"]
+    async fn the_a_record_of_a_host_is_looked_up() {
+        assert_eq!(a_record("dns.google", Ipv4Addr::new(8, 8, 8, 8)).await, Resolution::Here);
+        assert!(matches!(
+            a_record("dns.google", Ipv4Addr::new(203, 0, 113, 7)).await,
+            Resolution::Elsewhere(_)
+        ));
+        assert_eq!(
+            a_record("no-such-name.oxploy.invalid", Ipv4Addr::new(8, 8, 8, 8)).await,
+            Resolution::Nowhere
+        );
     }
 
     #[test]
