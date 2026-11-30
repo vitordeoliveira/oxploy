@@ -11,6 +11,7 @@ pub mod deploy;
 pub mod deployment;
 pub mod docker;
 pub mod domain;
+pub mod email_server;
 pub mod environment;
 pub mod github;
 pub mod machine;

@@ -440,7 +440,7 @@ async fn latest_release() -> Result<Release, String> {
 }
 
 /// Downloads `url` into the file at `to`.
-fn download(url: &str, to: &Path) -> Result<(), String> {
+pub(super) fn download(url: &str, to: &Path) -> Result<(), String> {
     let mut response = DOWNLOADS
         .get(url)
         .call()
@@ -468,7 +468,7 @@ fn checksum_at(url: &str) -> Result<String, String> {
 
 /// Runs `binary --version`, which also proves that it runs on this machine, and returns
 /// what it printed.
-fn version_of(binary: &Path) -> Result<String, String> {
+pub(super) fn version_of(binary: &Path) -> Result<String, String> {
     let mut child = Command::new(binary)
         .arg("--version")
         // Away from the panel's database and folders, should it not know the flag.

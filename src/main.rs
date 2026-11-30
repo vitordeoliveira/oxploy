@@ -59,6 +59,8 @@ async fn run() {
     let setup_code = features::setup_code::SetupCode::start(&db, &open_at)
         .await
         .unwrap();
+    // Takes back or starts Stalwart, while the super admin has the email server on.
+    let stalwart = features::email_server::Stalwart::start(db.clone());
     // Looks for a newer release, which the super admin can install from the panel.
     let updater = features::update::Updater::start();
     // Tells oxploy.com once a day that this server runs, unless it is turned off.
@@ -72,6 +74,7 @@ async fn run() {
             .app_context(caddy)
             .app_context(setup_code)
             .app_context(updater)
+            .app_context(stalwart)
             .build(),
     )
     .await

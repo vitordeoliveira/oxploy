@@ -1,6 +1,6 @@
 //! Settings of the whole server, which only its super admin sees: the panel's own
 //! domain, the time zone it shows times in, the Caddy that serves it and the apps, the
-//! version of oxploy, and what it reports to oxploy.com.
+//! email server, the version of oxploy, and what it reports to oxploy.com.
 
 use serde::Deserialize;
 use topcoat::{
@@ -22,7 +22,7 @@ use super::require_server_owner;
 use super::update::{update_dialog, version_card};
 use crate::app::dashboard::projects::project_id::services::service_id::settings_card;
 use crate::components::alert_dialog::alert_dialog;
-use crate::components::button::{ButtonSize, ButtonVariant, button};
+use crate::components::button::{ButtonSize, ButtonVariant, button, button_variants};
 use crate::components::dialog::{dialog_content, dialog_description, dialog_footer, dialog_header, dialog_title};
 use crate::components::field::{field, field_description, field_label};
 use crate::components::input::input;
@@ -31,6 +31,7 @@ use crate::components::switch::switch;
 use crate::db::db;
 use crate::features::caddy::{Caddy, CaddyStatus};
 use crate::features::domain::{self, PanelDomain};
+use crate::features::email_server::{self, EmailServer, Stalwart};
 use crate::features::telemetry::{self, Telemetry};
 use crate::features::time_zone::{self, PanelTimeZone};
 
@@ -80,6 +81,16 @@ pub async fn page(cx: &Cx) -> Result<impl View> {
         CaddyStatus::Unreachable(_) => "Not running",
         CaddyStatus::Refused(_) => "Refused the routes",
     };
+    let email_on = EmailServer::get_in(&db(cx)).await?.is_some();
+    let email_state = if email_on {
+        "On."
+    } else if Stalwart::get(cx).is_installed() {
+        "Off. Turning it on starts it again, with its configuration and data."
+    } else {
+        "Off. Turning it on downloads it, about 65 MB."
+    };
+    let email_url = href!(super::email::page).resolve(cx);
+    let turn_on_email_url = href!(turn_on_email).resolve(cx);
 
     Ok(view! {
         <div class="flex flex-1 flex-col gap-6">
@@ -182,6 +193,26 @@ pub async fn page(cx: &Cx) -> Result<impl View> {
                 </dl>
                 field_description(
                     "Change them with OXPLOY_CADDY_ADMIN, OXPLOY_HTTP_PORT and OXPLOY_HTTPS_PORT. The Caddy belongs to oxploy, which replaces its whole configuration."
+                )
+            )
+            settings_card(
+                title: "Email server",
+                text: "Stalwart, a mail server written in Rust, which oxploy downloads and runs on this machine. Turned on, it gets a page of its own in the sidebar.",
+                <div class="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-border p-4">
+                    <div class="flex flex-col gap-0.5">
+                        <span class="font-medium">"Stalwart v" (email_server::VERSION)</span>
+                        <span class="text-sm text-muted-foreground">(email_state)</span>
+                    </div>
+                    if email_on {
+                        <a href=(&email_url) class=(button_variants(ButtonVariant::Outline, ButtonSize::Sm))>"Open"</a>
+                    } else {
+                        <form method="post" action=(&turn_on_email_url)>
+                            button(size: ButtonSize::Sm, attrs: attributes! { type="submit" }, "Turn on")
+                        </form>
+                    }
+                </div>
+                field_description(
+                    "For trying it out for now: its panel answers only on this machine, over plain HTTP."
                 )
             )
             version_card(open: updating.clone(), checks: checks.clone())
@@ -408,6 +439,14 @@ async fn set_domain(cx: &Cx, Form(form): Form<DomainForm>) -> Result<SeeOther> {
     }
     Caddy::get(cx).changed();
     Ok(see_other(href!(page).resolve(cx)))
+}
+
+/// Turns the email server on, which downloads Stalwart, then shows its page.
+#[route(POST "./email-server")]
+async fn turn_on_email(cx: &Cx) -> Result<SeeOther> {
+    require_server_owner(cx).await?;
+    Stalwart::get(cx).turn_on().await?;
+    Ok(see_other(href!(super::email::page).resolve(cx)))
 }
 
 /// Takes the panel's domain away.

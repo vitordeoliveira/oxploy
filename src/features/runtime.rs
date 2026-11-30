@@ -802,7 +802,7 @@ async fn answers_http(address: (&str, u16)) -> bool {
 /// An app the panel started before an update ran the new version in its place is still
 /// its child. Once such an app exits, it is reaped here, or it would stay a zombie,
 /// which still exists.
-fn is_alive(pid: u32) -> bool {
+pub(super) fn is_alive(pid: u32) -> bool {
     let Ok(pid) = libc::pid_t::try_from(pid) else {
         return false;
     };
@@ -817,7 +817,7 @@ fn is_alive(pid: u32) -> bool {
 }
 
 /// Returns whether a process still runs in the group the app with this PID led.
-fn group_is_alive(pid: u32) -> bool {
+pub(super) fn group_is_alive(pid: u32) -> bool {
     let Ok(pid) = libc::pid_t::try_from(pid) else {
         return false;
     };
@@ -827,7 +827,7 @@ fn group_is_alive(pid: u32) -> bool {
 }
 
 /// Sends `signal` to the process group the app leads.
-fn signal_group(pid: u32, signal: libc::c_int) {
+pub(super) fn signal_group(pid: u32, signal: libc::c_int) {
     if let Ok(pid) = libc::pid_t::try_from(pid) {
         // SAFETY: a negative PID addresses the app's process group, which oxploy made
         // when it started the app.
@@ -849,7 +849,7 @@ async fn deadline_wait(process: &mut Process) {
 
 /// How long to wait before the next start, after `crashes` crashes in a row: one
 /// second, doubling up to [`MAX_BACKOFF`].
-fn backoff(crashes: u32) -> Duration {
+pub(super) fn backoff(crashes: u32) -> Duration {
     let seconds = 1u64 << crashes.saturating_sub(1).min(6);
     Duration::from_secs(seconds).min(MAX_BACKOFF)
 }

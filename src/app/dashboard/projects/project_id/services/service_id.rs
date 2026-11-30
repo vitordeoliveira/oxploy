@@ -539,7 +539,7 @@ fn panel_is_local(cx: &Cx) -> bool {
 /// The end of a log, which stays scrolled to its newest line as lines arrive. Lines
 /// from oxploy, which start with `==>`, stand out, as do errors and warnings.
 #[component]
-async fn log_lines(log: &str, empty: &str) -> Result<impl View> {
+pub(crate) async fn log_lines(log: &str, empty: &str) -> Result<impl View> {
     Ok(view! {
         if log.is_empty() {
             <p class="rounded-lg bg-muted px-4 py-6 text-center text-sm text-muted-foreground">(empty)</p>

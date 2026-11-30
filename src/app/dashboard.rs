@@ -1,5 +1,6 @@
 //! The signed-in area: a sidebar beside the page.
 
+pub mod email;
 pub mod git;
 pub mod mcp;
 pub mod monitoring;
@@ -27,6 +28,8 @@ use topcoat::{
 
 use crate::components::button::{ButtonSize, ButtonVariant, button};
 use crate::components::separator::{SeparatorOrientation, separator};
+use crate::db::db;
+use crate::features::email_server::EmailServer;
 use crate::components::sidebar::{
     SidebarCollapsible, SidebarVariant, sidebar, sidebar_content, sidebar_footer, sidebar_group,
     sidebar_group_label, sidebar_header, sidebar_inset, sidebar_menu, sidebar_menu_button,
@@ -128,8 +131,11 @@ async fn layout(cx: &Cx, slot: Slot<'_>) -> Result<impl View> {
     let monitoring_url = href!(monitoring::page).resolve(cx);
     let oxploy_url = href!(monitoring::oxploy::page).resolve(cx);
     let settings_url = href!(settings::page).resolve(cx);
+    let email_url = href!(email::page).resolve(cx);
     // Pages about the whole server are only for the user who owns it.
     let owns_server = signed_in.user.role == Role::SuperAdmin;
+    // The email server's page is in the sidebar while the email server is on.
+    let email_on = owns_server && EmailServer::get_in(&db(cx)).await?.is_some();
     // The update dialog, open while an update installs, as after starting one.
     let updating = signal(cx, || owns_server && Updater::get(cx).is_installing());
     // How many times a page asked GitHub for the latest release, which renders the
@@ -145,7 +151,8 @@ async fn layout(cx: &Cx, slot: Slot<'_>) -> Result<impl View> {
     let within = |section: &str| path == section || path.starts_with(&format!("{section}/"));
     let in_monitoring = within(&monitoring_url);
     let in_settings = within(&settings_url);
-    let on_server_page = in_monitoring || in_settings;
+    let in_email = within(&email_url);
+    let on_server_page = in_monitoring || in_settings || in_email;
     let in_projects = within(&projects_url);
     let in_git = within(&git_url);
     let in_mcp = within(&mcp_url);
@@ -153,6 +160,8 @@ async fn layout(cx: &Cx, slot: Slot<'_>) -> Result<impl View> {
     // the active organization, down to the open project and service.
     let trail = if in_settings {
         vec![("Settings".to_owned(), settings_url.clone())]
+    } else if in_email {
+        vec![("Email".to_owned(), email_url.clone())]
     } else if in_monitoring {
         let mut trail = vec![("Monitoring".to_owned(), monitoring_url.clone())];
         if within(&oxploy_url) {
@@ -244,6 +253,18 @@ async fn layout(cx: &Cx, slot: Slot<'_>) -> Result<impl View> {
                                         <span>"Monitoring"</span>
                                     )
                                 )
+                                if email_on {
+                                    sidebar_menu_item(
+                                        sidebar_menu_button(
+                                            href: Some(&email_url),
+                                            active: in_email,
+                                            tooltip: Some("Email"),
+                                            attrs: attributes! { class=(CURRENT_PAGE) },
+                                            icon(data: iconify_icon!("lucide:mail"))
+                                            <span>"Email"</span>
+                                        )
+                                    )
+                                }
                                 sidebar_menu_item(
                                     sidebar_menu_button(
                                         href: Some(&settings_url),
