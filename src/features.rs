@@ -14,6 +14,7 @@ pub mod domain;
 pub mod environment;
 pub mod github;
 pub mod machine;
+pub mod mail_server;
 pub mod mcp;
 pub mod monitoring;
 pub mod organization;

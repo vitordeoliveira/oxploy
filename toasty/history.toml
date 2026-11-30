@@ -124,3 +124,8 @@ snapshot_name = "0023_snapshot.toml"
 id = 6568670124566286611
 name = "0024_add_release_tags.sql"
 snapshot_name = "0024_snapshot.toml"
+
+[[migrations]]
+id = 3929978334935970786
+name = "0025_add_mail_server.sql"
+snapshot_name = "0025_snapshot.toml"

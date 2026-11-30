@@ -311,7 +311,7 @@ fn check(new: &NewDomain<'_>, others: &[Domain], panel: Option<&str>) -> Result<
 
 /// Returns the hostname in lowercase, without a scheme or a slash pasted with it, or
 /// `None` if it is not one. An IP address is not a hostname.
-fn normalize_host(host: &str) -> Option<String> {
+pub(super) fn normalize_host(host: &str) -> Option<String> {
     let host = host.trim().to_ascii_lowercase();
     let bare = host
         .strip_prefix("https://")

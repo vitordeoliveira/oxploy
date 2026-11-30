@@ -1,6 +1,6 @@
 //! Settings of the whole server, which only its super admin sees: the panel's own
 //! domain, the time zone it shows times in, the Caddy that serves it and the apps, the
-//! version of oxploy, and what it reports to oxploy.com.
+//! mail server, the version of oxploy, and what it reports to oxploy.com.
 
 use serde::Deserialize;
 use topcoat::{
@@ -23,6 +23,7 @@ use super::update::{update_dialog, version_card};
 use crate::app::dashboard::projects::project_id::services::service_id::settings_card;
 use crate::components::alert_dialog::alert_dialog;
 use crate::components::button::{ButtonSize, ButtonVariant, button};
+use crate::components::copy_text::copy_text;
 use crate::components::dialog::{dialog_content, dialog_description, dialog_footer, dialog_header, dialog_title};
 use crate::components::field::{field, field_description, field_label};
 use crate::components::input::input;
@@ -30,7 +31,8 @@ use crate::components::select::select;
 use crate::components::switch::switch;
 use crate::db::db;
 use crate::features::caddy::{Caddy, CaddyStatus};
-use crate::features::domain::{self, PanelDomain};
+use crate::features::domain::{self, PanelDomain, Resolution};
+use crate::features::mail_server::{self, MailServer, Reverse};
 use crate::features::telemetry::{self, Telemetry};
 use crate::features::time_zone::{self, PanelTimeZone};
 
@@ -62,6 +64,10 @@ pub async fn page(cx: &Cx) -> Result<impl View> {
     let host_id = element_id(cx);
     let set_url = href!(set_domain).resolve(cx);
     let remove_url = href!(remove_domain).resolve(cx);
+    let mail = MailServer::get_in(&db(cx)).await?;
+    let mail_host_id = element_id(cx);
+    let turn_on_mail_url = href!(turn_on_mail_server).resolve(cx);
+    let turn_off_mail_url = href!(turn_off_mail_server).resolve(cx);
     let by_address = ports.panel_urls();
     let panel_text = if by_address.is_empty() {
         format!(
@@ -183,6 +189,50 @@ pub async fn page(cx: &Cx) -> Result<impl View> {
                 field_description(
                     "Change them with OXPLOY_CADDY_ADMIN, OXPLOY_HTTP_PORT and OXPLOY_HTTPS_PORT. The Caddy belongs to oxploy, which replaces its whole configuration."
                 )
+            )
+            settings_card(
+                title: "Mail server",
+                text: "Receives and sends email for the domains that projects add. It needs a hostname of its own: the name other mail servers know this server by.",
+                if let Some(mail) = &mail {
+                    <div class="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-border p-4">
+                        <div class="flex min-w-0 flex-col gap-0.5">
+                            <span class="truncate font-medium">(&mail.host)</span>
+                            <span class="text-xs text-muted-foreground">"Turned on " created_at(seconds: mail.created_at)</span>
+                        </div>
+                        <form method="post" action=(&turn_off_mail_url)>
+                            button(
+                                variant: ButtonVariant::Outline,
+                                size: ButtonSize::Sm,
+                                attrs: attributes! { type="submit" },
+                                "Turn off"
+                            )
+                        </form>
+                    </div>
+                    mail_dns()
+                } else {
+                    <form method="post" action=(&turn_on_mail_url) class="flex flex-col gap-4 sm:flex-row sm:items-end">
+                        field(
+                            attrs: attributes! { class="flex-1" },
+                            field_label(attrs: attributes! { for=(&mail_host_id) }, "Hostname")
+                            input(
+                                attrs: attributes! {
+                                    id=(&mail_host_id)
+                                    name="host"
+                                    placeholder="mail.example.com"
+                                    maxlength="253"
+                                    autocomplete="off"
+                                    autocapitalize="off"
+                                    spellcheck="false"
+                                    required=""
+                                }
+                            )
+                        )
+                        button(attrs: attributes! { type="submit" }, "Turn on")
+                    </form>
+                    field_description(
+                        "Every domain's MX record points to it, and other mail servers connect to it on port 25. Pick a name under a domain of yours that no proxy, such as Cloudflare's, stands in front of."
+                    )
+                }
             )
             version_card(open: updating.clone(), checks: checks.clone())
             usage_reporting_card(changes: reporting_changes.clone())
@@ -333,6 +383,150 @@ async fn panel_dns(cx: &Cx) -> Result<impl View> {
     })
 }
 
+/// The DNS records the mail server's hostname needs, each with what the DNS says now,
+/// and whether email can leave this server. It looks them up once the page is
+/// connected. A shard answers requests of its own, so it checks access itself.
+#[shard]
+async fn mail_dns(cx: &Cx) -> Result<impl View> {
+    require_server_owner(cx).await?;
+    let mail = MailServer::get_in(&db(cx)).await?;
+    let address = mail_server::address(&Caddy::get(cx).ports().public_ips);
+    let found = match (&mail, address) {
+        (Some(mail), Some(address)) if connected(cx) => Some(tokio::join!(
+            domain::resolve(&mail.host),
+            mail_server::reverse(address, &mail.host),
+            mail_server::port_25_open(),
+        )),
+        _ => None,
+    };
+    let (resolution, reverse, port_open) = match found {
+        Some((resolution, reverse, port_open)) => (Some(resolution), Some(reverse), Some(port_open)),
+        None => (None, None, None),
+    };
+    let a = a_check(resolution.as_ref());
+    let ptr = ptr_check(reverse.as_ref());
+    let port = port_check(port_open);
+
+    Ok(view! {
+        if let Some(mail) = &mail {
+            if let Some(address) = address.map(|address| address.to_string()) {
+                <div class="flex flex-col divide-y divide-border rounded-lg border border-border">
+                    dns_record(kind: "A", name: &mail.host, value: &address, check: &a)
+                    dns_record(
+                        kind: "PTR",
+                        name: &address,
+                        value: &mail.host,
+                        check: &ptr,
+                        note: "Set it at the provider of this server, not where the domain's DNS is. Receiving servers compare it with the name this one greets them with."
+                    )
+                </div>
+                check_line(check: &port)
+                field_description(
+                    "For now oxploy only checks these records. Receiving and sending email come next, for the domains each project adds."
+                )
+            } else {
+                <p class="flex items-start gap-2 rounded-lg bg-muted px-4 py-3 text-sm">
+                    icon(data: iconify_icon!("lucide:triangle-alert"), size: 16, attrs: attributes! { class="mt-0.5 shrink-0 text-amber-700 dark:text-amber-400" })
+                    <span>
+                        "This machine has no public IPv4 address, which a mail server needs. Behind NAT, set "
+                        <span class="font-mono">"OXPLOY_PUBLIC_IP"</span>
+                        " to the address the internet reaches it at."
+                    </span>
+                </p>
+            }
+        }
+    })
+}
+
+/// What a check found: nothing yet, what it should be, or a problem to fix.
+enum Check {
+    Checking,
+    Good(String),
+    Bad(String),
+}
+
+/// The A record of the mail server's hostname.
+fn a_check(resolution: Option<&Resolution>) -> Check {
+    match resolution {
+        None => Check::Checking,
+        Some(Resolution::Here) => Check::Good("Points here.".to_owned()),
+        Some(Resolution::Cloudflare) => Check::Bad(
+            "Goes through Cloudflare's proxy, which passes only web traffic. Set the record to DNS only.".to_owned(),
+        ),
+        Some(Resolution::Elsewhere(addresses)) => Check::Bad(format!(
+            "Points to {}.",
+            addresses.iter().map(ToString::to_string).collect::<Vec<_>>().join(", ")
+        )),
+        Some(Resolution::Nowhere) => Check::Bad("Has no record yet.".to_owned()),
+    }
+}
+
+/// The PTR record of the server's address.
+fn ptr_check(reverse: Option<&Reverse>) -> Check {
+    match reverse {
+        None => Check::Checking,
+        Some(Reverse::Host) => Check::Good("Points back to it.".to_owned()),
+        Some(Reverse::Other(name)) => Check::Bad(format!("Points to {name}.")),
+        Some(Reverse::Missing) => Check::Bad("Has none yet.".to_owned()),
+    }
+}
+
+/// Whether email can leave this server on port 25.
+fn port_check(open: Option<bool>) -> Check {
+    match open {
+        None => Check::Checking,
+        Some(true) => Check::Good("Port 25 is open for email going out.".to_owned()),
+        Some(false) => Check::Bad(
+            "Port 25 is closed for email going out, or Gmail did not answer. Many providers block it on new servers and open it when asked.".to_owned(),
+        ),
+    }
+}
+
+/// A DNS record to create, with buttons that copy its name and value, and what the DNS
+/// says now.
+#[component]
+async fn dns_record(kind: &str, name: &str, value: &str, check: &Check, #[default] note: &str) -> Result<impl View> {
+    Ok(view! {
+        <div class="flex flex-col gap-2 p-4">
+            <div class="flex flex-wrap items-center gap-2">
+                <span class="rounded bg-muted px-1.5 py-0.5 font-mono text-xs font-medium">(kind)</span>
+                copy_text(text: name)
+                icon(data: iconify_icon!("lucide:arrow-right"), size: 14, attrs: attributes! { class="shrink-0 text-muted-foreground" })
+                copy_text(text: value)
+            </div>
+            check_line(check: check)
+            if !note.is_empty() {
+                <p class="text-xs text-muted-foreground">(note)</p>
+            }
+        </div>
+    })
+}
+
+/// What a check found, with an icon and a color.
+#[component]
+async fn check_line(check: &Check) -> Result<impl View> {
+    let (symbol, color, text) = match check {
+        Check::Checking => (iconify_icon!("lucide:loader"), "text-muted-foreground", "Checking…"),
+        Check::Good(text) => (
+            iconify_icon!("lucide:circle-check"),
+            "text-emerald-600 dark:text-emerald-400",
+            text.as_str(),
+        ),
+        Check::Bad(text) => (
+            iconify_icon!("lucide:triangle-alert"),
+            "text-amber-700 dark:text-amber-400",
+            text.as_str(),
+        ),
+    };
+
+    Ok(view! {
+        <p class=(format!("flex items-start gap-1.5 text-xs {color}"))>
+            icon(data: symbol, size: 12, attrs: attributes! { class="mt-0.5 shrink-0" })
+            <span>(text)</span>
+        </p>
+    })
+}
+
 /// A dialog that confirms taking the panel's domain away.
 #[component]
 async fn remove_dialog(
@@ -407,6 +601,30 @@ async fn set_domain(cx: &Cx, Form(form): Form<DomainForm>) -> Result<SeeOther> {
         return Err(bad_request(problem).into());
     }
     Caddy::get(cx).changed();
+    Ok(see_other(href!(page).resolve(cx)))
+}
+
+/// The mail server's hostname, as the form sends it.
+#[derive(Deserialize)]
+struct MailServerForm {
+    host: String,
+}
+
+/// Turns the mail server on.
+#[route(POST "./mail-server")]
+async fn turn_on_mail_server(cx: &Cx, Form(form): Form<MailServerForm>) -> Result<SeeOther> {
+    require_server_owner(cx).await?;
+    if let Err(problem) = MailServer::turn_on(cx, &form.host).await? {
+        return Err(bad_request(problem).into());
+    }
+    Ok(see_other(href!(page).resolve(cx)))
+}
+
+/// Turns the mail server off.
+#[route(POST "./turn-off-mail-server")]
+async fn turn_off_mail_server(cx: &Cx) -> Result<SeeOther> {
+    require_server_owner(cx).await?;
+    MailServer::turn_off(cx).await?;
     Ok(see_other(href!(page).resolve(cx)))
 }
 
