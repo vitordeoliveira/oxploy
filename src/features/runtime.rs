@@ -367,6 +367,7 @@ impl Runtime {
                 docker::Run::app(container, &launch.variables).command()
             }
         };
+        drop_capabilities(&mut command);
         let child = command
             .stdin(Stdio::null())
             .stdout(log.try_clone()?)
@@ -734,6 +735,25 @@ pub fn system_env() -> impl Iterator<Item = (&'static str, String)> {
     SYSTEM_ENV
         .into_iter()
         .filter_map(|name| Some((name, std::env::var(name).ok()?)))
+}
+
+/// Keeps the capabilities systemd gives the panel out of a program it starts, such as
+/// an app or a build: they need none of them. With `AmbientCapabilities`, a program
+/// would inherit them, and `CAP_NET_BIND_SERVICE`, which lets the mail server listen on
+/// port 25, would let it take any port under 1024.
+pub fn drop_capabilities(command: &mut Command) {
+    #[cfg(target_os = "linux")]
+    // SAFETY: `prctl` is a system call, safe between fork and exec, and it changes only
+    // the child's own capabilities.
+    unsafe {
+        command.pre_exec(|| {
+            // It fails on kernels before 4.3, which have no ambient capabilities to drop.
+            libc::prctl(libc::PR_CAP_AMBIENT, libc::PR_CAP_AMBIENT_CLEAR_ALL, 0 as libc::c_ulong, 0 as libc::c_ulong, 0 as libc::c_ulong);
+            Ok(())
+        });
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = command;
 }
 
 /// An app's process, as its PID file tells a restarted panel.

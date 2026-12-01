@@ -6,6 +6,8 @@
 //! PTR record: the name its reverse DNS gives, which receiving servers compare with the
 //! name the sending server greets them with.
 //!
+//! Once it is on, it receives email: see [`receiver`].
+//!
 //! The records are checked at the DNS servers in charge of each name, not through this
 //! server's resolver. A resolver keeps an answer for as long as its TTL says, a day for
 //! many PTR records, and keeps "no such name" too, for half an hour at Cloudflare: asked
@@ -25,6 +27,11 @@ use topcoat::{Result, context::Cx};
 use super::domain::{self, Resolution};
 use super::project::now;
 use crate::db::db;
+use smtp::Recipient;
+
+pub mod receiver;
+mod smtp;
+mod store;
 
 /// How long a DNS lookup, or a connection to another mail server, may take.
 const CHECK_TIMEOUT: Duration = Duration::from_secs(5);
@@ -93,6 +100,7 @@ pub async fn a_record(host: &str, address: Ipv4Addr) -> Resolution {
     };
     let found = lookup(name, RecordType::A)
         .await
+        .unwrap_or_default()
         .into_iter()
         .filter_map(|data| match data {
             RData::A(a) => Some(IpAddr::V4(a.0)),
@@ -132,6 +140,7 @@ fn reverse_of(found: Option<&str>, host: &str) -> Reverse {
 async fn reverse_name(address: Ipv4Addr) -> Option<String> {
     lookup(Name::from(IpAddr::V4(address)), RecordType::PTR)
         .await
+        .unwrap_or_default()
         .into_iter()
         .find_map(|data| match data {
             RData::PTR(ptr) => Some(ptr.0.to_ascii()),
@@ -139,25 +148,40 @@ async fn reverse_name(address: Ipv4Addr) -> Option<String> {
         })
 }
 
+/// Whether email to `domain` comes to this server: whether one of the domain's MX
+/// records points to `host`, the mail server's hostname.
+async fn receives_for(domain: &str, host: &str) -> Recipient {
+    // An address literal, as in `oi@[192.0.2.1]`, names no domain.
+    let Some(Ok(name)) = domain::normalize_host(&bare_name(domain)).map(|domain| Name::from_ascii(format!("{domain}."))) else {
+        return Recipient::NotHere;
+    };
+    let Some(found) = lookup(name, RecordType::MX).await else {
+        return Recipient::Unknown;
+    };
+    let points_here = found
+        .iter()
+        .any(|data| matches!(data, RData::MX(mx) if bare_name(&mx.exchange.to_ascii()) == host));
+    if points_here { Recipient::Here } else { Recipient::NotHere }
+}
+
 /// The records of type `kind` at `name`, asked of the DNS servers in charge of it, so
 /// the answer is what they hold now. When those cannot be found or reached, this
-/// server's own resolver answers instead. Empty when the name has none, or neither
-/// answers in time.
-async fn lookup(name: Name, kind: RecordType) -> Vec<RData> {
-    let Some(system) = TokioResolver::builder_tokio().ok().and_then(|builder| builder.build().ok()) else {
-        return Vec::new();
-    };
+/// server's own resolver answers instead. Empty when the name has none, and `None` when
+/// neither answers in time.
+async fn lookup(name: Name, kind: RecordType) -> Option<Vec<RData>> {
+    let system = TokioResolver::builder_tokio().ok()?.build().ok()?;
     let servers = servers_in_charge(&system, &name).await;
     if let Some(authoritative) = resolver_asking(&servers) {
         match tokio::time::timeout(CHECK_TIMEOUT, authoritative.lookup(name.clone(), kind)).await {
-            Ok(Ok(found)) => return records(found.answers()),
-            Ok(Err(error)) if error.is_no_records_found() => return Vec::new(),
+            Ok(Ok(found)) => return Some(records(found.answers())),
+            Ok(Err(error)) if error.is_no_records_found() => return Some(Vec::new()),
             _ => {}
         }
     }
     match tokio::time::timeout(CHECK_TIMEOUT, system.lookup(name, kind)).await {
-        Ok(Ok(found)) => records(found.answers()),
-        _ => Vec::new(),
+        Ok(Ok(found)) => Some(records(found.answers())),
+        Ok(Err(error)) if error.is_no_records_found() => Some(Vec::new()),
+        _ => None,
     }
 }
 
@@ -255,6 +279,15 @@ mod tests {
             a_record("no-such-name.oxploy.invalid", Ipv4Addr::new(8, 8, 8, 8)).await,
             Resolution::Nowhere
         );
+    }
+
+    #[tokio::test]
+    #[ignore = "needs the internet"]
+    async fn a_domain_is_received_where_its_mx_record_points() {
+        assert_eq!(receives_for("gmail.com", "gmail-smtp-in.l.google.com").await, Recipient::Here);
+        assert_eq!(receives_for("Gmail.com.", "gmail-smtp-in.l.google.com").await, Recipient::Here);
+        assert_eq!(receives_for("gmail.com", "mail.example.com").await, Recipient::NotHere);
+        assert_eq!(receives_for("[192.0.2.1]", "mail.example.com").await, Recipient::NotHere);
     }
 
     #[test]

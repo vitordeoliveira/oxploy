@@ -811,6 +811,7 @@ impl Build<'_> {
             .envs(self.variables.iter().map(|(key, value)| (key, value)))
             .env("CARGO_TARGET_DIR", self.files.target())
             .env("CARGO_TERM_COLOR", "never");
+        runtime::drop_capabilities(command.as_std_mut());
         command
     }
 }

@@ -106,7 +106,9 @@ chown -R oxploy: /opt/oxploy /var/lib/oxploy
 ```
 
 Run it as a systemd service, as a user whose `PATH` has the Rust that builds the apps.
-`KillMode=process` keeps the apps running while oxploy stops or restarts. For apps built
+`KillMode=process` keeps the apps running while oxploy stops or restarts.
+`AmbientCapabilities=CAP_NET_BIND_SERVICE` lets the mail server listen on port 25, which
+only root may otherwise; the apps and their builds do not get it. For apps built
 with Docker, the server needs Docker, and that user its `docker` group
 (`usermod -aG docker oxploy`), which lets it do anything on the machine, as root can:
 
@@ -120,6 +122,7 @@ Environment=OXPLOY_DATA_DIR=/var/lib/oxploy/data
 Environment=PATH=/var/lib/oxploy/.cargo/bin:/usr/local/bin:/usr/bin:/bin
 Restart=always
 KillMode=process
+AmbientCapabilities=CAP_NET_BIND_SERVICE
 ```
 
 The panel listens on `127.0.0.1:3000`, and Caddy serves it at `https://` and the

@@ -32,6 +32,7 @@ use crate::components::switch::switch;
 use crate::db::db;
 use crate::features::caddy::{Caddy, CaddyStatus};
 use crate::features::domain::{self, PanelDomain, Resolution};
+use crate::features::mail_server::receiver::{self, Listening, Received, Receiver};
 use crate::features::mail_server::{self, MailServer, Reverse};
 use crate::features::telemetry::{self, Telemetry};
 use crate::features::time_zone::{self, PanelTimeZone};
@@ -68,6 +69,10 @@ pub async fn page(cx: &Cx) -> Result<impl View> {
     let mail_host_id = element_id(cx);
     let turn_on_mail_url = href!(turn_on_mail_server).resolve(cx);
     let turn_off_mail_url = href!(turn_off_mail_server).resolve(cx);
+    let (received, received_error) = match Receiver::get(cx).received().await {
+        Ok(received) => (received, String::new()),
+        Err(error) => (Vec::new(), error),
+    };
     let by_address = ports.panel_urls();
     let panel_text = if by_address.is_empty() {
         format!(
@@ -192,7 +197,7 @@ pub async fn page(cx: &Cx) -> Result<impl View> {
             )
             settings_card(
                 title: "Mail server",
-                text: "Receives and sends email for the domains that projects add. It needs a hostname of its own: the name other mail servers know this server by.",
+                text: "Receives email for each domain whose MX record points to it. It needs a hostname of its own: the name other mail servers know this server by.",
                 if let Some(mail) = &mail {
                     <div class="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-border p-4">
                         <div class="flex min-w-0 flex-col gap-0.5">
@@ -209,6 +214,7 @@ pub async fn page(cx: &Cx) -> Result<impl View> {
                         </form>
                     </div>
                     mail_dns()
+                    received_mail(messages: &received, error: &received_error)
                 } else {
                     <form method="post" action=(&turn_on_mail_url) class="flex flex-col gap-4 sm:flex-row sm:items-end">
                         field(
@@ -406,9 +412,12 @@ async fn mail_dns(cx: &Cx) -> Result<impl View> {
     let a = a_check(resolution.as_ref());
     let ptr = ptr_check(reverse.as_ref());
     let port = port_check(port_open);
+    let receiver = Receiver::get(cx);
+    let listening = listening_check(&receiver.listening(), receiver.port());
 
     Ok(view! {
         if let Some(mail) = &mail {
+            check_line(check: &listening)
             if let Some(address) = address.map(|address| address.to_string()) {
                 <div class="flex flex-col divide-y divide-border rounded-lg border border-border">
                     dns_record(kind: "A", name: &mail.host, value: &address, check: &a)
@@ -419,10 +428,11 @@ async fn mail_dns(cx: &Cx) -> Result<impl View> {
                         check: &ptr,
                         note: "Set it at the provider of this server, not where the domain's DNS is. Receiving servers compare it with the name this one greets them with."
                     )
+                    mx_record(host: &mail.host)
                 </div>
                 check_line(check: &port)
                 field_description(
-                    "oxploy asks the DNS servers in charge of each name, so a change shows here once they have it. Other mail servers may keep seeing the old value for a while. For now oxploy only checks these records: receiving and sending email come next, for the domains each project adds."
+                    "oxploy asks the DNS servers in charge of each name, so a change shows here once they have it. Other mail servers may keep seeing the old value for a while."
                 )
             } else {
                 <p class="flex items-start gap-2 rounded-lg bg-muted px-4 py-3 text-sm">
@@ -471,6 +481,21 @@ fn ptr_check(reverse: Option<&Reverse>) -> Check {
     }
 }
 
+/// Whether oxploy listens for email coming in.
+fn listening_check(listening: &Listening, port: u16) -> Check {
+    match listening {
+        Listening::On => Check::Good(format!("Listening on port {port} for email coming in.")),
+        Listening::Off => Check::Bad(format!("Not listening on port {port}.")),
+        Listening::Denied => Check::Bad(format!(
+            "Cannot listen on port {port}: only root may, unless oxploy's systemd service has AmbientCapabilities=CAP_NET_BIND_SERVICE. Add it, then restart oxploy."
+        )),
+        Listening::Taken => Check::Bad(format!(
+            "Cannot listen on port {port}: another program listens on it, such as a mail server of the machine."
+        )),
+        Listening::Failed(error) => Check::Bad(format!("Cannot listen on port {port}: {error}.")),
+    }
+}
+
 /// Whether email can leave this server on port 25.
 fn port_check(open: Option<bool>) -> Check {
     match open {
@@ -499,6 +524,97 @@ async fn dns_record(kind: &str, name: &str, value: &str, check: &Check, #[defaul
                 <p class="text-xs text-muted-foreground">(note)</p>
             }
         </div>
+    })
+}
+
+/// The MX record each domain that receives email here needs.
+#[component]
+async fn mx_record(host: &str) -> Result<impl View> {
+    Ok(view! {
+        <div class="flex flex-col gap-2 p-4">
+            <div class="flex flex-wrap items-center gap-2">
+                <span class="rounded bg-muted px-1.5 py-0.5 font-mono text-xs font-medium">"MX"</span>
+                <span class="text-sm text-muted-foreground">"Each domain that receives email here"</span>
+                icon(data: iconify_icon!("lucide:arrow-right"), size: 14, attrs: attributes! { class="shrink-0 text-muted-foreground" })
+                copy_text(text: host)
+            </div>
+            <p class="text-xs text-muted-foreground">
+                "With priority 10. Email to any domain whose MX record points here comes to this server. To try it, give the record to a subdomain, such as test.example.com: the domain's own email stays where it is."
+            </p>
+        </div>
+    })
+}
+
+/// The messages received, the newest first, each opening to its text and the message as
+/// it arrived.
+#[component]
+async fn received_mail(messages: &[Received], #[default] error: &str) -> Result<impl View> {
+    Ok(view! {
+        <div class="flex flex-col gap-2">
+            <h3 class="text-sm font-medium">"Received"</h3>
+            if !error.is_empty() {
+                <p class="rounded-lg bg-muted px-4 py-3 text-sm text-destructive">"The messages cannot be read: " (error)</p>
+            } else if messages.is_empty() {
+                <p class="rounded-lg border border-dashed border-border px-4 py-3 text-sm text-muted-foreground">
+                    "Nothing yet. Reload the page after sending an email to a domain whose MX record points here."
+                </p>
+            } else {
+                <div class="flex flex-col divide-y divide-border rounded-lg border border-border">
+                    #[key(message.id)]
+                    for message in messages {
+                        received_message(message: message)
+                    }
+                </div>
+            }
+            field_description(
+                (format!("The last {}. oxploy keeps every message as it arrived, in mail.db in its data folder.", receiver::LISTED))
+            )
+        </div>
+    })
+}
+
+/// A message received, which opens to its text and the message as it arrived.
+#[component]
+async fn received_message(message: &Received) -> Result<impl View> {
+    let subject = message.subject.as_deref().filter(|subject| !subject.trim().is_empty()).unwrap_or("(no subject)");
+    let sender = message.sender.as_deref().unwrap_or(if message.from.is_empty() { "A bounce" } else { &message.from });
+    let to = message.to.join(", ");
+    let envelope_from = if message.from.is_empty() { "<>".to_owned() } else { message.from.clone() };
+    let sent_by = format!("{} ({})", message.helo, message.peer);
+    let size = format!("{:.1} KB", message.message.len() as f64 / 1024.0);
+    let original: String = String::from_utf8_lossy(&message.message).chars().take(64 * 1024).collect();
+
+    Ok(view! {
+        <details class="group">
+            <summary class="flex cursor-pointer items-start gap-2 px-4 py-3 select-none">
+                icon(data: iconify_icon!("lucide:chevron-right"), size: 14, attrs: attributes! { class="mt-1 shrink-0 transition-transform group-open:rotate-90" })
+                <div class="flex min-w-0 flex-1 flex-col gap-0.5">
+                    <span class="truncate text-sm font-medium">(subject)</span>
+                    <span class="truncate text-xs text-muted-foreground">(sender) " to " (&to)</span>
+                </div>
+                <span class="shrink-0 text-xs text-muted-foreground">created_at(seconds: message.at)</span>
+            </summary>
+            <div class="flex flex-col gap-3 border-t border-border px-4 py-3">
+                <dl class="grid grid-cols-1 gap-x-4 gap-y-1 text-xs sm:grid-cols-[8rem_minmax(0,1fr)]">
+                    <dt class="font-medium">"MAIL FROM"</dt>
+                    <dd class="font-mono break-all text-muted-foreground">(&envelope_from)</dd>
+                    <dt class="font-medium">"RCPT TO"</dt>
+                    <dd class="font-mono break-all text-muted-foreground">(&to)</dd>
+                    <dt class="font-medium">"Sent by"</dt>
+                    <dd class="font-mono break-all text-muted-foreground">(&sent_by)</dd>
+                    <dt class="font-medium">"Size"</dt>
+                    <dd class="text-muted-foreground">(&size)</dd>
+                </dl>
+                <pre class="max-h-96 overflow-y-auto rounded-md bg-muted/40 px-3 py-2 text-sm whitespace-pre-wrap break-words">(&message.text)</pre>
+                <details class="group/original rounded-md border border-border">
+                    <summary class="flex cursor-pointer items-center gap-2 px-3 py-2 text-xs font-medium select-none">
+                        icon(data: iconify_icon!("lucide:chevron-right"), size: 12, attrs: attributes! { class="shrink-0 transition-transform group-open/original:rotate-90" })
+                        "The message as it arrived"
+                    </summary>
+                    <pre class="max-h-96 overflow-auto border-t border-border bg-muted/40 px-3 py-2 font-mono text-xs">(&original)</pre>
+                </details>
+            </div>
+        </details>
     })
 }
 
@@ -614,9 +730,11 @@ struct MailServerForm {
 #[route(POST "./mail-server")]
 async fn turn_on_mail_server(cx: &Cx, Form(form): Form<MailServerForm>) -> Result<SeeOther> {
     require_server_owner(cx).await?;
-    if let Err(problem) = MailServer::turn_on(cx, &form.host).await? {
-        return Err(bad_request(problem).into());
-    }
+    let server = match MailServer::turn_on(cx, &form.host).await? {
+        Ok(server) => server,
+        Err(problem) => return Err(bad_request(problem).into()),
+    };
+    Receiver::get(cx).listen(&server.host).await;
     Ok(see_other(href!(page).resolve(cx)))
 }
 
@@ -625,6 +743,7 @@ async fn turn_on_mail_server(cx: &Cx, Form(form): Form<MailServerForm>) -> Resul
 async fn turn_off_mail_server(cx: &Cx) -> Result<SeeOther> {
     require_server_owner(cx).await?;
     MailServer::turn_off(cx).await?;
+    Receiver::get(cx).stop().await;
     Ok(see_other(href!(page).resolve(cx)))
 }
 
