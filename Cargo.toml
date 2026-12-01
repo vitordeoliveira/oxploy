@@ -12,6 +12,7 @@ instant-acme = { version = "0.8.5", default-features = false, features = ["ring"
 jiff = "0.2.39"
 jsonwebtoken = { version = "11.1.0", features = ["aws_lc_rs"] }
 libc = "0.2.191"
+mail-auth = { version = "0.16.1", default-features = false, features = ["dns-hickory", "rust-crypto"] }
 mail-parser = "1.0.3"
 rusqlite = { version = "0.40.2", features = ["bundled"] }
 serde = { version = "1.0.229", features = ["derive"] }

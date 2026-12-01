@@ -32,6 +32,7 @@ use crate::components::switch::switch;
 use crate::db::db;
 use crate::features::caddy::{Caddy, CaddyStatus};
 use crate::features::domain::{self, PanelDomain, Resolution};
+use crate::features::mail_server::authentication::{Authentication, Verdict};
 use crate::features::mail_server::certificate::CertificateStatus;
 use crate::features::mail_server::receiver::{self, Listening, Received, Receiver};
 use crate::features::mail_server::{self, MailServer, Reverse};
@@ -598,7 +599,7 @@ async fn received_mail(messages: &[Received], #[default] error: &str) -> Result<
                 </div>
             }
             field_description(
-                (format!("The last {}. oxploy keeps every message as it arrived, in mail.db in its data folder.", receiver::LISTED))
+                (format!("The last {}. oxploy keeps every message as it arrived, in mail.db in its data folder, with whether its sender passed SPF, DKIM and DMARC. None is refused for failing them yet.", receiver::LISTED))
             )
         </div>
     })
@@ -613,6 +614,7 @@ async fn received_message(message: &Received) -> Result<impl View> {
     let envelope_from = if message.from.is_empty() { "<>".to_owned() } else { message.from.clone() };
     let sent_by = format!("{} ({})", message.helo, message.peer);
     let encryption = message.tls.as_deref().unwrap_or("None: it came unencrypted");
+    let checks = checks(message.authentication.as_ref());
     let size = format!("{:.1} KB", message.message.len() as f64 / 1024.0);
     let original: String = String::from_utf8_lossy(&message.message).chars().take(64 * 1024).collect();
 
@@ -636,6 +638,11 @@ async fn received_message(message: &Received) -> Result<impl View> {
                     <dd class="font-mono break-all text-muted-foreground">(&sent_by)</dd>
                     <dt class="font-medium">"Encryption"</dt>
                     <dd class="font-mono break-all text-muted-foreground">(encryption)</dd>
+                    #[key(index)]
+                    for (index, (name, text, color)) in checks.iter().enumerate() {
+                        <dt class="font-medium">(name)</dt>
+                        <dd class=(format!("font-mono break-all {color}"))>(text)</dd>
+                    }
                     <dt class="font-medium">"Size"</dt>
                     <dd class="text-muted-foreground">(&size)</dd>
                 </dl>
@@ -650,6 +657,59 @@ async fn received_message(message: &Received) -> Result<impl View> {
             </div>
         </details>
     })
+}
+
+/// The rows that say whether a message's sender passed SPF, DKIM and DMARC, each with
+/// its text and color.
+fn checks(authentication: Option<&Authentication>) -> Vec<(&'static str, String, &'static str)> {
+    let Some(authentication) = authentication else {
+        return vec![(
+            "Sender",
+            "Not checked: it arrived before oxploy checked SPF, DKIM and DMARC".to_owned(),
+            "text-muted-foreground",
+        )];
+    };
+    let mut rows = vec![("SPF", verdict(&authentication.spf, ""), color(&authentication.spf))];
+    if authentication.dkim.is_empty() {
+        rows.push(("DKIM", "none: the message is not signed".to_owned(), "text-muted-foreground"));
+    }
+    for signature in &authentication.dkim {
+        let key = if signature.selector.is_empty() {
+            String::new()
+        } else {
+            format!("key {}", signature.selector)
+        };
+        rows.push(("DKIM", verdict(&signature.verdict, &key), color(&signature.verdict)));
+    }
+    let policy = if authentication.policy.is_empty() {
+        String::new()
+    } else {
+        format!("policy {}", authentication.policy)
+    };
+    rows.push(("DMARC", verdict(&authentication.dmarc, &policy), color(&authentication.dmarc)));
+    rows
+}
+
+/// A check's result, as in `pass · gmail.com · key 20251104`, and why it did not pass.
+fn verdict(verdict: &Verdict, extra: &str) -> String {
+    let mut text = [verdict.result.as_str(), verdict.domain.as_str(), extra]
+        .into_iter()
+        .filter(|part| !part.is_empty())
+        .collect::<Vec<_>>()
+        .join(" · ");
+    if !verdict.reason.is_empty() {
+        text = format!("{text}: {}", verdict.reason);
+    }
+    text
+}
+
+/// Green for a pass, muted when there was nothing to check, amber otherwise.
+fn color(verdict: &Verdict) -> &'static str {
+    match verdict.result.as_str() {
+        "pass" => "text-emerald-600 dark:text-emerald-400",
+        "none" => "text-muted-foreground",
+        _ => "text-amber-700 dark:text-amber-400",
+    }
 }
 
 /// What a check found, with an icon and a color.

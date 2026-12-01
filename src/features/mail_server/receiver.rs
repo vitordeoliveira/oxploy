@@ -9,6 +9,10 @@
 //!
 //! Once there is a certificate for the mail server's hostname, sending servers may
 //! encrypt the conversation with `STARTTLS`: see [`certificate`](super::certificate).
+//!
+//! Before keeping a message, oxploy checks who sent it, with SPF, DKIM and DMARC, and
+//! writes what it found between those two fields: see
+//! [`authentication`](super::authentication).
 
 use std::io;
 use std::net::Ipv4Addr;
@@ -17,6 +21,7 @@ use std::time::Duration;
 
 use jiff::Timestamp;
 use jiff::tz::TimeZone;
+use mail_auth::MessageAuthenticator;
 use mail_parser::MessageParser;
 use toasty::Db;
 use tokio::io::AsyncWriteExt;
@@ -26,6 +31,7 @@ use tokio::task::JoinHandle;
 use tokio_rustls::TlsAcceptor;
 use topcoat::context::{Cx, app_context};
 
+use super::authentication::{self, Authentication};
 use super::certificate::{CertificateStatus, Certificates};
 use super::smtp::{self, Envelope, Recipient};
 use super::store::{Email, MailStore};
@@ -75,6 +81,9 @@ pub struct Received {
     /// The TLS it came over, as in `version=TLSv1.3 cipher=TLS_AES_256_GCM_SHA384`, or
     /// `None` when it came unencrypted.
     pub tls: Option<String>,
+    /// What the checks of who sent it found. `None` for a message received before
+    /// oxploy checked.
+    pub authentication: Option<Authentication>,
     /// The Subject field.
     pub subject: Option<String>,
     /// The From field, as `Name <address>`.
@@ -96,6 +105,9 @@ struct Shared {
     store: MailStore,
     /// The certificate STARTTLS presents. `None` in tests, which have no Caddy.
     certificates: Option<Certificates>,
+    /// Checks who sent each message. `None` when this server's DNS resolver cannot be
+    /// set up, and in tests, which keep off the network.
+    authenticator: Option<MessageAuthenticator>,
     listening: Mutex<Listening>,
     /// The task that accepts connections, while it listens.
     task: tokio::sync::Mutex<Option<JoinHandle<()>>>,
@@ -110,10 +122,18 @@ impl Receiver {
             .ok()
             .and_then(|value| value.parse().ok())
             .unwrap_or(DEFAULT_PORT);
-        let receiver = Receiver::on_port(
+        let authenticator = match MessageAuthenticator::new_system_conf() {
+            Ok(authenticator) => Some(authenticator),
+            Err(error) => {
+                eprintln!("oxploy: cannot check who sends email: {error}");
+                None
+            }
+        };
+        let receiver = Receiver::new(
             port,
             MailStore::in_data_dir(),
             Some(Certificates::start(caddy)),
+            authenticator,
         );
         if let Ok(Some(server)) = MailServer::get_in(db).await {
             receiver.listen(&server.host).await;
@@ -122,12 +142,18 @@ impl Receiver {
     }
 
     /// A receiver that listens on `port` once told to, and keeps messages in `store`.
-    fn on_port(port: u16, store: MailStore, certificates: Option<Certificates>) -> Receiver {
+    fn new(
+        port: u16,
+        store: MailStore,
+        certificates: Option<Certificates>,
+        authenticator: Option<MessageAuthenticator>,
+    ) -> Receiver {
         Receiver {
             shared: Arc::new(Shared {
                 port,
                 store,
                 certificates,
+                authenticator,
                 listening: Mutex::new(Listening::Off),
                 task: tokio::sync::Mutex::new(None),
             }),
@@ -254,8 +280,15 @@ impl smtp::Server for Session {
     }
 
     async fn keep(&self, envelope: Envelope) -> bool {
+        let authentication = match &self.shared.authenticator {
+            Some(authenticator) => {
+                Some(authentication::check(authenticator, &envelope, &self.host).await)
+            }
+            None => None,
+        };
         let received_at = now();
-        let mut message = trace(&envelope, &self.host, received_at).into_bytes();
+        let mut message =
+            trace(&envelope, &self.host, received_at, authentication.as_ref()).into_bytes();
         message.extend_from_slice(&envelope.data);
         let email = Email {
             received_at,
@@ -275,10 +308,16 @@ impl smtp::Server for Session {
     }
 }
 
-/// The `Return-Path` and `Received` fields this server puts on top of a message it
-/// received at `host`, at `received_at` seconds since the Unix epoch. `ESMTPS` says it
-/// came over TLS, as RFC 3848 names it, followed by the TLS used.
-fn trace(envelope: &Envelope, host: &str, received_at: i64) -> String {
+/// The fields this server puts on top of a message it received at `host`, at
+/// `received_at` seconds since the Unix epoch: `Return-Path`, then
+/// `Authentication-Results` once it checked who sent it, then `Received`. `ESMTPS` says
+/// it came over TLS, as RFC 3848 names it, followed by the TLS used.
+fn trace(
+    envelope: &Envelope,
+    host: &str,
+    received_at: i64,
+    authentication: Option<&Authentication>,
+) -> String {
     let protocol = match (&envelope.tls, envelope.extended) {
         (Some(tls), _) => format!("ESMTPS ({tls})"),
         (None, true) => "ESMTP".to_owned(),
@@ -289,8 +328,11 @@ fn trace(envelope: &Envelope, host: &str, received_at: i64) -> String {
         .ok()
         .and_then(|moment| jiff::fmt::rfc2822::to_string(&moment).ok())
         .unwrap_or_default();
+    let checks = authentication
+        .map(|authentication| authentication.field(host))
+        .unwrap_or_default();
     format!(
-        "Return-Path: <{}>\r\nReceived: from {} ([{}])\r\n\tby {host} with {protocol};\r\n\t{date}\r\n",
+        "Return-Path: <{}>\r\n{checks}Received: from {} ([{}])\r\n\tby {host} with {protocol};\r\n\t{date}\r\n",
         envelope.from, envelope.helo, envelope.peer
     )
 }
@@ -316,10 +358,12 @@ fn read(id: u64, email: Email) -> Received {
         .and_then(|message| message.body_text(0))
         .map(|text| text.chars().take(MAX_TEXT).collect())
         .unwrap_or_default();
+    let trace = trace_of(&email.message);
     Received {
         id,
         at: email.received_at,
-        tls: tls_of(&email.message),
+        tls: trace.tls,
+        authentication: trace.authentication,
         peer: email.peer,
         helo: email.helo,
         from: email.mail_from,
@@ -331,19 +375,51 @@ fn read(id: u64, email: Email) -> Received {
     }
 }
 
-/// The TLS a message came over, as the `Received` field this server put on top of it
-/// says. Its last ` with ` is this server's: the name the sender greeted with comes
-/// before, and could hold one too.
-fn tls_of(message: &[u8]) -> Option<String> {
-    let top = String::from_utf8_lossy(&message[..message.len().min(4096)]);
-    let (trace, _) = top.split_once(";\r\n")?;
-    let (_, protocol) = trace.rsplit_once(" with ")?;
-    Some(
-        protocol
-            .strip_prefix("ESMTPS (")?
-            .strip_suffix(')')?
-            .to_owned(),
-    )
+/// What this server wrote on top of a message, read back.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct Trace {
+    authentication: Option<Authentication>,
+    tls: Option<String>,
+}
+
+/// Reads the fields [`trace`] put on top of a message. Nothing the sender wrote comes
+/// between them, so none of it can pass for this server's: a message kept before oxploy
+/// checked who sent it has its `Received` field right after `Return-Path`.
+fn trace_of(message: &[u8]) -> Trace {
+    let top = String::from_utf8_lossy(&message[..message.len().min(16 * 1024)]);
+    let mut lines = top.split("\r\n");
+    if !lines
+        .next()
+        .is_some_and(|line| line.starts_with("Return-Path:"))
+    {
+        return Trace::default();
+    }
+    let mut line = lines.next().unwrap_or_default();
+    let mut authentication = None;
+    if line.starts_with("Authentication-Results:") {
+        // Each line of the field but its last ends with a semicolon.
+        let mut field = vec![line];
+        while line.ends_with(';') {
+            line = lines.next().unwrap_or_default();
+            field.push(line);
+        }
+        authentication = Authentication::read(&field);
+        line = lines.next().unwrap_or_default();
+    }
+    if !line.starts_with("Received:") {
+        return Trace::default();
+    }
+    // The line after `from <helo> ([<peer>])`: `by <host> with <protocol>;`.
+    let tls = lines
+        .next()
+        .and_then(|by| by.strip_suffix(';'))
+        .and_then(|by| by.rsplit_once(" with "))
+        .and_then(|(_, protocol)| protocol.strip_prefix("ESMTPS (")?.strip_suffix(')'))
+        .map(str::to_owned);
+    Trace {
+        authentication,
+        tls,
+    }
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -369,7 +445,12 @@ mod tests {
             .local_addr()
             .unwrap()
             .port();
-        let receiver = Receiver::on_port(port, test.store.clone(), None);
+        let receiver = Receiver::new(
+            port,
+            test.store.clone(),
+            None,
+            MessageAuthenticator::new_system_conf().ok(),
+        );
         // gmail.com's MX records point to this name, so this server takes email for it.
         receiver.listen("gmail-smtp-in.l.google.com").await;
         assert_eq!(receiver.listening(), Listening::On);
@@ -405,7 +486,7 @@ mod tests {
         assert!(TcpStream::connect(("127.0.0.1", port)).await.is_err());
 
         // A receiver started again, as after a restart, finds it in the database.
-        let received = Receiver::on_port(port, test.store.clone(), None)
+        let received = Receiver::new(port, test.store.clone(), None, None)
             .received()
             .await
             .unwrap();
@@ -415,15 +496,28 @@ mod tests {
         assert_eq!(received[0].peer, "127.0.0.1");
         assert_eq!(received[0].subject.as_deref(), Some("Hello"));
         let kept = String::from_utf8_lossy(&received[0].message);
-        assert!(kept.starts_with(
-            "Return-Path: <ana@sender.example>\r\nReceived: from sender.example ([127.0.0.1])\r\n\tby gmail-smtp-in.l.google.com with SMTP;\r\n\t"
-        ));
+        // sender.example has no DNS, so there is no SPF record to check, and the message
+        // has neither a signature nor a From field.
+        assert!(
+            kept.starts_with(concat!(
+                "Return-Path: <ana@sender.example>\r\n",
+                "Authentication-Results: gmail-smtp-in.l.google.com;\r\n",
+                "\tspf=none smtp.mailfrom=sender.example;\r\n",
+                "\tdkim=none;\r\n",
+                "\tdmarc=none\r\n",
+                "Received: from sender.example ([127.0.0.1])\r\n",
+                "\tby gmail-smtp-in.l.google.com with SMTP;\r\n\t",
+            )),
+            "{kept}"
+        );
+        let checks = received[0].authentication.as_ref().unwrap();
+        assert_eq!(checks.spf.result, "none");
+        assert_eq!(checks.dmarc.result, "none");
         assert!(kept.ends_with("\r\nSubject: Hello\r\n\r\nA message.\r\n"));
     }
 
-    #[test]
-    fn the_trace_fields_say_where_a_message_came_from() {
-        let mut envelope = Envelope {
+    fn gmail() -> Envelope {
+        Envelope {
             peer: "209.85.220.41".parse().unwrap(),
             helo: "mail-sor-f41.google.com".to_owned(),
             extended: true,
@@ -431,9 +525,21 @@ mod tests {
             from: "ana@gmail.com".to_owned(),
             to: vec!["oi@test.example.com".to_owned()],
             data: Vec::new(),
-        };
+        }
+    }
+
+    fn passed(domain: &str) -> authentication::Verdict {
+        authentication::Verdict {
+            result: "pass".to_owned(),
+            domain: domain.to_owned(),
+            reason: String::new(),
+        }
+    }
+
+    #[test]
+    fn the_trace_fields_say_where_a_message_came_from() {
         assert_eq!(
-            trace(&envelope, "mail.example.com", 1_764_597_731),
+            trace(&gmail(), "mail.example.com", 1_764_597_731, None),
             concat!(
                 "Return-Path: <ana@gmail.com>\r\n",
                 "Received: from mail-sor-f41.google.com ([209.85.220.41])\r\n",
@@ -442,27 +548,69 @@ mod tests {
             )
         );
 
+        let checked = Authentication {
+            spf: passed("gmail.com"),
+            dkim: vec![authentication::Signature {
+                verdict: passed("gmail.com"),
+                selector: "20251104".to_owned(),
+            }],
+            dmarc: passed("gmail.com"),
+            policy: "none".to_owned(),
+        };
+        let envelope = Envelope {
+            tls: Some("version=TLSv1.3 cipher=TLS_AES_128_GCM_SHA256".to_owned()),
+            ..gmail()
+        };
+        let fields = trace(&envelope, "mail.example.com", 1_764_597_731, Some(&checked));
         assert_eq!(
-            tls_of(trace(&envelope, "mail.example.com", 0).as_bytes()),
-            None
+            fields,
+            concat!(
+                "Return-Path: <ana@gmail.com>\r\n",
+                "Authentication-Results: mail.example.com;\r\n",
+                "\tspf=pass smtp.mailfrom=gmail.com;\r\n",
+                "\tdkim=pass header.d=gmail.com header.s=20251104;\r\n",
+                "\tdmarc=pass header.from=gmail.com policy.dmarc=none\r\n",
+                "Received: from mail-sor-f41.google.com ([209.85.220.41])\r\n",
+                "\tby mail.example.com with ESMTPS (version=TLSv1.3 cipher=TLS_AES_128_GCM_SHA256);\r\n",
+                "\tMon, 1 Dec 2025 14:02:11 +0000\r\n",
+            )
+        );
+        let message = format!("{fields}Subject: Hi\r\n\r\nHello\r\n");
+        assert_eq!(
+            trace_of(message.as_bytes()),
+            Trace {
+                authentication: Some(checked),
+                tls: Some("version=TLSv1.3 cipher=TLS_AES_128_GCM_SHA256".to_owned()),
+            }
+        );
+    }
+
+    #[test]
+    fn a_sender_cannot_pass_for_checked_or_encrypted() {
+        // Through the name it greets with, which goes on the line before.
+        let envelope = Envelope {
+            helo: "x with ESMTPS (version=TLSv1.3 cipher=FAKE)".to_owned(),
+            ..gmail()
+        };
+        assert_eq!(
+            trace_of(trace(&envelope, "mail.example.com", 0, None).as_bytes()),
+            Trace::default()
         );
 
-        envelope.tls = Some("version=TLSv1.3 cipher=TLS_AES_256_GCM_SHA384".to_owned());
-        assert!(trace(&envelope, "mail.example.com", 1_764_597_731).contains(
-            "\tby mail.example.com with ESMTPS (version=TLSv1.3 cipher=TLS_AES_256_GCM_SHA384);\r\n"
-        ));
-        assert_eq!(
-            tls_of(trace(&envelope, "mail.example.com", 0).as_bytes()).as_deref(),
-            Some("version=TLSv1.3 cipher=TLS_AES_256_GCM_SHA384")
+        // Through fields of its own, which come after this server's, in a message kept
+        // before oxploy checked who sent email.
+        let message = format!(
+            "{}{}",
+            trace(&gmail(), "mail.example.com", 0, None),
+            concat!(
+                "Authentication-Results: mail.example.com;\r\n",
+                "\tspf=pass smtp.mailfrom=bank.example;\r\n",
+                "\tdkim=none;\r\n",
+                "\tdmarc=pass header.from=bank.example\r\n",
+                "From: bank@bank.example\r\n\r\nPay now\r\n",
+            )
         );
-
-        // A sender cannot pass for encrypted through the name it greets with.
-        envelope.tls = None;
-        envelope.helo = "x with ESMTPS (version=TLSv1.3 cipher=FAKE)".to_owned();
-        assert_eq!(
-            tls_of(trace(&envelope, "mail.example.com", 0).as_bytes()),
-            None
-        );
+        assert_eq!(trace_of(message.as_bytes()), Trace::default());
     }
 
     #[test]

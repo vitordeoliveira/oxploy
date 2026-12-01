@@ -7,7 +7,8 @@
 //! name the sending server greets them with.
 //!
 //! Once it is on, it receives email: see [`receiver`]. Senders may encrypt it with the
-//! certificate oxploy gets for the hostname: see [`certificate`].
+//! certificate oxploy gets for the hostname: see [`certificate`]. Each message is checked
+//! for who sent it: see [`authentication`].
 //!
 //! The records are checked at the DNS servers in charge of each name, not through this
 //! server's resolver. A resolver keeps an answer for as long as its TTL says, a day for
@@ -30,6 +31,7 @@ use super::project::now;
 use crate::db::db;
 use smtp::Recipient;
 
+pub mod authentication;
 pub mod certificate;
 pub mod receiver;
 mod smtp;
