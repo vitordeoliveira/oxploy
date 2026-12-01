@@ -13,6 +13,9 @@
 //!
 //! Caddy sends oxploy the requests an app answered with a server error, which
 //! [`access_log`](super::access_log) writes in the app's log.
+//!
+//! It also answers the checks of Let's Encrypt for a certificate oxploy asks for itself,
+//! such as the mail server's: see [`Challenge`].
 
 use std::net::IpAddr;
 use std::sync::{Arc, LazyLock, Mutex};
@@ -161,6 +164,21 @@ struct Shared {
     ports: Ports,
     status: Mutex<CaddyStatus>,
     changed: Notify,
+    /// The checks of Let's Encrypt that Caddy answers now.
+    challenges: Mutex<Vec<Challenge>>,
+    /// Held while a configuration is loaded, so that an older one never replaces a newer.
+    loading: tokio::sync::Mutex<()>,
+}
+
+/// A check of Let's Encrypt, which asks for `key_authorization` at
+/// `http://<host>/.well-known/acme-challenge/<token>` before it certifies `host`: only
+/// whoever runs the server the name points to can put it there. Port 80 is Caddy's, so
+/// Caddy answers it while the order runs.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Challenge {
+    pub host: String,
+    pub token: String,
+    pub key_authorization: String,
 }
 
 impl Caddy {
@@ -173,14 +191,15 @@ impl Caddy {
                 ports: Ports::from_env(),
                 status: Mutex::new(CaddyStatus::Unknown),
                 changed: Notify::new(),
+                challenges: Mutex::new(Vec::new()),
+                loading: tokio::sync::Mutex::new(()),
             }),
         };
         access_log::listen(caddy.shared.ports.logs.clone());
         let shared = caddy.shared.clone();
         tokio::spawn(async move {
             loop {
-                let status = sync(&shared).await;
-                *shared.status.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = status;
+                sync(&shared).await;
                 tokio::select! {
                     () = shared.changed.notified() => {}
                     () = tokio::time::sleep(CHECK_INTERVAL) => {}
@@ -211,17 +230,47 @@ impl Caddy {
     pub fn changed(&self) {
         self.shared.changed.notify_one();
     }
+
+    /// Answers `challenge` until it is forgotten. Returns once Caddy answers it, or why
+    /// it cannot.
+    pub async fn answer(&self, challenge: Challenge) -> Result<(), String> {
+        lock(&self.shared.challenges).push(challenge);
+        match sync(&self.shared).await {
+            CaddyStatus::Running => Ok(()),
+            CaddyStatus::Unreachable(error) => Err(format!("Caddy does not answer: {error}")),
+            CaddyStatus::Refused(error) => Err(format!("Caddy refused its configuration: {error}")),
+            CaddyStatus::Unknown => Err("Caddy was not reached".to_owned()),
+        }
+    }
+
+    /// Stops answering the challenge of `token`.
+    pub async fn forget(&self, token: &str) {
+        lock(&self.shared.challenges).retain(|challenge| challenge.token != token);
+        sync(&self.shared).await;
+    }
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
 /// Builds the configuration from the database and loads it into Caddy, unless Caddy
-/// already runs it.
+/// already runs it, and keeps how that went.
 async fn sync(shared: &Shared) -> CaddyStatus {
+    let _loading = shared.loading.lock().await;
+    let status = load(shared).await;
+    *lock(&shared.status) = status.clone();
+    status
+}
+
+async fn load(shared: &Shared) -> CaddyStatus {
     let sites = match sites(&shared.db).await {
         Ok(sites) => sites,
         // The database is oxploy's own; Caddy keeps what it runs meanwhile.
         Err(error) => return CaddyStatus::Refused(format!("the domains could not be read: {error}")),
     };
-    let wanted = config(&shared.ports, &sites);
+    let challenges = lock(&shared.challenges).clone();
+    let wanted = config(&shared.ports, &sites, &challenges);
     let admin = shared.ports.admin.clone();
     // `ureq` blocks, so the requests run off the async threads.
     let call = move || {
@@ -347,7 +396,9 @@ fn public_path(domain_path: Option<&str>, strip: bool, path: &str) -> Option<Str
 ///
 /// Both servers log the requests they answer. The log of an app's requests answered
 /// with a server error goes to oxploy, and the rest of the log nowhere.
-pub fn config(ports: &Ports, sites: &[Site]) -> Value {
+///
+/// The `challenges` of Let's Encrypt come first on the HTTP port, where it asks.
+pub fn config(ports: &Ports, sites: &[Site], challenges: &[Challenge]) -> Value {
     let by_address: Vec<Site> = ports
         .public_ips
         .iter()
@@ -369,7 +420,11 @@ pub fn config(ports: &Ports, sites: &[Site]) -> Value {
     });
     let mut servers = serde_json::Map::new();
     for (name, https, port) in [("https", true, ports.https), ("http", false, ports.http)] {
-        let mut routes = Vec::new();
+        let mut routes: Vec<Value> = if https {
+            Vec::new()
+        } else {
+            challenges.iter().map(challenge_route).collect()
+        };
         let on_server: Vec<&Site> = sites.iter().copied().filter(|site| site.https == https).collect();
         for (index, site) in on_server.iter().enumerate() {
             routes.extend(self::routes(site, ports));
@@ -518,6 +573,23 @@ fn routes(site: &Site, ports: &Ports) -> Vec<Value> {
     routes
 }
 
+/// The route that answers a challenge of Let's Encrypt.
+fn challenge_route(challenge: &Challenge) -> Value {
+    json!({
+        "match": [{
+            "host": [challenge.host],
+            "path": [format!("/.well-known/acme-challenge/{}", challenge.token)],
+        }],
+        "handle": [{
+            "handler": "static_response",
+            "status_code": 200,
+            "headers": { "Content-Type": ["application/octet-stream"] },
+            "body": challenge.key_authorization,
+        }],
+        "terminal": true,
+    })
+}
+
 /// A plain 503 answer with `text`, for a domain whose app does not run.
 fn unavailable(text: &str) -> Value {
     json!({
@@ -566,7 +638,7 @@ mod tests {
             hidden_path: Some("/mcp".to_owned()),
             ..site("blog.com", None, true, Upstream::Stopped)
         };
-        let config = config(&ports(), &[app, stopped]);
+        let config = config(&ports(), &[app, stopped], &[]);
         let routes = config["apps"]["http"]["servers"]["https"]["routes"].as_array().unwrap();
         // blog.com sorts first, and its 503 needs no 404 in front.
         assert_eq!(routes[0]["match"][0]["host"], json!(["blog.com"]));
@@ -591,7 +663,7 @@ mod tests {
             app: Some("shop-api".to_owned()),
             ..site("shop.com", None, true, Upstream::App(10_001))
         };
-        let config = config(&ports(), &[app, site("blog.com", None, true, Upstream::Stopped)]);
+        let config = config(&ports(), &[app, site("blog.com", None, true, Upstream::Stopped)], &[]);
         let server = &config["apps"]["http"]["servers"]["https"];
         assert_eq!(server["logs"], json!({}));
         assert_eq!(
@@ -618,6 +690,7 @@ mod tests {
                 site("shop.com", None, true, Upstream::App(10_001)),
                 site("blog.test", None, false, Upstream::NotDeployed),
             ],
+            &[],
         );
         let servers = &config["apps"]["http"]["servers"];
         assert_eq!(servers["https"]["listen"], json!([":443"]));
@@ -637,7 +710,7 @@ mod tests {
             strip_path: true,
             ..site("shop.com", Some("/api"), true, Upstream::App(10_002))
         };
-        let config = config(&ports(), &[site("shop.com", None, true, Upstream::App(10_001)), api]);
+        let config = config(&ports(), &[site("shop.com", None, true, Upstream::App(10_001)), api], &[]);
         let routes = &config["apps"]["http"]["servers"]["https"]["routes"];
         assert_eq!(routes[0]["match"][0]["path"], json!(["/api", "/api/*"]));
         assert_eq!(routes[0]["handle"][0]["strip_path_prefix"], "/api");
@@ -651,7 +724,7 @@ mod tests {
         assert_eq!(panel_address(Some("0.0.0.0"), 8000), "127.0.0.1:8000");
         assert_eq!(panel_address(Some("10.0.0.5"), 3000), "10.0.0.5:3000");
         assert_eq!(panel_address(Some("::1"), 3000), "[::1]:3000");
-        let config = config(&ports(), &[site("panel.com", None, true, Upstream::Panel)]);
+        let config = config(&ports(), &[site("panel.com", None, true, Upstream::Panel)], &[]);
         let route = &config["apps"]["http"]["servers"]["https"]["routes"][0];
         assert_eq!(route["handle"][0]["upstreams"][0]["dial"], "127.0.0.1:3000");
     }
@@ -663,7 +736,7 @@ mod tests {
             ..ports()
         };
         assert_eq!(with_addresses.panel_urls(), ["https://203.0.114.7", "https://10.0.0.5"]);
-        let built = config(&with_addresses, &[]);
+        let built = config(&with_addresses, &[], &[]);
         // Hosts sort as text, so 10.0.0.5 comes first.
         let route = &built["apps"]["http"]["servers"]["https"]["routes"][1];
         assert_eq!(route["match"][0]["host"], json!(["203.0.114.7"]));
@@ -674,12 +747,41 @@ mod tests {
         assert_eq!(policies[1]["subjects"], json!(["10.0.0.5"]));
         assert_eq!(policies[1]["issuers"], json!([{ "module": "internal" }]));
         // Without public addresses, the configuration stays as it was.
-        assert_eq!(config(&ports(), &[])["apps"].get("tls"), None);
+        assert_eq!(config(&ports(), &[], &[])["apps"].get("tls"), None);
+    }
+
+    #[test]
+    fn challenges_of_lets_encrypt_are_answered_first_on_the_http_port() {
+        let challenge = Challenge {
+            host: "mail.example.com".to_owned(),
+            token: "abc".to_owned(),
+            key_authorization: "abc.thumbprint".to_owned(),
+        };
+        let built = config(
+            &ports(),
+            &[
+                site("shop.com", None, true, Upstream::App(10_001)),
+                site("blog.test", None, false, Upstream::NotDeployed),
+            ],
+            std::slice::from_ref(&challenge),
+        );
+        let servers = &built["apps"]["http"]["servers"];
+        assert_eq!(
+            servers["http"]["routes"][0]["match"][0],
+            json!({ "host": ["mail.example.com"], "path": ["/.well-known/acme-challenge/abc"] })
+        );
+        assert_eq!(servers["http"]["routes"][0]["handle"][0]["body"], "abc.thumbprint");
+        assert_eq!(servers["http"]["routes"][1]["match"][0]["host"], json!(["blog.test"]));
+        assert_eq!(servers["https"]["routes"].as_array().map(Vec::len), Some(1));
+
+        // With only HTTPS domains, the HTTP port gets a server of its own for it.
+        let built = config(&ports(), &[site("shop.com", None, true, Upstream::App(10_001))], &[challenge]);
+        assert_eq!(built["apps"]["http"]["servers"]["http"]["listen"], json!([":80"]));
     }
 
     #[test]
     fn hosts_with_only_paths_answer_404_elsewhere() {
-        let config = config(&ports(), &[site("api.com", Some("/v1"), false, Upstream::App(10_001))]);
+        let config = config(&ports(), &[site("api.com", Some("/v1"), false, Upstream::App(10_001))], &[]);
         let routes = &config["apps"]["http"]["servers"]["http"]["routes"];
         assert_eq!(routes[1]["match"][0], json!({ "host": ["api.com"] }));
         assert_eq!(routes[1]["handle"][0]["status_code"], 404);
@@ -690,6 +792,7 @@ mod tests {
         let config = config(
             &ports(),
             &[Site { redirect_www: true, ..site("shop.com", None, true, Upstream::Stopped) }],
+            &[],
         );
         let routes = &config["apps"]["http"]["servers"]["https"]["routes"];
         assert_eq!(routes[1]["match"][0]["host"], json!(["www.shop.com"]));

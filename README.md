@@ -72,6 +72,11 @@ Caddy also sends oxploy the requests an app answered with a server error, at
 `127.0.0.1:2020` unless `OXPLOY_CADDY_LOGS` says otherwise, and oxploy writes them in the
 app's log: an app may answer 500 without printing why, and Caddy answers 502 when the app
 does not answer.
+The mail server's certificate, which lets other mail servers encrypt what they send it
+with STARTTLS, oxploy gets from Let's Encrypt itself, since Caddy keeps its keys where only
+it may read them. Caddy answers Let's Encrypt's check on port 80 for it, and oxploy keeps
+the certificate, its key and its Let's Encrypt account in `mail-tls` in its data folder,
+readable by its user alone, and renews it when a third of its life is left.
 A service without a domain the first time it goes live gets one at the server's public
 IPv4 address through [sslip.io](https://sslip.io), such as
 `shop-api.203-0-113-7.sslip.io`, over HTTPS, so it opens without a DNS record. oxploy

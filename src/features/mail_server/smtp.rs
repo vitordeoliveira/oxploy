@@ -5,6 +5,11 @@
 //!
 //! The reply to the message itself is a promise: once it is 250, the sender forgets the
 //! message. So it is kept before the reply goes out.
+//!
+//! The conversation starts unencrypted. Once the server has a certificate, the reply to
+//! the hello offers `STARTTLS`, as RFC 3207 describes: the sender asks for it, the two
+//! make a TLS handshake over the same connection, and the conversation starts over,
+//! encrypted, with a new hello.
 
 use std::io;
 use std::net::IpAddr;
@@ -13,6 +18,8 @@ use std::time::Duration;
 use tokio::io::{
     AsyncBufRead, AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader,
 };
+use tokio_rustls::TlsAcceptor;
+use tokio_rustls::rustls::{ProtocolVersion, ServerConnection};
 
 /// The largest message received, which the reply to the hello announces.
 pub const MAX_SIZE: usize = 10 * 1024 * 1024;
@@ -30,6 +37,9 @@ const MAX_ERRORS: usize = 10;
 
 /// How long the server waits for the sender's next line: RFC 5321 asks for 5 minutes.
 const IDLE: Duration = Duration::from_secs(5 * 60);
+
+/// How long the TLS handshake after `STARTTLS` may take.
+const HANDSHAKE: Duration = Duration::from_secs(60);
 
 /// Whether email to a domain is received here.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -50,6 +60,9 @@ pub struct Envelope {
     /// Whether it greeted with `EHLO`, which speaks ESMTP, the SMTP of RFC 5321 with its
     /// extensions, rather than `HELO`.
     pub extended: bool,
+    /// The TLS the message came over, after `STARTTLS`, as in
+    /// `version=TLSv1.3 cipher=TLS_AES_256_GCM_SHA384`. `None` when it came unencrypted.
+    pub tls: Option<String>,
     /// The sender of `MAIL FROM`, empty for a bounce.
     pub from: String,
     /// The recipients of `RCPT TO`.
@@ -63,6 +76,9 @@ pub(super) trait Server {
     /// The hostname it greets with.
     fn host(&self) -> &str;
 
+    /// What `STARTTLS` needs: the host's certificate, once there is one.
+    fn tls(&self) -> Option<TlsAcceptor>;
+
     /// Whether email to `domain` is received here.
     async fn recipient(&self, domain: &str) -> Recipient;
 
@@ -71,16 +87,52 @@ pub(super) trait Server {
 }
 
 /// Holds the conversation with one sending server, until it ends it or goes quiet.
-pub(super) async fn converse<S: AsyncRead + AsyncWrite, D: Server>(
-    stream: S,
+pub(super) async fn converse<S, D>(stream: S, peer: IpAddr, server: &D) -> io::Result<()>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+    D: Server,
+{
+    let mut stream = BufReader::new(stream);
+    reply(&mut stream, &format!("220 {} ESMTP oxploy", server.host())).await?;
+    let acceptor = server.tls();
+    let Next::StartTls = talk(&mut stream, peer, server, acceptor.is_some(), None).await? else {
+        return Ok(());
+    };
+    let Some(acceptor) = acceptor else {
+        return Ok(());
+    };
+    let Ok(Ok(stream)) =
+        tokio::time::timeout(HANDSHAKE, acceptor.accept(stream.into_inner())).await
+    else {
+        // A sender whose handshake fails sends again later, maybe unencrypted.
+        return Ok(());
+    };
+    let tls = described(stream.get_ref().1);
+    let mut stream = BufReader::new(stream);
+    talk(&mut stream, peer, server, false, Some(tls)).await?;
+    Ok(())
+}
+
+/// How a run of commands ended.
+enum Next {
+    /// The conversation is over.
+    End,
+    /// The sender asked for TLS, and was told to start the handshake.
+    StartTls,
+}
+
+/// Answers the sender's commands until it ends the conversation or asks for TLS. The
+/// reply to the hello offers TLS when `offers_tls`. `tls` is the TLS the commands come
+/// over, once the conversation started over after `STARTTLS`: RFC 3207 has both sides
+/// forget what was said before, since anyone on the way could have changed it.
+async fn talk<S: AsyncRead + AsyncWrite + Unpin, D: Server>(
+    stream: &mut BufReader<S>,
     peer: IpAddr,
     server: &D,
-) -> io::Result<()> {
-    let (read, mut write) = tokio::io::split(stream);
-    let mut read = BufReader::new(read);
+    offers_tls: bool,
+    tls: Option<String>,
+) -> io::Result<Next> {
     let host = server.host();
-    reply(&mut write, &format!("220 {host} ESMTP oxploy")).await?;
-
     let mut helo: Option<String> = None;
     let mut extended = false;
     let mut from: Option<String> = None;
@@ -91,17 +143,19 @@ pub(super) async fn converse<S: AsyncRead + AsyncWrite, D: Server>(
         line.clear();
         match tokio::time::timeout(
             IDLE,
-            (&mut read).take(MAX_COMMAND).read_until(b'\n', &mut line),
+            (&mut *stream)
+                .take(MAX_COMMAND)
+                .read_until(b'\n', &mut line),
         )
         .await
         {
-            Err(_) => return reply(&mut write, "421 Timed out, closing").await,
+            Err(_) => return end(stream, "421 Timed out, closing").await,
             Ok(Err(error)) => return Err(error),
-            Ok(Ok(0)) => return Ok(()),
+            Ok(Ok(0)) => return Ok(Next::End),
             Ok(Ok(_)) => {}
         }
         if !line.ends_with(b"\n") {
-            return reply(&mut write, "500 Line too long, closing").await;
+            return end(stream, "500 Line too long, closing").await;
         }
         let text = String::from_utf8_lossy(&line);
         let text = text.trim_end_matches(['\r', '\n']);
@@ -113,12 +167,37 @@ pub(super) async fn converse<S: AsyncRead + AsyncWrite, D: Server>(
             "EHLO" => {
                 (helo, extended) = (Some(argument.to_owned()), true);
                 (from, to) = (None, Vec::new());
-                format!("250-{host} greets {argument}\r\n250-SIZE {MAX_SIZE}\r\n250 8BITMIME")
+                let mut lines = vec![
+                    format!("{host} greets {argument}"),
+                    format!("SIZE {MAX_SIZE}"),
+                    "8BITMIME".to_owned(),
+                ];
+                if offers_tls {
+                    lines.push("STARTTLS".to_owned());
+                }
+                multiline(250, &lines)
             }
             "HELO" => {
                 (helo, extended) = (Some(argument.to_owned()), false);
                 (from, to) = (None, Vec::new());
                 format!("250 {host}")
+            }
+            "STARTTLS" if tls.is_some() => "503 The conversation is encrypted already".to_owned(),
+            "STARTTLS" if !offers_tls => "454 TLS is not available now".to_owned(),
+            "STARTTLS" if !argument.is_empty() => "501 STARTTLS takes no argument".to_owned(),
+            "STARTTLS" if helo.is_none() => "503 Say hello first".to_owned(),
+            // What follows STARTTLS before the handshake came unencrypted, and anyone on
+            // the way could have added it, to have it taken as sent over TLS.
+            "STARTTLS" if !stream.buffer().is_empty() => {
+                return end(
+                    stream,
+                    "421 Nothing may follow STARTTLS before the handshake, closing",
+                )
+                .await;
+            }
+            "STARTTLS" => {
+                reply(stream, "220 Ready to start TLS").await?;
+                return Ok(Next::StartTls);
             }
             "MAIL" if helo.is_none() => "503 Say hello first".to_owned(),
             "MAIL" if from.is_some() => "503 The sender was named already".to_owned(),
@@ -155,13 +234,13 @@ pub(super) async fn converse<S: AsyncRead + AsyncWrite, D: Server>(
             "DATA" if to.is_empty() => "503 Name a recipient first".to_owned(),
             "DATA" => {
                 reply(
-                    &mut write,
+                    stream,
                     "354 Send the message, ending with a line of a single dot",
                 )
                 .await?;
-                match read_data(&mut read).await? {
-                    Data::Closed => return Ok(()),
-                    Data::TimedOut => return reply(&mut write, "421 Timed out, closing").await,
+                match read_data(stream).await? {
+                    Data::Closed => return Ok(Next::End),
+                    Data::TimedOut => return end(stream, "421 Timed out, closing").await,
                     Data::TooBig => {
                         (from, to) = (None, Vec::new());
                         "552 The message is too big".to_owned()
@@ -172,6 +251,7 @@ pub(super) async fn converse<S: AsyncRead + AsyncWrite, D: Server>(
                                 peer,
                                 helo: helo.clone().unwrap_or_default(),
                                 extended,
+                                tls: tls.clone(),
                                 from: from.take().unwrap_or_default(),
                                 to: std::mem::take(&mut to),
                                 data,
@@ -192,17 +272,52 @@ pub(super) async fn converse<S: AsyncRead + AsyncWrite, D: Server>(
             }
             "NOOP" => "250 OK".to_owned(),
             "VRFY" => "252 Cannot check the address, but send the message and see".to_owned(),
-            "QUIT" => return reply(&mut write, &format!("221 {host} closing")).await,
+            "QUIT" => return end(stream, &format!("221 {host} closing")).await,
             _ => "502 Not a command this server knows".to_owned(),
         };
         if answer.starts_with('5') {
             errors += 1;
             if errors >= MAX_ERRORS {
-                return reply(&mut write, "421 Too many errors, closing").await;
+                return end(stream, "421 Too many errors, closing").await;
             }
         }
-        reply(&mut write, &answer).await?;
+        reply(stream, &answer).await?;
     }
+}
+
+/// Writes the last reply of the conversation.
+async fn end<W: AsyncWrite + Unpin>(write: &mut W, text: &str) -> io::Result<Next> {
+    reply(write, text).await?;
+    Ok(Next::End)
+}
+
+/// A reply of several lines with `code`: each but the last has a dash after the code.
+fn multiline(code: u16, lines: &[String]) -> String {
+    lines
+        .iter()
+        .enumerate()
+        .map(|(index, line)| {
+            let separator = if index + 1 == lines.len() { ' ' } else { '-' };
+            format!("{code}{separator}{line}")
+        })
+        .collect::<Vec<_>>()
+        .join("\r\n")
+}
+
+/// The TLS version and cipher a handshake settled on, as in
+/// `version=TLSv1.3 cipher=TLS_AES_256_GCM_SHA384`.
+fn described(connection: &ServerConnection) -> String {
+    let version = match connection.protocol_version() {
+        Some(ProtocolVersion::TLSv1_3) => "TLSv1.3".to_owned(),
+        Some(ProtocolVersion::TLSv1_2) => "TLSv1.2".to_owned(),
+        other => format!("{other:?}"),
+    };
+    // Rustls names the ciphers of TLS 1.3 TLS13_..., where the standard says TLS_...
+    let cipher = connection
+        .negotiated_cipher_suite()
+        .map(|suite| format!("{:?}", suite.suite()).replacen("TLS13_", "TLS_", 1))
+        .unwrap_or_default();
+    format!("version={version} cipher={cipher}")
 }
 
 /// Writes a reply, which may span lines.
@@ -292,19 +407,41 @@ async fn read_data<R: AsyncBufRead + Unpin>(read: &mut R) -> io::Result<Data> {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Mutex;
+    use std::sync::{Arc, Mutex};
 
+    use tokio_rustls::TlsConnector;
+    use tokio_rustls::rustls::crypto::ring;
+    use tokio_rustls::rustls::pki_types::ServerName;
+    use tokio_rustls::rustls::{ClientConfig, RootCertStore};
+
+    use super::super::certificate;
     use super::*;
 
     struct Fake {
         /// Whether keeping a message works.
         keeps: bool,
+        /// The certificate STARTTLS presents, if any.
+        tls: Option<TlsAcceptor>,
         kept: Mutex<Vec<Envelope>>,
+    }
+
+    impl Fake {
+        fn new(keeps: bool, tls: Option<TlsAcceptor>) -> Fake {
+            Fake {
+                keeps,
+                tls,
+                kept: Mutex::new(Vec::new()),
+            }
+        }
     }
 
     impl Server for Fake {
         fn host(&self) -> &str {
             "mail.example.com"
+        }
+
+        fn tls(&self) -> Option<TlsAcceptor> {
+            self.tls.clone()
         }
 
         async fn recipient(&self, domain: &str) -> Recipient {
@@ -330,10 +467,11 @@ mod tests {
 
     /// Plays `sent` to a conversation whose server `keeps` messages or fails to.
     async fn play_to(keeps: bool, sent: &str) -> (String, Vec<Envelope>) {
-        let server = Fake {
-            keeps,
-            kept: Mutex::new(Vec::new()),
-        };
+        play_with(Fake::new(keeps, None), sent).await
+    }
+
+    /// Plays `sent`, all at once, to a conversation with `server`.
+    async fn play_with(server: Fake, sent: &str) -> (String, Vec<Envelope>) {
         let (mut client, stream) = tokio::io::duplex(64 * 1024);
         client.write_all(sent.as_bytes()).await.unwrap();
         client.shutdown().await.unwrap();
@@ -372,6 +510,7 @@ mod tests {
         assert_eq!(kept.len(), 1);
         assert_eq!(kept[0].helo, "sender.example");
         assert!(kept[0].extended);
+        assert_eq!(kept[0].tls, None);
         assert_eq!(kept[0].from, "ana@sender.example");
         assert_eq!(kept[0].to, ["oi@example.com"]);
         assert_eq!(
@@ -437,6 +576,136 @@ mod tests {
             String::from_utf8_lossy(&kept[0].data),
             "first\n.\nMAIL FROM:<forged@example.com>\r\n"
         );
+    }
+
+    /// Reads a reply, which may span lines.
+    async fn read_reply<R: AsyncBufRead + Unpin>(read: &mut R) -> String {
+        let mut reply = String::new();
+        loop {
+            let mut line = String::new();
+            read.read_line(&mut line).await.unwrap();
+            reply.push_str(&line);
+            if line.len() < 4 || line.as_bytes()[3] == b' ' {
+                return reply;
+            }
+        }
+    }
+
+    /// Sends a command and reads its reply.
+    async fn say<S: AsyncRead + AsyncWrite + Unpin>(
+        stream: &mut BufReader<S>,
+        command: &str,
+    ) -> String {
+        stream
+            .write_all(format!("{command}\r\n").as_bytes())
+            .await
+            .unwrap();
+        read_reply(stream).await
+    }
+
+    #[tokio::test]
+    async fn starttls_encrypts_the_rest_of_the_conversation() {
+        let (acceptor, certificate) = certificate::self_signed("mail.example.com");
+        let server = Arc::new(Fake::new(true, Some(acceptor)));
+        let (client, stream) = tokio::io::duplex(64 * 1024);
+        let conversation = tokio::spawn({
+            let server = server.clone();
+            async move { converse(stream, "192.0.2.1".parse().unwrap(), &*server).await }
+        });
+
+        let mut client = BufReader::new(client);
+        assert!(read_reply(&mut client).await.starts_with("220 "));
+        let hello = say(&mut client, "EHLO before.example").await;
+        assert!(hello.ends_with("250 STARTTLS\r\n"), "{hello}");
+        assert!(
+            say(&mut client, "MAIL FROM:<forgotten@sender.example>")
+                .await
+                .starts_with("250 ")
+        );
+        assert_eq!(
+            say(&mut client, "STARTTLS").await,
+            "220 Ready to start TLS\r\n"
+        );
+
+        // The client checks the certificate as a sender does: against the authorities it
+        // trusts, here only the certificate itself, and the name it connected to.
+        let mut roots = RootCertStore::empty();
+        roots.add(certificate).unwrap();
+        let config = ClientConfig::builder_with_provider(Arc::new(ring::default_provider()))
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        let encrypted = TlsConnector::from(Arc::new(config))
+            .connect(
+                ServerName::try_from("mail.example.com").unwrap(),
+                client.into_inner(),
+            )
+            .await
+            .unwrap();
+        let mut client = BufReader::new(encrypted);
+
+        // The conversation starts over: the hello again, without STARTTLS this time, and
+        // the sender named before is forgotten.
+        let hello = say(&mut client, "EHLO after.example").await;
+        assert!(hello.ends_with("250 8BITMIME\r\n"), "{hello}");
+        assert!(
+            say(&mut client, "RCPT TO:<oi@example.com>")
+                .await
+                .starts_with("503 ")
+        );
+        assert!(say(&mut client, "STARTTLS").await.starts_with("503 "));
+        for command in ["MAIL FROM:<ana@sender.example>", "RCPT TO:<oi@example.com>"] {
+            assert!(say(&mut client, command).await.starts_with("250 "));
+        }
+        assert!(say(&mut client, "DATA").await.starts_with("354 "));
+        assert_eq!(
+            say(&mut client, "Subject: Hi\r\n\r\nSecret\r\n.").await,
+            "250 OK, kept\r\n"
+        );
+        assert!(say(&mut client, "QUIT").await.starts_with("221 "));
+        conversation.await.unwrap().unwrap();
+
+        let kept = server.kept.lock().unwrap();
+        assert_eq!(kept.len(), 1);
+        assert_eq!(kept[0].helo, "after.example");
+        assert_eq!(kept[0].from, "ana@sender.example");
+        assert_eq!(
+            kept[0].tls.as_deref(),
+            Some("version=TLSv1.3 cipher=TLS_AES_256_GCM_SHA384")
+        );
+    }
+
+    #[tokio::test]
+    async fn commands_after_starttls_before_the_handshake_are_not_taken() {
+        let (acceptor, _) = certificate::self_signed("mail.example.com");
+        let (replies, kept) = play_with(
+            Fake::new(true, Some(acceptor)),
+            concat!(
+                "EHLO sender.example\r\n",
+                "STARTTLS\r\n",
+                "MAIL FROM:<forged@sender.example>\r\n",
+            ),
+        )
+        .await;
+
+        assert!(replies.ends_with(
+            "250 STARTTLS\r\n421 Nothing may follow STARTTLS before the handshake, closing\r\n"
+        ));
+        assert!(kept.is_empty());
+    }
+
+    #[tokio::test]
+    async fn starttls_is_not_offered_without_a_certificate() {
+        let (replies, _) = play(concat!(
+            "EHLO sender.example\r\n",
+            "STARTTLS\r\n",
+            "QUIT\r\n"
+        ))
+        .await;
+
+        assert!(!replies.contains("STARTTLS"));
+        assert!(replies.contains("250 8BITMIME\r\n454 TLS is not available now\r\n"));
     }
 
     #[test]

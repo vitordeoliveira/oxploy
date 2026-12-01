@@ -8,6 +8,7 @@ argon2 = "0.6"
 base64 = "0.23.1"
 getrandom = "0.4.3"
 hickory-resolver = "0.26"
+instant-acme = { version = "0.8.5", default-features = false, features = ["ring", "hyper-rustls", "rcgen"] }
 jiff = "0.2.39"
 jsonwebtoken = { version = "11.1.0", features = ["aws_lc_rs"] }
 libc = "0.2.191"
@@ -20,9 +21,11 @@ sysinfo = { version = "0.40", default-features = false, features = ["disk", "net
 toasty = { version = "0.11", features = ["migration", "sqlite"] }
 toasty-cli = "0.11"
 tokio = { version = "1.51.1", features = ["io-util", "macros", "net", "process", "rt-multi-thread", "sync", "time"] }
+tokio-rustls = { version = "0.26.6", default-features = false, features = ["logging", "tls12", "ring"] }
 topcoat = { version = "0.11.0", default-features = false, features = ["asset", "cookie", "discover", "font-fontsource", "icon-iconify", "router", "runtime", "serve", "session", "tailwind", "ui", "view"] }
 topcoat-asset = { version = "0.11.0", features = ["bundler"] }
 ureq = { version = "3.5.1", default-features = false, features = ["json", "rustls"] }
+x509-parser = "0.18.1"
 
 [build-dependencies]
 topcoat = { version = "0.11.0", default-features = false, features = ["icon-iconify", "tailwind"] }
@@ -34,3 +37,6 @@ debug = "line-tables-only"
 # Speed up compilation by skipping debug information for dependencies.
 [profile.dev.package."*"]
 debug = false
+
+[dev-dependencies]
+rcgen = "0.14.10"

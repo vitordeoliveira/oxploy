@@ -32,6 +32,7 @@ use crate::components::switch::switch;
 use crate::db::db;
 use crate::features::caddy::{Caddy, CaddyStatus};
 use crate::features::domain::{self, PanelDomain, Resolution};
+use crate::features::mail_server::certificate::CertificateStatus;
 use crate::features::mail_server::receiver::{self, Listening, Received, Receiver};
 use crate::features::mail_server::{self, MailServer, Reverse};
 use crate::features::telemetry::{self, Telemetry};
@@ -414,10 +415,14 @@ async fn mail_dns(cx: &Cx) -> Result<impl View> {
     let port = port_check(port_open);
     let receiver = Receiver::get(cx);
     let listening = listening_check(&receiver.listening(), receiver.port());
+    let tls = mail.as_ref().map(|mail| tls_check(&receiver.certificate(&mail.host)));
 
     Ok(view! {
         if let Some(mail) = &mail {
             check_line(check: &listening)
+            if let Some(tls) = &tls {
+                check_line(check: tls)
+            }
             if let Some(address) = address.map(|address| address.to_string()) {
                 <div class="flex flex-col divide-y divide-border rounded-lg border border-border">
                     dns_record(kind: "A", name: &mail.host, value: &address, check: &a)
@@ -493,6 +498,32 @@ fn listening_check(listening: &Listening, port: u16) -> Check {
             "Cannot listen on port {port}: another program listens on it, such as a mail server of the machine."
         )),
         Listening::Failed(error) => Check::Bad(format!("Cannot listen on port {port}: {error}.")),
+    }
+}
+
+/// Whether senders can encrypt the email they send here.
+fn tls_check(status: &CertificateStatus) -> Check {
+    let date = |seconds: i64| {
+        time_zone::at(jiff::Timestamp::from_second(seconds).unwrap_or_default())
+            .strftime("%Y-%m-%d")
+            .to_string()
+    };
+    match (status.valid_until, &status.error, status.asking) {
+        (Some(until), None, _) => Check::Good(format!(
+            "Senders can encrypt email coming in with STARTTLS. Its certificate, from Let's Encrypt, is valid until {}.",
+            date(until)
+        )),
+        (Some(until), Some(error), _) => Check::Bad(format!(
+            "The certificate is valid until {}, but a new one could not be got: {error}. oxploy tries again every hour.",
+            date(until)
+        )),
+        (None, _, true) => Check::Bad(
+            "Asking Let's Encrypt for a certificate, so that senders can encrypt email coming in. Reload the page in a minute.".to_owned(),
+        ),
+        (None, Some(error), false) => Check::Bad(format!(
+            "Email comes in unencrypted: Let's Encrypt gave no certificate. {error}. oxploy tries again every hour, or when the mail server is turned on again."
+        )),
+        (None, None, false) => Check::Bad("Email comes in unencrypted: there is no certificate yet.".to_owned()),
     }
 }
 
@@ -581,6 +612,7 @@ async fn received_message(message: &Received) -> Result<impl View> {
     let to = message.to.join(", ");
     let envelope_from = if message.from.is_empty() { "<>".to_owned() } else { message.from.clone() };
     let sent_by = format!("{} ({})", message.helo, message.peer);
+    let encryption = message.tls.as_deref().unwrap_or("None: it came unencrypted");
     let size = format!("{:.1} KB", message.message.len() as f64 / 1024.0);
     let original: String = String::from_utf8_lossy(&message.message).chars().take(64 * 1024).collect();
 
@@ -602,6 +634,8 @@ async fn received_message(message: &Received) -> Result<impl View> {
                     <dd class="font-mono break-all text-muted-foreground">(&to)</dd>
                     <dt class="font-medium">"Sent by"</dt>
                     <dd class="font-mono break-all text-muted-foreground">(&sent_by)</dd>
+                    <dt class="font-medium">"Encryption"</dt>
+                    <dd class="font-mono break-all text-muted-foreground">(encryption)</dd>
                     <dt class="font-medium">"Size"</dt>
                     <dd class="text-muted-foreground">(&size)</dd>
                 </dl>
