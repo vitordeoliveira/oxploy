@@ -399,19 +399,28 @@ fn status_code(status: AppStatus) -> &'static str {
         AppStatus::Deploying => "deploying",
         AppStatus::Running => "running",
         AppStatus::Restarting => "restarting",
+        AppStatus::Crashing => "crashing",
         AppStatus::Stopped => "stopped",
     }
 }
 
 /// How often the app exited on its own since a deployment or the user last started it,
-/// as this run of the panel saw it, and when and how it last did.
+/// as this run of the panel saw it, when and how it last did and the last line it wrote
+/// before, how many times in a row, and when oxploy starts it again.
 fn crashes(deployer: &Deployer, service_id: u64) -> Value {
-    let Exits { count, last } = deployer.exits(service_id);
-    let (at, how) = match last {
-        Some((at, how)) => (Some(system_moment(at)), Some(how)),
-        None => (None, None),
+    let Exits { count, last, in_a_row, retry_at } = deployer.exits(service_id);
+    let (at, how, said) = match last {
+        Some(exit) => (Some(system_moment(exit.at)), Some(exit.how), exit.said),
+        None => (None, None, None),
     };
-    json!({ "count": count, "last_at": at, "last_how": how })
+    json!({
+        "count": count,
+        "in_a_row": in_a_row,
+        "last_at": at,
+        "last_how": how,
+        "last_said": said,
+        "next_start_at": retry_at.map(system_moment),
+    })
 }
 
 /// A moment in seconds since the Unix epoch, in the panel's time zone, such as

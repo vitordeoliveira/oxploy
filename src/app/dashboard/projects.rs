@@ -268,6 +268,7 @@ async fn deploy_status(status: AppStatus) -> Result<impl View> {
         AppStatus::Deploying => ("Deploying", "animate-pulse bg-primary"),
         AppStatus::Running => ("Running", "bg-emerald-500"),
         AppStatus::Restarting => ("Restarting", "animate-pulse bg-amber-500"),
+        AppStatus::Crashing => ("Crashing", "bg-destructive"),
         AppStatus::Stopped => ("Stopped", "bg-muted-foreground/60"),
     };
 

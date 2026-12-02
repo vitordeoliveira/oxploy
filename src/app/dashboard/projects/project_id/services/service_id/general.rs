@@ -19,6 +19,7 @@ use super::super::super::ProjectId;
 use super::hosts::option_switch;
 use super::{ServiceId, ServiceTab, current_service, docker_unavailable, settings_card};
 use crate::app::dashboard::git;
+use crate::app::dashboard::monitoring::server_clock;
 use crate::app::dashboard::projects::created_at;
 use crate::app::dashboard::require_organization;
 use crate::components::button::{ButtonSize, ButtonVariant, button, button_variants};
@@ -502,6 +503,23 @@ pub(super) async fn deploy_card(cx: &Cx, project_id: u64, service_id: u64, chang
     let deploy_url = href!(deploy, ProjectId(project.id), ServiceId(service.id)).resolve(cx);
     let releases = service.builds_with() == BuildKind::Release;
     let stopped = status == AppStatus::Stopped;
+    // Why the app is down, while oxploy waits to start it again.
+    let exits = Deployer::get(cx).exits(service.id);
+    let crash = match status {
+        AppStatus::Restarting | AppStatus::Crashing => exits.last.map(|exit| {
+            let next = exits
+                .retry_at
+                .map(|at| format!(" oxploy starts it again at {}.", server_clock(at)))
+                .unwrap_or_default();
+            let after = match exits.in_a_row {
+                0 | 1 => String::new(),
+                times => format!(", the {} time in a row", ordinal(times)),
+            };
+            let exited = format!("It exited at {} ({}){after}.{next}", server_clock(exit.at), exit.how);
+            (exited, exit.said)
+        }),
+        _ => None,
+    };
     let text = match (status, releases) {
         (AppStatus::NotDeployed, false) => "Fetch the branch, build it and start it.",
         (AppStatus::NotDeployed, true) => "Download the repository's release and start it.",
@@ -509,6 +527,7 @@ pub(super) async fn deploy_card(cx: &Cx, project_id: u64, service_id: u64, chang
         (AppStatus::Running, false) => "Deploying again builds the branch's latest commit and swaps it in.",
         (AppStatus::Running, true) => "Deploying again downloads the newest release and swaps it in.",
         (AppStatus::Restarting, _) => "The app exited, and oxploy is starting it again. Its output is in the Logs tab.",
+        (AppStatus::Crashing, _) => "The app keeps exiting soon after it starts. oxploy starts it again less and less often, every 5 minutes at most, until it stays up or you deploy a fix. Its output is in the Logs tab.",
         (AppStatus::Stopped, false) => "The app is stopped. Start it again, or deploy the latest commit.",
         (AppStatus::Stopped, true) => "The app is stopped. Start it again, or deploy the newest release.",
     };
@@ -609,6 +628,15 @@ pub(super) async fn deploy_card(cx: &Cx, project_id: u64, service_id: u64, chang
                     $(note.get())
                 </p>
             </div>
+            if let Some((exited, said)) = &crash {
+                <div class="flex flex-col gap-1.5 rounded-lg border border-destructive/40 bg-destructive/5 px-3 py-2.5 text-sm">
+                    <span class="text-foreground">(exited)</span>
+                    if let Some(said) = said {
+                        <span class="text-xs text-muted-foreground">"The last line it wrote:"</span>
+                        <code class="font-mono text-xs break-all text-destructive">(said)</code>
+                    }
+                </div>
+            }
             if !has_source {
                 field_description("Save a source below to deploy.")
             }
@@ -633,6 +661,18 @@ pub(super) async fn deploy_card(cx: &Cx, project_id: u64, service_id: u64, chang
             }
         )
     })
+}
+
+/// `n` as an ordinal, such as `3rd`.
+fn ordinal(n: u32) -> String {
+    let suffix = match (n % 10, n % 100) {
+        (_, 11..=13) => "th",
+        (1, _) => "st",
+        (2, _) => "nd",
+        (3, _) => "rd",
+        _ => "th",
+    };
+    format!("{n}{suffix}")
 }
 
 /// The service with this ID in the project with this ID, if both belong to the
@@ -1361,4 +1401,15 @@ pub(super) async fn deploy(cx: &Cx) -> Result<SeeOther> {
 /// The service's page, which opens on this tab.
 fn general_url(cx: &Cx, project: &Project, service: &Service) -> String {
     href!(super::page, ProjectId(project.id), ServiceId(service.id)).resolve(cx)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn writes_ordinals() {
+        let ordinals: Vec<String> = [1, 2, 3, 4, 11, 12, 13, 21, 22, 23, 101, 111].into_iter().map(ordinal).collect();
+        assert_eq!(ordinals, ["1st", "2nd", "3rd", "4th", "11th", "12th", "13th", "21st", "22nd", "23rd", "101st", "111th"]);
+    }
 }

@@ -13,9 +13,9 @@
 
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, OpenOptions};
-use std::io::{self, Write};
+use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::os::unix::process::CommandExt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread;
@@ -44,10 +44,22 @@ const STOP_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// How long an app must run before its earlier crashes stop lengthening the wait
 /// before the next restart.
-const STABLE_AFTER: Duration = Duration::from_secs(60);
+const STABLE_AFTER: Duration = Duration::from_secs(10 * 60);
 
-/// The longest wait before starting a crashed app again.
-const MAX_BACKOFF: Duration = Duration::from_secs(60);
+/// The longest wait before starting a crashed app again. An app that keeps crashing
+/// as it starts, such as over a variable it cannot read, then costs one start every
+/// few minutes.
+const MAX_BACKOFF: Duration = Duration::from_secs(5 * 60);
+
+/// How many crashes in a row, without the app staying up for [`STABLE_AFTER`] between
+/// them, make it crashing rather than restarting.
+pub const CRASH_LOOP: u32 = 3;
+
+/// The most of the end of an app's log read for the last line it wrote.
+const LAST_SAID_LEN: u64 = 8 * 1024;
+
+/// The most characters kept of the last line an app wrote.
+const MAX_SAID_CHARS: usize = 500;
 
 /// The largest an app's log grows before the next start moves it aside.
 const MAX_LOG_LEN: u64 = 10 * 1024 * 1024;
@@ -176,8 +188,22 @@ pub struct Runtime {
 #[derive(Clone, Debug, Default)]
 pub struct Exits {
     pub count: u32,
-    /// When it last exited, and how.
-    pub last: Option<(SystemTime, String)>,
+    pub last: Option<Exit>,
+    /// How many times in a row it exited without staying up for [`STABLE_AFTER`]
+    /// between them: [`CRASH_LOOP`] or more is a crash loop.
+    pub in_a_row: u32,
+    /// When oxploy starts it again, while it waits to.
+    pub retry_at: Option<SystemTime>,
+}
+
+/// One time an app exited on its own, or could not start.
+#[derive(Clone, Debug)]
+pub struct Exit {
+    pub at: SystemTime,
+    /// How it exited, such as `exit status: 1`.
+    pub how: String,
+    /// The last line it wrote before, which often says why, or why it could not start.
+    pub said: Option<String>,
 }
 
 /// A running app.
@@ -292,6 +318,14 @@ impl Runtime {
             .get(&service_id)
             .cloned()
             .unwrap_or_default()
+    }
+
+    /// Whether the service's app keeps exiting soon after it starts: [`CRASH_LOOP`]
+    /// times in a row or more.
+    pub fn is_crashing(&self, service_id: u64) -> bool {
+        lock(&self.exits)
+            .get(&service_id)
+            .is_some_and(|exits| exits.in_a_row >= CRASH_LOOP)
     }
 
     /// Forgets the service's exits and usage, once it is deleted.
@@ -479,8 +513,11 @@ impl Runtime {
                     None => None,
                     Some(process) => match process.exited() {
                         None => {
-                            if process.started.elapsed() > STABLE_AFTER {
-                                crashes.remove(&service.id);
+                            if process.started.elapsed() > STABLE_AFTER && crashes.remove(&service.id).is_some()
+                                && let Some(exits) = lock(&self.exits).get_mut(&service.id)
+                            {
+                                exits.in_a_row = 0;
+                                exits.retry_at = None;
                             }
                             continue;
                         }
@@ -507,17 +544,16 @@ impl Runtime {
                 crash.count += 1;
                 let wait = backoff(crash.count);
                 crash.retry_at = Some(Instant::now() + wait);
+                // Read before oxploy's own lines go below it.
+                let said = last_said(&launch.files.app_log());
                 if left {
                     note(&launch.files, "Stopped the processes the app left running.");
                 }
                 note(
                     &launch.files,
-                    &format!("The app exited ({how}). Starting it again in {}s.", wait.as_secs()),
+                    &format!("The app exited ({how}). Starting it again in {}.", seconds(wait)),
                 );
-                let mut exits = lock(&self.exits);
-                let exits = exits.entry(service.id).or_default();
-                exits.count += 1;
-                exits.last = Some((SystemTime::now(), how));
+                self.record_exit(service.id, crash.count, wait, how, said);
             } else if crash.retry_at.is_none() && self.take_back(&launch) {
                 continue;
             }
@@ -526,11 +562,26 @@ impl Runtime {
             }
             if let Err(error) = self.spawn(&launch) {
                 crash.count += 1;
-                crash.retry_at = Some(Instant::now() + backoff(crash.count));
+                let wait = backoff(crash.count);
+                crash.retry_at = Some(Instant::now() + wait);
                 note(&launch.files, &format!("The app could not start: {error}"));
+                let how = "it could not start".to_owned();
+                self.record_exit(service.id, crash.count, wait, how, Some(error.to_string()));
             }
         }
         Ok(())
+    }
+
+    /// Counts an exit of the service's app, the `in_a_row`th without it staying up in
+    /// between, after which oxploy waits `wait` to start it again.
+    fn record_exit(&self, service_id: u64, in_a_row: u32, wait: Duration, how: String, said: Option<String>) {
+        let mut exits = lock(&self.exits);
+        let exits = exits.entry(service_id).or_default();
+        let at = SystemTime::now();
+        exits.count += 1;
+        exits.in_a_row = in_a_row;
+        exits.retry_at = Some(at + wait);
+        exits.last = Some(Exit { at, how, said });
     }
 
     /// Tracks the process a previous run of the panel started for `launch`, if it still
@@ -870,8 +921,34 @@ async fn deadline_wait(process: &mut Process) {
 /// How long to wait before the next start, after `crashes` crashes in a row: one
 /// second, doubling up to [`MAX_BACKOFF`].
 fn backoff(crashes: u32) -> Duration {
-    let seconds = 1u64 << crashes.saturating_sub(1).min(6);
+    let seconds = 1u64 << crashes.saturating_sub(1).min(16);
     Duration::from_secs(seconds).min(MAX_BACKOFF)
+}
+
+/// A wait as the log says it, such as `8s`, `4m 16s` or `5m`.
+fn seconds(wait: Duration) -> String {
+    match wait.as_secs() {
+        seconds @ ..60 => format!("{seconds}s"),
+        seconds if seconds % 60 == 0 => format!("{}m", seconds / 60),
+        seconds => format!("{}m {}s", seconds / 60, seconds % 60),
+    }
+}
+
+/// The last line an app wrote to its log, at `log`, leaving out the lines oxploy adds,
+/// which start with `==>`. Only the end of the log is read.
+fn last_said(log: &Path) -> Option<String> {
+    let mut log = fs::File::open(log).ok()?;
+    let len = log.metadata().ok()?.len();
+    log.seek(SeekFrom::Start(len.saturating_sub(LAST_SAID_LEN))).ok()?;
+    let mut end = Vec::new();
+    log.read_to_end(&mut end).ok()?;
+    let end = String::from_utf8_lossy(&end);
+    let line = end
+        .lines()
+        .rev()
+        .map(str::trim)
+        .find(|line| !line.is_empty() && !line.starts_with("==>"))?;
+    Some(line.chars().take(MAX_SAID_CHARS).collect())
 }
 
 /// Adds a line from oxploy to the app's log, between the app's own lines.
@@ -918,7 +995,36 @@ mod tests {
 
     #[test]
     fn restarts_wait_longer_after_each_crash() {
-        let waits: Vec<_> = (1..=9).map(|crashes| backoff(crashes).as_secs()).collect();
-        assert_eq!(waits, [1, 2, 4, 8, 16, 32, 60, 60, 60]);
+        let waits: Vec<_> = (1..=11).map(|crashes| backoff(crashes).as_secs()).collect();
+        assert_eq!(waits, [1, 2, 4, 8, 16, 32, 64, 128, 256, 300, 300]);
+        assert_eq!(backoff(u32::MAX), MAX_BACKOFF);
+        assert_eq!(seconds(backoff(4)), "8s");
+        assert_eq!(seconds(backoff(9)), "4m 16s");
+        assert_eq!(seconds(backoff(10)), "5m");
+    }
+
+    #[test]
+    fn finds_the_last_line_the_app_wrote() {
+        let path = std::env::temp_dir().join(format!("oxploy-said-{}.log", std::process::id()));
+        let _ = fs::remove_file(&path);
+        assert_eq!(last_said(&path), None);
+        let log = "==> 2026-12-02 19:53:34 Starting release #81 on 127.0.0.1:10006\n\
+                   listening\n\
+                   could not create the first admin: ADMIN_USER is not a username\n\
+                   \n\
+                   ==> 2026-12-02 19:53:35 GET / answered 502 Bad Gateway in 0 ms\n";
+        fs::write(&path, log).unwrap();
+        assert_eq!(
+            last_said(&path).as_deref(),
+            Some("could not create the first admin: ADMIN_USER is not a username")
+        );
+        // Only oxploy's own lines say nothing of the app.
+        fs::write(&path, "==> 2026-12-02 19:53:34 Starting release #81\n").unwrap();
+        assert_eq!(last_said(&path), None);
+        // A long line is cut, and only the end of a long log is read.
+        let long = format!("{}\n{}\n", "x".repeat(20_000), "y".repeat(800));
+        fs::write(&path, long).unwrap();
+        assert_eq!(last_said(&path), Some("y".repeat(MAX_SAID_CHARS)));
+        fs::remove_file(&path).unwrap();
     }
 }

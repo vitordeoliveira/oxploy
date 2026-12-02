@@ -24,6 +24,7 @@ const DESCRIPTION: &str = "How the server is doing now. The machine: its name, \
     whether Caddy, the web server in front of the apps, runs oxploy's configuration, \
     the deployments in progress, and what the panel, its builds and all the apps \
     together take. And how many apps are running, stopped, restarting after a crash, \
+    crashing as they keep exiting soon after they start, \
     deploying or never deployed, how many are external MCP servers that run \
     elsewhere, and how many are Email services. CPU is the busy share of all CPUs together, from 0 to \
     100.";
@@ -57,6 +58,7 @@ pub async fn call(cx: &Cx, arguments: Value) -> topcoat::Result<Result<Value, St
         "running": 0,
         "stopped": 0,
         "restarting": 0,
+        "crashing": 0,
         "deploying": 0,
         "not_deployed": 0,
         "external": 0,

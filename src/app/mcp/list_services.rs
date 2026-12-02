@@ -22,20 +22,22 @@ pub const NAME: &str = "list_services";
 
 /// The statuses an app can be in, as the tools name them, and the ones of an external
 /// MCP server and of an Email service.
-const STATUSES: [&str; 7] = ["running", "stopped", "restarting", "deploying", "not_deployed", "external", "email"];
+const STATUSES: [&str; 8] = ["running", "stopped", "restarting", "crashing", "deploying", "not_deployed", "external", "email"];
 
 /// What the tool does, for the agent deciding whether to call it.
 const DESCRIPTION: &str = "Lists every app oxploy runs on this server, across all \
     organizations, sorted by organization, project and name. Each has its app_name, \
     which the other tools take; its status: running, stopped by a user, restarting \
-    after it exited on its own, deploying, or not_deployed yet, or external for an MCP \
+    after it exited on its own, crashing when it keeps exiting soon after it starts, \
+    deploying, or not_deployed yet, or external for an MCP \
     server that runs elsewhere, which comes with its mcp_url and nothing oxploy runs, \
     or email for an Email service, which receives email for the project's domains; \
     the port it listens on \
     at 127.0.0.1 and the URLs of its domains; the release that runs, by deployment, \
     commit or GitHub release tag; the CPU and memory it takes now, with how many \
     processes it runs; how often it exited on its own since it was last deployed or \
-    started; and its latest deployment. CPU is the busy share of all CPUs together.";
+    started, how many times in a row, the last line it wrote before, which often says \
+    why, and when oxploy starts it again; and its latest deployment. CPU is the busy share of all CPUs together.";
 
 /// The tool's name, description and arguments, for `tools/list`.
 pub fn definition() -> Value {

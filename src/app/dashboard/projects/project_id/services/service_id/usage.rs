@@ -109,9 +109,10 @@ async fn app_facts(latest: Option<UsageSample>, exits: &Exits, storage: u64) -> 
     let process = latest.and_then(|sample| sample.process);
     let crashes = match (exits.count, &exits.last) {
         (0, _) | (_, None) => "None since the last deploy or restart".to_owned(),
-        (count, Some((at, how))) => format!(
-            "{count} since the last deploy or restart · last at {}, {how}",
-            server_clock(*at),
+        (count, Some(exit)) => format!(
+            "{count} since the last deploy or restart · last at {}, {}",
+            server_clock(exit.at),
+            exit.how,
         ),
     };
 

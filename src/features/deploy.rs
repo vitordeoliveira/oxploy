@@ -63,6 +63,9 @@ pub enum AppStatus {
     Running,
     /// It should run but its process is not up, as after a crash.
     Restarting,
+    /// It keeps exiting soon after it starts, and oxploy starts it again less and less
+    /// often: see [`CRASH_LOOP`](runtime::CRASH_LOOP).
+    Crashing,
     /// The user stopped it.
     Stopped,
 }
@@ -142,6 +145,8 @@ impl Deployer {
             AppStatus::Stopped
         } else if self.runtime.is_running(service.id) {
             AppStatus::Running
+        } else if self.runtime.is_crashing(service.id) {
+            AppStatus::Crashing
         } else {
             AppStatus::Restarting
         }

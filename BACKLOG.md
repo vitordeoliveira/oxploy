@@ -126,7 +126,7 @@ requisições vão: quantas, quantas com erro e em quanto tempo respondem.
 
 **Problema.** O oxploy só sabe se o processo do app está vivo. No deploy, ele espera até 30s
 a porta aceitar uma conexão TCP e volta ao release anterior se o app sair. Depois disso, ele
-só reinicia o app quando o processo cai, esperando de 1 a 60s entre as tentativas. Um app que
+só reinicia o app quando o processo cai, esperando de 1s a 5 min entre as tentativas. Um app que
 escuta na porta mas responde 500, trava ou entra em deadlock continua "Running", e um release
 quebrado que abre a porta substitui um bom no deploy.
 
@@ -178,6 +178,8 @@ acontece com os serviços e responde perguntas sobre eles, como o status de um a
   painel não precisa estar acessível pela internet, o mesmo motivo dos previews.
 - **Eventos, cada um com um switch:**
   - o app caiu e está reiniciando, ou voltou;
+  - o app entrou em "Crashing" (caiu 3 vezes seguidas sem ficar 10 min de pé), com a última
+    linha que ele escreveu, que o oxploy já guarda;
   - o health check falhou, ou voltou;
   - um deploy falhou, ou deu certo (opcional);
   - saiu uma versão nova do oxploy;
