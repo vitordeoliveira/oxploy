@@ -75,9 +75,13 @@ impl Organization {
         Ok(organization.filter(|organization| organization.owner_id == owner.id))
     }
 
-    /// Returns the organization `user` opens after signing in. A user without
-    /// organizations gets one, which becomes their default.
-    pub async fn default_for(cx: &Cx, user: &mut User) -> Result<Organization> {
+    /// Returns the organization `user` opens after signing in, or `None` for a user who
+    /// reaches none, as a member does. A user who reaches the panel without organizations
+    /// gets one, which becomes their default.
+    pub async fn default_for(cx: &Cx, user: &mut User) -> Result<Option<Organization>> {
+        if !user.reaches_panel() {
+            return Ok(None);
+        }
         let mut organizations = Self::owned_by(cx, user).await?;
         if organizations.is_empty() {
             let details = OrganizationDetails {
@@ -88,14 +92,14 @@ impl Organization {
                 .await?
                 .expect("the name is valid");
             user.set_default_organization(cx, organization.id).await?;
-            return Ok(organization);
+            return Ok(Some(organization));
         }
 
         let default = organizations
             .iter()
             .position(|organization| Some(organization.id) == user.default_organization_id)
             .unwrap_or(0);
-        Ok(organizations.swap_remove(default))
+        Ok(Some(organizations.swap_remove(default)))
     }
 
     /// Creates an organization owned by `owner`. Returns `None`, creating nothing, if

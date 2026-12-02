@@ -9,10 +9,6 @@
 //! Making a token sends the browser on to this page with an ID, which shows the token
 //! once. Reloading the page sends the form no more, so it makes no second token.
 
-use std::collections::HashMap;
-use std::sync::{LazyLock, Mutex};
-use std::time::{Duration, Instant};
-
 use serde::Deserialize;
 use topcoat::{
     Result,
@@ -29,6 +25,7 @@ use topcoat::{
 
 use super::projects::created_at;
 use super::projects::project_id::services::service_id::ServiceTab;
+use super::once;
 use super::{panel_url, require_organization, require_server_owner, require_sign_in};
 use crate::components::alert_dialog::alert_dialog;
 use crate::components::button::{ButtonSize, ButtonVariant, button};
@@ -116,48 +113,6 @@ enum Shown {
     Refused(Refused),
 }
 
-/// How long what a form left waits for the page, which the browser opens right away.
-const SHOWN_FOR: Duration = Duration::from_secs(5 * 60);
-
-/// What a form left for one user's next view of the page.
-struct Waiting {
-    user_id: u64,
-    shown: Shown,
-    at: Instant,
-}
-
-/// What the forms left for the page, by the ID they sent the browser back with. Kept in
-/// memory only, as a token is shown once and never stored.
-static WAITING: LazyLock<Mutex<HashMap<String, Waiting>>> = LazyLock::new(Mutex::default);
-
-/// Leaves `shown` for `user_id`'s next view of the page, and returns its ID.
-fn leave(user_id: u64, shown: Shown) -> String {
-    let mut bytes = [0; 16];
-    getrandom::fill(&mut bytes).expect("the system provides random bytes");
-    let id: String = bytes.iter().map(|byte| format!("{byte:02x}")).collect();
-    let mut waiting = WAITING.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-    waiting.retain(|_, left| left.at.elapsed() < SHOWN_FOR);
-    waiting.insert(
-        id.clone(),
-        Waiting {
-            user_id,
-            shown,
-            at: Instant::now(),
-        },
-    );
-    id
-}
-
-/// Takes what was left with `id` for `user_id`, if it is still there.
-fn take(user_id: u64, id: &str) -> Option<Shown> {
-    let mut waiting = WAITING.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-    let left = waiting.get(id)?;
-    if left.user_id != user_id || left.at.elapsed() >= SHOWN_FOR {
-        return None;
-    }
-    waiting.remove(id).map(|left| left.shown)
-}
-
 /// The page's address, with what a form left in `shown`.
 #[query_params]
 struct PageQuery {
@@ -171,7 +126,7 @@ pub async fn page(cx: &Cx) -> Result<impl View> {
     let shown = query_params::<PageQuery>(cx)
         .ok()
         .and_then(|query| query.shown.clone())
-        .and_then(|id| take(signed_in.user.id, &id));
+        .and_then(|id| once::take::<Shown>(signed_in.user.id, &id));
 
     Ok(view! { mcp_view(shown: shown.as_ref()) })
 }
@@ -245,7 +200,7 @@ async fn issue(cx: &Cx, Form(fields): Form<Vec<(String, String)>>) -> Result<See
             for_apps,
         }),
     };
-    let id = leave(signed_in.user.id, shown);
+    let id = once::leave(signed_in.user.id, shown);
     Ok(see_other(format!("{}?shown={id}", href!(page).resolve(cx))))
 }
 

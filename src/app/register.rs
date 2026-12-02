@@ -17,7 +17,7 @@ use crate::components::field::{field, field_description, field_error, field_labe
 use crate::components::input::input;
 use crate::components::password_input::password_input;
 use crate::features::setup_code::SetupCode;
-use crate::features::user::{MIN_PASSWORD_LEN, NewUser, User};
+use crate::features::user::{MIN_PASSWORD_LEN, NewUser, User, looks_like_email};
 
 /// The setup form, as the browser submits it.
 #[derive(Default, Deserialize)]
@@ -136,18 +136,6 @@ fn validate(form: &SetupForm, code_matches: bool) -> SetupErrors {
     }
 }
 
-/// Catches typos such as a missing `@` or domain. It does not prove the address exists.
-fn looks_like_email(email: &str) -> bool {
-    email.split_once('@').is_some_and(|(user, domain)| {
-        !user.is_empty()
-            && !domain.contains('@')
-            && domain.contains('.')
-            && !domain.starts_with('.')
-            && !domain.ends_with('.')
-            && !email.contains(char::is_whitespace)
-    })
-}
-
 /// The setup page: the form filled with `form`, and `errors` under its fields.
 #[component]
 async fn setup(form: SetupForm, errors: SetupErrors) -> Result<impl View> {
@@ -253,10 +241,10 @@ async fn setup(form: SetupForm, errors: SetupErrors) -> Result<impl View> {
     })
 }
 
-/// A labelled input of the setup form, with `hint` and `error` below it. `attrs` go to
-/// the input.
+/// A labelled input of the setup form, or of another form shown before the panel, with
+/// `hint` and `error` below it. `attrs` go to the input.
 #[component]
-async fn setup_field(
+pub(super) async fn setup_field(
     cx: &Cx,
     label: &'static str,
     error: Option<&'static str>,

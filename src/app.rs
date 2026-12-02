@@ -3,7 +3,9 @@ mod login;
 mod logout;
 mod mcp;
 mod onboarding;
+mod password;
 mod register;
+mod welcome;
 
 use topcoat::{
     Result,

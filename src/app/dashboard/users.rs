@@ -1,0 +1,569 @@
+//! The Users page, which only the super admin sees: the people who can sign in to the
+//! panel.
+//!
+//! The super admin adds someone with a temporary password, which the page shows once to
+//! hand over, and gives a new one to someone who forgot theirs or let it expire. They
+//! choose their own password when they sign in. A member reaches nothing of the panel
+//! yet.
+
+use serde::Deserialize;
+use topcoat::{
+    Result,
+    context::Cx,
+    icon::{icon, iconify::iconify_icon},
+    router::{
+        content::Form,
+        error::{RouterErrorExt, SeeOther, see_other},
+        href, page, query_params, route,
+    },
+    runtime::{Event, Signal, signal},
+    view::{View, attributes, component, element_id, view},
+};
+
+use super::projects::created_at;
+use super::{once, panel_url, require_server_owner};
+use crate::components::alert_dialog::alert_dialog;
+use crate::components::button::{ButtonSize, ButtonVariant, button};
+use crate::components::copy_text::copy_text;
+use crate::components::dialog::{
+    dialog, dialog_content, dialog_description, dialog_footer, dialog_header, dialog_title,
+};
+use crate::components::field::{field, field_error, field_label};
+use crate::components::input::input;
+use crate::features::project::now;
+use crate::features::user::{AddError, NewMember, Role, TEMPORARY_PASSWORD_DAYS, User};
+
+/// What a form left for the page to show once, after it sent the browser back.
+enum Shown {
+    /// A temporary password, of a user just added or given a new one.
+    Password(TemporaryPassword),
+    /// The user the add form turned down, to fix in the dialog.
+    Refused(Refused),
+}
+
+/// A temporary password to hand over, which oxploy keeps only the hash of.
+struct TemporaryPassword {
+    name: String,
+    email: String,
+    password: String,
+    /// Whether the user was just added, rather than given a new password.
+    added: bool,
+}
+
+/// The details of a user the add form turned down, and why.
+struct Refused {
+    first_name: String,
+    last_name: String,
+    email: String,
+    problem: AddError,
+}
+
+/// The page's address, with what a form left in `shown`.
+#[query_params]
+struct PageQuery {
+    shown: Option<String>,
+}
+
+/// The Users page, with the temporary password a form just made or the user it turned
+/// down.
+#[page]
+pub async fn page(cx: &Cx) -> Result<impl View> {
+    let signed_in = require_server_owner(cx).await?;
+    let shown = query_params::<PageQuery>(cx)
+        .ok()
+        .and_then(|query| query.shown.clone())
+        .and_then(|id| once::take::<Shown>(signed_in.user.id, &id));
+
+    Ok(view! { users_view(shown: shown.as_ref()) })
+}
+
+#[component]
+async fn users_view(cx: &Cx, shown: Option<&Shown>) -> Result<impl View> {
+    let signed_in = require_server_owner(cx).await?;
+    let (password, refused) = match shown {
+        Some(Shown::Password(password)) => (Some(password), None),
+        Some(Shown::Refused(refused)) => (None, Some(refused)),
+        None => (None, None),
+    };
+    let users = User::list(cx).await?;
+    // A user turned down opens the dialog again, to be fixed.
+    let adding = signal(cx, || refused.is_some());
+    let open_adding = adding.clone();
+    let resetting: Vec<_> = users
+        .iter()
+        .map(|user| signal(&cx.keyed(user.id), || false))
+        .collect();
+    let deleting: Vec<_> = users
+        .iter()
+        .map(|user| signal(&cx.keyed(user.id), || false))
+        .collect();
+
+    Ok(view! {
+        <div class="flex flex-1 flex-col gap-6">
+            <div class="flex flex-wrap items-end justify-between gap-3">
+                <div class="flex min-w-64 flex-1 flex-col gap-1">
+                    <h1 class="text-2xl font-semibold tracking-tight">"Users"</h1>
+                    <p class="text-sm text-muted-foreground">
+                        "The people who can sign in to this server. Someone you add gets a temporary password to choose their own with, and reaches nothing else for now."
+                    </p>
+                </div>
+                button(
+                    attrs: attributes! { type="button" @click=$(|_e: Event| open_adding.set(true)) },
+                    icon(data: iconify_icon!("lucide:user-plus"))
+                    "New user"
+                )
+            </div>
+            <section class="flex flex-col rounded-xl border border-border bg-card">
+                if let Some(password) = password {
+                    temporary_password(password: password)
+                }
+                <ul class="divide-y divide-border">
+                    #[key(user.id)]
+                    for (index, user) in users.iter().enumerate() {
+                        user_row(
+                            user: user,
+                            you: user.id == signed_in.user.id,
+                            resetting: &resetting[index],
+                            deleting: &deleting[index]
+                        )
+                    }
+                </ul>
+            </section>
+        </div>
+        add_dialog(open: &adding, refused: refused)
+        #[key(user.id)]
+        for (index, user) in users.iter().enumerate() {
+            if user.role != Role::SuperAdmin {
+                reset_dialog(open: &resetting[index], user: user)
+                delete_dialog(open: &deleting[index], user: user)
+            }
+        }
+    })
+}
+
+/// The add form, as the browser submits it.
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct AddForm {
+    first_name: String,
+    last_name: String,
+    email: String,
+}
+
+/// Adds a user with a temporary password, and sends the browser on to the page, which
+/// shows it once. Details it turns down go back to the dialog with why.
+#[route(POST "./add")]
+async fn add(cx: &Cx, Form(form): Form<AddForm>) -> Result<SeeOther> {
+    let signed_in = require_server_owner(cx).await?;
+    let new = NewMember {
+        first_name: &form.first_name,
+        last_name: &form.last_name,
+        email: &form.email,
+    };
+    let shown = match User::add(cx, &new).await? {
+        Ok((user, password)) => Shown::Password(TemporaryPassword {
+            name: format!("{} {}", user.first_name, user.last_name),
+            email: user.email,
+            password,
+            added: true,
+        }),
+        Err(problem) => Shown::Refused(Refused {
+            first_name: form.first_name,
+            last_name: form.last_name,
+            email: form.email,
+            problem,
+        }),
+    };
+    let id = once::leave(signed_in.user.id, shown);
+    Ok(see_other(format!("{}?shown={id}", href!(page).resolve(cx))))
+}
+
+/// The form that acts on one user.
+#[derive(Deserialize)]
+struct UserForm {
+    id: u64,
+}
+
+/// Returns the member with this ID. The super admin is not one, so it is not found.
+async fn find_member(cx: &Cx, id: u64) -> Result<User> {
+    let user = User::find(cx, id).await?;
+    Ok(user.filter(|user| user.role != Role::SuperAdmin).ok_or_not_found()?)
+}
+
+/// Gives a member a new temporary password, which signs them out everywhere, and sends
+/// the browser on to the page, which shows it once.
+#[route(POST "./reset")]
+async fn reset(cx: &Cx, Form(form): Form<UserForm>) -> Result<SeeOther> {
+    let signed_in = require_server_owner(cx).await?;
+    let mut user = find_member(cx, form.id).await?;
+    let password = user.reset_password(cx).await?;
+    let shown = Shown::Password(TemporaryPassword {
+        name: format!("{} {}", user.first_name, user.last_name),
+        email: user.email,
+        password,
+        added: false,
+    });
+    let id = once::leave(signed_in.user.id, shown);
+    Ok(see_other(format!("{}?shown={id}", href!(page).resolve(cx))))
+}
+
+/// Deletes a member, which signs them out everywhere.
+#[route(POST "./delete")]
+async fn delete(cx: &Cx, Form(form): Form<UserForm>) -> Result<SeeOther> {
+    require_server_owner(cx).await?;
+    find_member(cx, form.id).await?.remove(cx).await?;
+    Ok(see_other(href!(page).resolve(cx)))
+}
+
+/// The temporary password just made, with a message to send the person.
+#[component]
+async fn temporary_password(cx: &Cx, password: &TemporaryPassword) -> Result<impl View> {
+    let sign_in_url = format!(
+        "{}{}",
+        panel_url(cx).unwrap_or_default(),
+        href!(crate::app::login::page).resolve(cx)
+    );
+    let (what, opening) = if password.added {
+        ("Added ", "Your account on oxploy is ready.")
+    } else {
+        (
+            "New temporary password for ",
+            "Your password on oxploy was reset, and the old one no longer works.",
+        )
+    };
+    let message = format!(
+        "{opening}\n\nSign in at: {sign_in_url}\nEmail: {}\nTemporary password: {}\n\nYou will choose your own password when you sign in. This one works for {TEMPORARY_PASSWORD_DAYS} days.",
+        password.email, password.password,
+    );
+
+    Ok(view! {
+        <div class="flex flex-col gap-3 border-b border-border bg-primary/5 p-5">
+            <div class="flex items-start gap-2">
+                icon(data: iconify_icon!("lucide:key-round"), size: 16, attrs: attributes! { class="mt-0.5 shrink-0 text-primary" })
+                <p class="text-sm">
+                    (what) <strong class="font-medium">(&password.name)</strong>
+                    ". Copy the temporary password now and send it to them: oxploy keeps only its hash, so it cannot show it again. It works for "
+                    (TEMPORARY_PASSWORD_DAYS.to_string())
+                    " days."
+                </p>
+            </div>
+            copy_text(text: &password.password, block: true)
+            <div class="flex flex-col gap-1.5">
+                <p class="text-xs font-medium">"Or a message to send, with where to sign in"</p>
+                copy_text(text: &message, block: true)
+            </div>
+        </div>
+    })
+}
+
+/// One user: who they are, whether they chose their password, and, for a member, the
+/// buttons that give them a new temporary password or delete them.
+#[component]
+async fn user_row(
+    user: &User,
+    you: bool,
+    resetting: &Signal<bool>,
+    deleting: &Signal<bool>,
+) -> Result<impl View> {
+    let initials: String = [&user.first_name, &user.last_name]
+        .iter()
+        .filter_map(|name| name.chars().next())
+        .flat_map(char::to_uppercase)
+        .collect();
+    let is_super_admin = user.role == Role::SuperAdmin;
+    let status = status(user);
+    let open_resetting = resetting.clone();
+    let open_deleting = deleting.clone();
+
+    Ok(view! {
+        <li class="flex flex-wrap items-center gap-x-4 gap-y-2 p-4">
+            <span class="flex size-9 shrink-0 items-center justify-center rounded-md bg-primary/10 text-xs font-semibold text-primary">
+                (initials)
+            </span>
+            <div class="flex min-w-48 flex-1 flex-col">
+                <span class="flex flex-wrap items-center gap-1.5 text-sm font-medium">
+                    (&user.first_name) " " (&user.last_name)
+                    if you {
+                        <span class="text-xs font-normal text-muted-foreground">"(you)"</span>
+                    }
+                    if is_super_admin {
+                        <span class="rounded bg-primary/10 px-1.5 py-0.5 text-[11px] font-medium text-primary">
+                            "Super admin"
+                        </span>
+                    }
+                </span>
+                <span class="truncate text-xs text-muted-foreground">(&user.email)</span>
+            </div>
+            <div class="flex flex-col items-start gap-0.5 text-xs sm:items-end">
+                <span class=(status.class)>(status.label)</span>
+                if let Some(added) = user.created_at {
+                    <span class="text-muted-foreground">"Added " created_at(seconds: added)</span>
+                }
+            </div>
+            if !is_super_admin {
+                <div class="flex items-center gap-1">
+                    button(
+                        variant: ButtonVariant::Ghost,
+                        size: ButtonSize::Icon,
+                        attrs: attributes! {
+                            type="button"
+                            class="text-muted-foreground hover:text-foreground"
+                            title="New temporary password"
+                            aria-label="New temporary password"
+                            @click=$(|_e: Event| open_resetting.set(true))
+                        },
+                        icon(data: iconify_icon!("lucide:key-round"))
+                    )
+                    button(
+                        variant: ButtonVariant::Ghost,
+                        size: ButtonSize::Icon,
+                        attrs: attributes! {
+                            type="button"
+                            class="text-muted-foreground hover:text-destructive"
+                            title="Delete user"
+                            aria-label="Delete user"
+                            @click=$(|_e: Event| open_deleting.set(true))
+                        },
+                        icon(data: iconify_icon!("lucide:trash-2"))
+                    )
+                </div>
+            }
+        </li>
+    })
+}
+
+/// Whether a user chose their password, as a row shows it.
+struct Status {
+    label: String,
+    class: &'static str,
+}
+
+/// Where `user` is: signed in with their own password, or still to, before or after
+/// their temporary password stops working.
+fn status(user: &User) -> Status {
+    const WAITING: &str = "rounded bg-amber-500/10 px-1.5 py-0.5 font-medium text-amber-700 dark:text-amber-400";
+    match user.temporary_password_expires_at {
+        None => Status {
+            label: "Active".to_owned(),
+            class: "rounded bg-emerald-500/10 px-1.5 py-0.5 font-medium text-emerald-700 dark:text-emerald-400",
+        },
+        Some(_) if user.temporary_password_expired() => Status {
+            label: "Temporary password expired".to_owned(),
+            class: "rounded bg-destructive/10 px-1.5 py-0.5 font-medium text-destructive",
+        },
+        Some(expires_at) => Status {
+            label: format!("Waiting for first sign-in · {}", expires_in(expires_at - now())),
+            class: WAITING,
+        },
+    }
+}
+
+/// When a temporary password with `seconds` left stops working, such as `expires in
+/// 6 days`, rounded to the nearest hour or day, so one just made says the whole week.
+fn expires_in(seconds: i64) -> String {
+    let (count, unit) = match seconds {
+        ..3_600 => (1, "hour"),
+        3_600..86_400 => ((seconds + 1_800) / 3_600, "hour"),
+        _ => ((seconds + 43_200) / 86_400, "day"),
+    };
+    match count {
+        1 => format!("expires in 1 {unit}"),
+        count => format!("expires in {count} {unit}s"),
+    }
+}
+
+/// The dialog that adds a user, filled with the details turned down, if any, and why.
+#[component]
+async fn add_dialog(cx: &Cx, open: &Signal<bool>, refused: Option<&Refused>) -> Result<impl View> {
+    let open = open.clone();
+    let title_id = element_id(cx);
+    let first_name_id = element_id(cx);
+    let last_name_id = element_id(cx);
+    let email_id = element_id(cx);
+    let problem = refused.map(|refused| refused.problem);
+    let value = |pick: fn(&Refused) -> &str| refused.map_or("", pick).to_owned();
+    let first_name = value(|refused| &refused.first_name);
+    let last_name = value(|refused| &refused.last_name);
+    let email = value(|refused| &refused.email);
+    let error_on = |fields: &[AddError]| problem.filter(|problem| fields.contains(problem));
+    let first_name_error = error_on(&[AddError::FirstName]);
+    let last_name_error = error_on(&[AddError::LastName]);
+    let email_error = error_on(&[AddError::Email, AddError::Taken]);
+
+    Ok(view! {
+        dialog(
+            open: $(open.get()),
+            attrs: attributes! { aria-labelledby=(&title_id) },
+            dialog_content(
+                dialog_header(
+                    dialog_title(attrs: attributes! { id=(&title_id) }, "New user")
+                    dialog_description(
+                        "oxploy makes a temporary password, shown once, which works for "
+                        (TEMPORARY_PASSWORD_DAYS.to_string())
+                        " days. They choose their own password when they sign in."
+                    )
+                )
+                <form method="post" action=(href!(add)) class="flex flex-col gap-4">
+                    <div class="grid gap-4 sm:grid-cols-2">
+                        field(
+                            field_label(attrs: attributes! { for=(&first_name_id) }, "First name")
+                            input(
+                                attrs: attributes! {
+                                    id=(&first_name_id)
+                                    name="first_name"
+                                    value=(&first_name)
+                                    placeholder="Ana"
+                                    autocomplete="off"
+                                    required=""
+                                    aria-invalid=(first_name_error.is_some().then_some("true"))
+                                }
+                            )
+                            if let Some(error) = first_name_error {
+                                field_error((error.to_string()))
+                            }
+                        )
+                        field(
+                            field_label(attrs: attributes! { for=(&last_name_id) }, "Last name")
+                            input(
+                                attrs: attributes! {
+                                    id=(&last_name_id)
+                                    name="last_name"
+                                    value=(&last_name)
+                                    placeholder="Silva"
+                                    autocomplete="off"
+                                    required=""
+                                    aria-invalid=(last_name_error.is_some().then_some("true"))
+                                }
+                            )
+                            if let Some(error) = last_name_error {
+                                field_error((error.to_string()))
+                            }
+                        )
+                    </div>
+                    field(
+                        field_label(attrs: attributes! { for=(&email_id) }, "Email")
+                        input(
+                            attrs: attributes! {
+                                id=(&email_id)
+                                type="email"
+                                name="email"
+                                value=(&email)
+                                placeholder="ana@example.com"
+                                autocomplete="off"
+                                required=""
+                                aria-invalid=(email_error.is_some().then_some("true"))
+                            }
+                        )
+                        if let Some(error) = email_error {
+                            field_error((error.to_string()))
+                        }
+                    )
+                    dialog_footer(
+                        button(
+                            variant: ButtonVariant::Ghost,
+                            attrs: attributes! { type="button" @click=$(|_e: Event| open.set(false)) },
+                            "Cancel"
+                        )
+                        button(attrs: attributes! { type="submit" }, "Add user")
+                    )
+                </form>
+            )
+        )
+    })
+}
+
+/// A dialog that confirms giving `user` a new temporary password.
+#[component]
+async fn reset_dialog(cx: &Cx, open: &Signal<bool>, user: &User) -> Result<impl View> {
+    let open = open.clone();
+    let title_id = element_id(cx);
+    let description_id = element_id(cx);
+
+    Ok(view! {
+        alert_dialog(
+            open: $(open.get()),
+            attrs: attributes! {
+                aria-labelledby=(&title_id)
+                aria-describedby=(&description_id)
+            },
+            dialog_content(
+                dialog_header(
+                    dialog_title(attrs: attributes! { id=(&title_id) }, "New temporary password")
+                    dialog_description(
+                        attrs: attributes! { id=(&description_id) },
+                        <strong class="font-medium text-foreground">(&user.first_name) " " (&user.last_name)</strong>
+                        "'s current password stops working, and they are signed out everywhere. They choose a new one when they sign in with the temporary password."
+                    )
+                )
+                dialog_footer(
+                    button(
+                        variant: ButtonVariant::Ghost,
+                        attrs: attributes! { type="button" @click=$(|_e: Event| open.set(false)) },
+                        "Cancel"
+                    )
+                    <form method="post" action=(href!(reset))>
+                        <input type="hidden" name="id" value=(user.id.to_string())>
+                        button(attrs: attributes! { type="submit" }, "Make a new password")
+                    </form>
+                )
+            )
+        )
+    })
+}
+
+/// A dialog that confirms deleting `user`.
+#[component]
+async fn delete_dialog(cx: &Cx, open: &Signal<bool>, user: &User) -> Result<impl View> {
+    let open = open.clone();
+    let title_id = element_id(cx);
+    let description_id = element_id(cx);
+
+    Ok(view! {
+        alert_dialog(
+            open: $(open.get()),
+            attrs: attributes! {
+                aria-labelledby=(&title_id)
+                aria-describedby=(&description_id)
+            },
+            dialog_content(
+                dialog_header(
+                    dialog_title(attrs: attributes! { id=(&title_id) }, "Delete user")
+                    dialog_description(
+                        attrs: attributes! { id=(&description_id) },
+                        <strong class="font-medium text-foreground">(&user.first_name) " " (&user.last_name)</strong>
+                        " can no longer sign in, and is signed out everywhere. A deleted user cannot be brought back."
+                    )
+                )
+                dialog_footer(
+                    button(
+                        variant: ButtonVariant::Ghost,
+                        attrs: attributes! { type="button" @click=$(|_e: Event| open.set(false)) },
+                        "Cancel"
+                    )
+                    <form method="post" action=(href!(delete))>
+                        <input type="hidden" name="id" value=(user.id.to_string())>
+                        button(
+                            variant: ButtonVariant::Destructive,
+                            attrs: attributes! { type="submit" },
+                            "Delete"
+                        )
+                    </form>
+                )
+            )
+        )
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn says_when_a_temporary_password_expires() {
+        assert_eq!(expires_in(7 * 86_400), "expires in 7 days");
+        assert_eq!(expires_in(7 * 86_400 - 5), "expires in 7 days");
+        assert_eq!(expires_in(86_400 + 3_600), "expires in 1 day");
+        assert_eq!(expires_in(5 * 3_600 + 60), "expires in 5 hours");
+        assert_eq!(expires_in(60), "expires in 1 hour");
+    }
+}

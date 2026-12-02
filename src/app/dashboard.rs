@@ -3,11 +3,13 @@
 pub mod git;
 pub mod mcp;
 pub mod monitoring;
+mod once;
 mod organizations;
 pub mod projects;
 mod proxy;
 pub mod settings;
 mod update;
+mod users;
 
 use topcoat::{
     Result,
@@ -40,15 +42,23 @@ use crate::features::user::{Role, User};
 use organizations::{OrganizationMenu, organization_dialogs, organization_switcher};
 use update::{update_button, update_dialog};
 
-/// Returns who is signed in, or sends the browser to sign in.
+/// Returns who is signed in, or sends the browser to sign in. A user who still has a
+/// temporary password goes to choose their own first, and one who reaches nothing of
+/// the panel, as a member, to the page that says so.
 ///
 /// The layout below guards the pages, but routes skip layouts, so each route calls this
 /// too.
 pub async fn require_sign_in(cx: &Cx) -> Result<SignedIn> {
-    match UserSession::current(cx).await? {
-        Some(signed_in) => Ok(signed_in),
-        None => Err(see_other(href!(super::login::page).resolve(cx)).into()),
+    let Some(signed_in) = UserSession::current(cx).await? else {
+        return Err(see_other(href!(super::login::page).resolve(cx)).into());
+    };
+    if signed_in.user.has_temporary_password() {
+        return Err(see_other(href!(super::password::page).resolve(cx)).into());
     }
+    if !signed_in.user.reaches_panel() {
+        return Err(see_other(href!(super::welcome::page).resolve(cx)).into());
+    }
+    Ok(signed_in)
 }
 
 /// Returns the organization this browser is working in, or sends the browser to sign
@@ -128,6 +138,7 @@ async fn layout(cx: &Cx, slot: Slot<'_>) -> Result<impl View> {
     let monitoring_url = href!(monitoring::page).resolve(cx);
     let oxploy_url = href!(monitoring::oxploy::page).resolve(cx);
     let settings_url = href!(settings::page).resolve(cx);
+    let users_url = href!(users::page).resolve(cx);
     // Pages about the whole server are only for the user who owns it.
     let owns_server = signed_in.user.role == Role::SuperAdmin;
     // The update dialog, open while an update installs, as after starting one.
@@ -145,7 +156,8 @@ async fn layout(cx: &Cx, slot: Slot<'_>) -> Result<impl View> {
     let within = |section: &str| path == section || path.starts_with(&format!("{section}/"));
     let in_monitoring = within(&monitoring_url);
     let in_settings = within(&settings_url);
-    let on_server_page = in_monitoring || in_settings;
+    let in_users = within(&users_url);
+    let on_server_page = in_monitoring || in_settings || in_users;
     let in_projects = within(&projects_url);
     let in_git = within(&git_url);
     let in_mcp = within(&mcp_url);
@@ -153,6 +165,8 @@ async fn layout(cx: &Cx, slot: Slot<'_>) -> Result<impl View> {
     // the active organization, down to the open project and service.
     let trail = if in_settings {
         vec![("Settings".to_owned(), settings_url.clone())]
+    } else if in_users {
+        vec![("Users".to_owned(), users_url.clone())]
     } else if in_monitoring {
         let mut trail = vec![("Monitoring".to_owned(), monitoring_url.clone())];
         if within(&oxploy_url) {
@@ -242,6 +256,16 @@ async fn layout(cx: &Cx, slot: Slot<'_>) -> Result<impl View> {
                                         attrs: attributes! { class=(CURRENT_PAGE) },
                                         icon(data: iconify_icon!("lucide:activity"))
                                         <span>"Monitoring"</span>
+                                    )
+                                )
+                                sidebar_menu_item(
+                                    sidebar_menu_button(
+                                        href: Some(&users_url),
+                                        active: in_users,
+                                        tooltip: Some("Users"),
+                                        attrs: attributes! { class=(CURRENT_PAGE) },
+                                        icon(data: iconify_icon!("lucide:users"))
+                                        <span>"Users"</span>
                                     )
                                 )
                                 sidebar_menu_item(

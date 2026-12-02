@@ -138,6 +138,13 @@ set `OXPLOY_PUBLIC_IP`. On the first run, oxploy writes a setup code to its log 
 `setup-code` in its data folder, such as `/var/lib/oxploy/data/setup-code`: creating the
 super admin asks for it, so whoever opens the address first cannot take the server.
 
+The super admin adds the other people who sign in under **Users**. oxploy makes each one a
+temporary password, shows it once to send them, and keeps only its hash. It works for 7
+days, and they choose their own password when they first sign in. Someone who forgot
+theirs, or let the temporary one expire, gets a new one there, which signs them out
+everywhere. For now, a user other than the super admin reaches nothing: signing in shows
+only their name and a button to sign out.
+
 oxploy looks for a new release on GitHub every hour, and shows the super admin **Update
 available** at the foot of the sidebar once one is out; **Settings** checks on demand.
 Updating downloads the release's build, checks it against its checksum and that it runs on

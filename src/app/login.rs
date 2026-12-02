@@ -16,7 +16,9 @@ use crate::components::button::{ButtonSize, button};
 use crate::components::field::{field, field_label};
 use crate::components::input::input;
 use crate::components::password_input::password_input;
-use crate::features::{organization::Organization, session::UserSession, user::User};
+use crate::features::organization::Organization;
+use crate::features::session::UserSession;
+use crate::features::user::{SignIn, User};
 
 /// The sign-in form, as the browser submits it.
 #[derive(Default, Deserialize)]
@@ -40,18 +42,24 @@ pub async fn page(cx: &Cx) -> Result<impl View> {
 }
 
 /// Signs the user in and opens their default organization, or shows the form again
-/// with an error.
+/// with an error. The dashboard sends a user who has a temporary password on to choose
+/// their own.
 #[page(POST)]
 async fn submit(cx: &Cx, Form(form): Form<SignInForm>) -> Result<impl View> {
-    if let Some(mut user) = User::authenticate(cx, &form.email, &form.password).await? {
-        let organization = Organization::default_for(cx, &mut user).await?;
-        UserSession::sign_in(cx, &user, &organization).await?;
-        return Err(see_other(href!(super::dashboard::projects::page).resolve(cx)).into());
-    }
+    let error = match User::authenticate(cx, &form.email, &form.password).await? {
+        SignIn::Accepted(mut user) => {
+            let organization = Organization::default_for(cx, &mut user).await?;
+            UserSession::sign_in(cx, &user, organization.as_ref()).await?;
+            return Err(see_other(href!(super::dashboard::projects::page).resolve(cx)).into());
+        }
+        // Said only to whoever typed the right password.
+        SignIn::Expired => "This temporary password expired. Ask the server's admin for a new one.",
+        // The same message for an unknown email and a wrong password, so the form does
+        // not reveal which accounts exist.
+        SignIn::Refused => "Invalid email or password",
+    };
 
-    // The same message for an unknown email and a wrong password, so the form does
-    // not reveal which accounts exist.
-    Ok(view! { sign_in(email: form.email, error: Some("Invalid email or password")) })
+    Ok(view! { sign_in(email: form.email, error: Some(error)) })
 }
 
 /// The sign-in page: the form with `email` filled in, and `error` above it.
