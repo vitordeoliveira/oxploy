@@ -32,6 +32,7 @@ use super::environment::{PORT_VARIABLE, STORAGE_VARIABLE};
 use super::archive;
 use super::github::{GithubApp, Release, ReleaseFile};
 use super::machine::Machine;
+use super::oxploy_toml;
 use super::project::{Project, now};
 use super::runtime::{self, Exits, FromOxploy, Launch, Readiness, Runs, Runtime, app_variables, system_env};
 use super::service::{BuildKind, Service, assign_port, release_file_matches};
@@ -459,9 +460,11 @@ impl Deployer {
         let _ = fs::remove_dir_all(&source);
         fs::create_dir_all(files.release(deployment.id)).map_err(|error| error.to_string())?;
         // The binary of a release, which needs no build.
+        let mut release_tag = None;
         let released = match kind {
             BuildKind::Release => {
                 let (release, file) = find_release(&app, repository, service, log).await?;
+                release_tag = Some(release.tag_name.clone());
                 // Kept before the download, so a release whose download fails counts as
                 // tried, and new releases do not try it again.
                 let title = release
@@ -521,6 +524,17 @@ impl Deployer {
         // In a container, the app listens on its own port, which PORT tells it.
         let app_port = service.app_port().unwrap_or(port);
         let variables = app_variables(service, files, app_port, &databases, &oxploy);
+        // A release brings no code, so its oxploy.toml is read at its tag on GitHub.
+        let listed = match &release_tag {
+            Some(tag) => app
+                .file(repository, tag, &oxploy_toml::path_in(service))
+                .await
+                .map_err(|error| error.to_string()),
+            None => oxploy_toml::read_in(&work_dir),
+        };
+        if let Some(line) = check_listed(listed, &oxploy_toml::app_gets(service, &variables))? {
+            log.line(&line);
+        }
         let build = Build {
             service,
             files,
@@ -813,6 +827,26 @@ impl Build<'_> {
             .env("CARGO_TERM_COLOR", "never");
         runtime::drop_capabilities(command.as_std_mut());
         command
+    }
+}
+
+/// Checks that the app gets, in `gets`, a value for each variable its oxploy.toml,
+/// `listed`, says it needs. Returns why the deployment stops if not, and otherwise
+/// what to tell the log, if anything. An oxploy.toml that cannot be read stops nothing:
+/// the log says why.
+fn check_listed(listed: Result<Option<String>, String>, gets: &[(String, String)]) -> Result<Option<String>, String> {
+    let read = listed.and_then(|text| text.map(|text| oxploy_toml::parse(&text)).transpose());
+    match read {
+        Ok(None) => Ok(None),
+        Ok(Some(listed)) => {
+            let unset = listed.unset(gets);
+            if !unset.is_empty() {
+                return Err(oxploy_toml::unset_problem(&unset));
+            }
+            let needs = listed.variables.iter().any(|declared| declared.required);
+            Ok(needs.then(|| "The app gets every variable oxploy.toml says it needs".to_owned()))
+        }
+        Err(problem) => Ok(Some(format!("oxploy.toml was not checked: {problem}"))),
     }
 }
 
@@ -1415,6 +1449,29 @@ fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stops_a_deployment_while_a_variable_oxploy_toml_needs_has_no_value() {
+        let text = "[env]\nBOT_TOKEN = { description = \"From @BotFather\" }\nSENTRY_DSN = { required = false }";
+        let gets = |value: &str| vec![("BOT_TOKEN".to_owned(), value.to_owned())];
+        assert_eq!(
+            check_listed(Ok(Some(text.to_owned())), &gets("")),
+            Err("oxploy.toml says the app needs BOT_TOKEN, which has no value; set it in the Environment tab".to_owned())
+        );
+        assert_eq!(
+            check_listed(Ok(Some(text.to_owned())), &gets("123:abc")),
+            Ok(Some("The app gets every variable oxploy.toml says it needs".to_owned()))
+        );
+        // Without the file, or with one that lists nothing required, there is nothing
+        // to say.
+        assert_eq!(check_listed(Ok(None), &[]), Ok(None));
+        assert_eq!(check_listed(Ok(Some("[env]\nA = { required = false }".to_owned())), &[]), Ok(None));
+        // One that cannot be read stops nothing.
+        let broken = check_listed(Ok(Some("[env\n".to_owned())), &[]).unwrap().unwrap();
+        assert!(broken.starts_with("oxploy.toml was not checked: Line 1: "), "{broken}");
+        let unreachable = check_listed(Err("GitHub could not be reached".to_owned()), &[]);
+        assert_eq!(unreachable, Ok(Some("oxploy.toml was not checked: GitHub could not be reached".to_owned())));
+    }
 
     /// Builds an image, runs the script after the build and the app in containers, and
     /// stops it, with Docker. `OXPLOY_TEST_IMAGE` names an image with perl to build on,

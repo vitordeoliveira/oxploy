@@ -13,7 +13,9 @@ use topcoat::{
     view::{View, view},
 };
 
-use super::variables::Draft;
+use super::variables::{Draft, FILL_INTENT};
+use crate::features::databases::{self, ManagedDatabase};
+use crate::features::oxploy_toml::{self, Found};
 use super::{ServiceTab, current_service, service_view};
 
 module_param!(pub tab: ServiceTab, error = not_found);
@@ -29,9 +31,15 @@ pub async fn page(cx: &Cx) -> Result<impl View> {
 struct VariablesForm {
     #[serde(default)]
     variables: String,
+    /// [`FILL_INTENT`] to add the variables oxploy.toml lists to the editor, without
+    /// saving; anything else saves.
+    #[serde(default)]
+    intent: String,
 }
 
-/// Saves the Environment tab's variables, or shows them again with what is wrong.
+/// Saves the Environment tab's variables, or shows them again with what is wrong. Or,
+/// from the button of oxploy.toml, shows them again with the variables it lists that
+/// they do not write yet, to fill in, without saving.
 #[page(POST)]
 async fn save(cx: &Cx, Form(form): Form<VariablesForm>) -> Result<impl View> {
     let tab = *path_param::<Tab>(cx)?;
@@ -39,17 +47,30 @@ async fn save(cx: &Cx, Form(form): Form<VariablesForm>) -> Result<impl View> {
         return Err(not_found().into());
     }
     let (project, mut service) = current_service(cx).await?;
-    let problem = match service.set_environment(cx, &form.variables).await? {
-        Ok(()) => return Err(see_other(tab.url(cx, &project, &service)).into()),
-        Err(problem) => problem.to_string(),
-    };
-    let draft = Draft {
-        text: form.variables,
-        problem,
+    let (status, draft) = if form.intent == FILL_INTENT {
+        let text = form.variables.replace("\r\n", "\n");
+        let text = match oxploy_toml::of_branch(cx, &service, project.organization_id).await? {
+            Found::Read(listed) => {
+                let managed = ManagedDatabase::of_service(cx, service.id).await?;
+                listed.fill(&text, &databases::set_elsewhere(&managed))
+            }
+            Found::Nothing | Found::Unreadable(_) => text,
+        };
+        (StatusCode::OK, Draft { text, problem: None })
+    } else {
+        let problem = match service.set_environment(cx, &form.variables).await? {
+            Ok(()) => return Err(see_other(tab.url(cx, &project, &service)).into()),
+            Err(problem) => problem.to_string(),
+        };
+        let draft = Draft {
+            text: form.variables,
+            problem: Some(problem),
+        };
+        (StatusCode::UNPROCESSABLE_ENTITY, draft)
     };
 
     Ok(view! {
-        (StatusCode::UNPROCESSABLE_ENTITY)
+        (status)
         service_view(tab: tab, draft: Some(&draft))
     })
 }

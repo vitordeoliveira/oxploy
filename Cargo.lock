@@ -2312,6 +2312,7 @@ dependencies = [
  "toasty-cli",
  "tokio",
  "tokio-rustls",
+ "toml",
  "topcoat",
  "topcoat-asset",
  "ureq",

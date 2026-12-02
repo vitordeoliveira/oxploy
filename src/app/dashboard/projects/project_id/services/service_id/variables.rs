@@ -6,7 +6,7 @@ use topcoat::{
     context::Cx,
     icon::{icon, iconify::iconify_icon},
     runtime::{Event, signal},
-    view::{View, attributes, component, element_id, view},
+    view::{View, attributes, class, component, element_id, view},
 };
 
 use super::settings_card;
@@ -21,21 +21,31 @@ use crate::features::environment::{
 };
 use crate::db::db;
 use crate::features::docker::HOST_VARIABLE;
+use crate::features::oxploy_toml::{self, Declared, FILE_NAME, Found, OxployToml, Status};
+use crate::features::project::Project;
 use crate::features::runtime::{Blocked, FromOxploy, system_env, variables_with_port};
 use crate::features::service::Service;
 
-/// Variables the user submitted that could not be saved, with what is wrong.
+/// Variables to show in the editor that are not saved: ones the user submitted that
+/// could not be saved, or ones filled in from oxploy.toml.
 pub struct Draft {
     pub text: String,
-    pub problem: String,
+    /// What is wrong with them, or `None` for variables filled in from oxploy.toml.
+    pub problem: Option<String>,
 }
 
-/// The service's variables in an editor that posts them to `here`. Values stay blurred
-/// until the editor has focus or the user shows them, so they do not leak on a shared
-/// screen.
+/// The value of the button that fills in the variables oxploy.toml lists, sent with
+/// the editor's form as `intent`.
+pub const FILL_INTENT: &str = "fill";
+
+/// The service's variables in an editor that posts them to `here`, below what the
+/// repository's oxploy.toml says the app needs. Without saved variables, the editor
+/// starts filled in from it. Values stay blurred until the editor has focus or the user
+/// shows them, so they do not leak on a shared screen.
 #[component]
 pub async fn environment_tab(
     cx: &Cx,
+    project: &Project,
     service: &Service,
     here: &str,
     draft: Option<&Draft>,
@@ -48,18 +58,65 @@ pub async fn environment_tab(
         1 => "1 variable".to_owned(),
         count => format!("{count} variables"),
     };
-    // A draft comes back to be fixed, so its values show.
-    let revealed = signal(cx, || draft.is_some());
+    let found = match oxploy_toml::of_branch(cx, service, project.organization_id).await? {
+        Found::Read(listed) if listed.variables.is_empty() => Found::Nothing,
+        found => found,
+    };
+    let filled = match (&found, draft) {
+        (Found::Read(listed), None) if saved.is_empty() => {
+            Some(listed.fill("", &databases::set_elsewhere(&managed)))
+        }
+        _ => None,
+    };
+    let unsaved = draft.is_some() || filled.is_some();
+    let problem = draft.and_then(|draft| draft.problem.clone());
+    let text = match (draft, filled) {
+        (Some(draft), _) => draft.text.clone(),
+        (None, Some(filled)) => filled,
+        (None, None) => saved.to_owned(),
+    };
+    // The port the app listens on, inside its container for one that runs in Docker.
+    let port = service
+        .app_port()
+        .map_or_else(|| format!("${{{PORT_VARIABLE}}}"), |port| port.to_string());
+    let oxploy = FromOxploy::of(&db(cx), service).await?;
+    let resolved = variables_with_port(service, &AppFiles::of(&service.app_name), &port, &managed, &oxploy);
+    // Variables that come back to be fixed show their values.
+    let fixing = problem.is_some();
+    let revealed = signal(cx, move || fixing);
     let reveal = revealed.clone();
     let id = element_id(cx);
     let hint_id = element_id(cx);
+    let form_id = element_id(cx);
 
     Ok(view! {
         <div class="flex flex-col gap-6">
+        match &found {
+            Found::Nothing => {}
+            Found::Read(listed) => {
+                listed_card(
+                    service: service,
+                    listed: listed,
+                    gets: &resolved,
+                    managed: &managed,
+                    text: &text,
+                    form_id: &form_id,
+                )
+            }
+            Found::Unreadable(problem) => {
+                settings_card(
+                    title: FILE_NAME,
+                    text: "What the repository says the app needs.",
+                    <p class="text-sm text-destructive [overflow-wrap:anywhere]">
+                        (format!("{FILE_NAME} could not be read: {problem}"))
+                    </p>
+                )
+            }
+        }
         settings_card(
             title: "Environment variables",
             text: "Passed to cargo while it builds and to the binary when it runs. The app reads the ones it needs.",
-            <form method="post" action=(here) class="flex flex-col gap-4">
+            <form id=(&form_id) method="post" action=(here) class="flex flex-col gap-4">
                 field(
                     <div class="flex items-center justify-between gap-2">
                         field_label(attrs: attributes! { for=(&id) }, "Variables")
@@ -93,13 +150,18 @@ pub async fn environment_tab(
                                 autocapitalize="off"
                                 wrap="off"
                                 aria-describedby=(&hint_id)
-                                aria-invalid=(draft.is_some().then_some("true"))
+                                aria-invalid=(problem.is_some().then_some("true"))
                             },
-                            (draft.map_or(saved, |draft| draft.text.as_str()))
+                            (&text)
                         )
                     </div>
-                    if let Some(draft) = draft {
-                        field_error(attrs: attributes! { id=(&hint_id) }, (&draft.problem))
+                    if let Some(problem) = &problem {
+                        field_error(attrs: attributes! { id=(&hint_id) }, (problem))
+                    } else if unsaved {
+                        field_description(
+                            attrs: attributes! { id=(&hint_id) class="font-medium text-foreground" },
+                            (format!("Filled in from {FILE_NAME}, and not saved yet: fill in the values, then save."))
+                        )
                     } else {
                         field_description(
                             // The example is one long word, which would widen a phone's page.
@@ -114,8 +176,107 @@ pub async fn environment_tab(
                 </div>
             </form>
         )
-        available_card(service: service, managed: &managed)
+        available_card(service: service, managed: &managed, oxploy: &oxploy, resolved: &resolved)
         </div>
+    })
+}
+
+/// The variables the repository's oxploy.toml lists, each with whether the app gets
+/// it from the saved variables, in `gets`, and a button that adds the ones the editor's
+/// `text` does not write yet to the editor, the form `form_id`, without saving.
+#[component]
+async fn listed_card(
+    service: &Service,
+    listed: &OxployToml,
+    gets: &[(String, String)],
+    managed: &[ManagedDatabase],
+    text: &str,
+    form_id: &str,
+) -> Result<impl View> {
+    let elsewhere = databases::set_elsewhere(managed);
+    let elsewhere = elsewhere.as_slice();
+    let gets = oxploy_toml::app_gets(service, gets);
+    let rows: Vec<(&Declared, Status)> = listed
+        .variables
+        .iter()
+        .map(|declared| (declared, declared.status(&gets, elsewhere)))
+        .collect();
+    let missing = rows
+        .iter()
+        .filter(|(declared, status)| declared.required && *status == Status::Unset)
+        .count();
+    let summary = match missing {
+        0 => "Every variable it needs has a value saved.".to_owned(),
+        1 => "1 variable it needs has no value saved yet.".to_owned(),
+        missing => format!("{missing} variables it needs have no value saved yet."),
+    };
+    let to_add = listed.not_written(text, elsewhere).len();
+    let add = match to_add {
+        1 => "Add 1 variable below".to_owned(),
+        to_add => format!("Add {to_add} variables below"),
+    };
+    let on = service.branch.as_deref().map(|branch| format!(", on {branch}")).unwrap_or_default();
+    let about = format!(
+        "The variables the app's {FILE_NAME} lists{on}. A deployment stops while one it needs has no value."
+    );
+
+    Ok(view! {
+        settings_card(
+            title: FILE_NAME,
+            text: &about,
+            <ul class="divide-y divide-border rounded-lg border border-border">
+                #[key(declared.key.clone())]
+                for (declared, status) in &rows {
+                    <li class="flex items-start justify-between gap-4 px-4 py-2.5 text-sm">
+                        <div class="flex min-w-0 flex-col gap-0.5">
+                            <code class="font-mono font-medium break-all">(&declared.key)</code>
+                            if let Some(description) = &declared.description {
+                                <span class="text-xs text-muted-foreground">(description)</span>
+                            }
+                            if let Status::SetBy(by) = status {
+                                <span class="text-xs text-muted-foreground">(format!("Set by {by}."))</span>
+                            }
+                        </div>
+                        listed_status(required: declared.required, set: *status != Status::Unset)
+                    </li>
+                }
+            </ul>
+            <div class="flex flex-wrap items-center justify-between gap-x-4 gap-y-2">
+                <span class="text-sm text-muted-foreground">(summary)</span>
+                if to_add > 0 {
+                    button(
+                        variant: ButtonVariant::Outline,
+                        size: ButtonSize::Sm,
+                        attrs: attributes! {
+                            type="submit"
+                            form=(form_id)
+                            name="intent"
+                            value=(FILL_INTENT)
+                            title="Adds their lines to the variables below, without saving them"
+                        },
+                        icon(data: iconify_icon!("lucide:plus"))
+                        (add)
+                    )
+                }
+            </div>
+        )
+    })
+}
+
+/// Whether the app gets a variable oxploy.toml lists, as a pill.
+#[component]
+async fn listed_status(required: bool, set: bool) -> Result<impl View> {
+    let (label, dot, text) = match (set, required) {
+        (true, _) => ("Set", "bg-emerald-500", "text-muted-foreground"),
+        (false, true) => ("Missing", "bg-destructive", "text-destructive"),
+        (false, false) => ("Optional", "bg-muted-foreground/60", "text-muted-foreground"),
+    };
+
+    Ok(view! {
+        <span class=(class!("inline-flex shrink-0 items-center gap-1.5 rounded-full border border-border px-2 py-0.5 text-xs whitespace-nowrap", text))>
+            <span class=(class!("size-1.5 rounded-full", dot))></span>
+            (label)
+        </span>
     })
 }
 
@@ -140,17 +301,17 @@ struct Group {
 }
 
 /// Every variable the app gets when it runs, grouped by where it comes from, with the
-/// values it gets: `${NAME}` filled in, as from the saved variables.
+/// values it gets, in `resolved`: `${NAME}` filled in, as from the saved variables.
 #[component]
-async fn available_card(cx: &Cx, service: &Service, managed: &[ManagedDatabase]) -> Result<impl View> {
+async fn available_card(
+    cx: &Cx,
+    service: &Service,
+    managed: &[ManagedDatabase],
+    oxploy: &FromOxploy,
+    resolved: &[(String, String)],
+) -> Result<impl View> {
     let files = AppFiles::of(&service.app_name);
     let in_docker = service.runs_in_docker();
-    // The port the app listens on, inside its container for one that runs in Docker.
-    let port = service
-        .app_port()
-        .map_or_else(|| format!("${{{PORT_VARIABLE}}}"), |port| port.to_string());
-    let oxploy = FromOxploy::of(&db(cx), service).await?;
-    let resolved = variables_with_port(service, &files, &port, managed, &oxploy);
     let databases: Vec<(&str, &str)> = managed
         .iter()
         .filter_map(|database| Some((database.variable.as_deref()?, database.file.as_str())))

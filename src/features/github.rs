@@ -14,6 +14,7 @@ use std::path::Path;
 use std::sync::{LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
+use base64::Engine;
 use jsonwebtoken::{Algorithm, EncodingKey, Header};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use topcoat::{Result, context::Cx};
@@ -320,7 +321,7 @@ impl GithubApp {
         static LISTED: LazyLock<Kept<u64, Vec<Repository>>> = LazyLock::new(Default::default);
 
         let installation = self.installation_id.ok_or(GithubError::NotInstalled)?;
-        if let Some(repositories) = recent(&LISTED, &installation) {
+        if let Some(repositories) = recent(&LISTED, &installation, LIST_REUSE) {
             return Ok(repositories);
         }
         let token = self.installation_token().await?;
@@ -335,7 +336,7 @@ impl GithubApp {
             }
         }
         repositories.sort_by_key(|repository| repository.full_name.to_lowercase());
-        remember(&LISTED, installation, repositories.clone());
+        remember(&LISTED, installation, repositories.clone(), LIST_REUSE);
         Ok(repositories)
     }
 
@@ -360,7 +361,7 @@ impl GithubApp {
         }
         let installation = self.installation_id.ok_or(GithubError::NotInstalled)?;
         let key = (installation, repository.to_owned());
-        if let Some(branches) = recent(&LISTED, &key) {
+        if let Some(branches) = recent(&LISTED, &key, LIST_REUSE) {
             return Ok(branches);
         }
         let token = self.installation_token().await?;
@@ -380,7 +381,7 @@ impl GithubApp {
             default: details.default_branch,
             names,
         };
-        remember(&LISTED, key, branches.clone());
+        remember(&LISTED, key, branches.clone(), LIST_REUSE);
         Ok(branches)
     }
 
@@ -423,6 +424,40 @@ impl GithubApp {
             .into_iter()
             .filter(|release| !release.draft && release_tag_matches(pattern, &release.tag_name))
             .max_by(|a, b| a.published_at.cmp(&b.published_at)))
+    }
+
+    /// Returns the text of the file at `path` in a repository the installation can
+    /// read, at `git_ref`, a branch or a tag. `None` if there is no file there. Files are
+    /// reused for [`FILE_REUSE`].
+    pub async fn file(&self, repository: &str, git_ref: &str, path: &str) -> Result<Option<String>, GithubError> {
+        /// The installation, the repository, the ref and the path.
+        type Place = (u64, String, String, String);
+        static READ: LazyLock<Kept<Place, Option<String>>> = LazyLock::new(Default::default);
+
+        if !is_repository_name(repository) {
+            return Err(GithubError::Rejected {
+                status: 404,
+                message: "Not Found".to_owned(),
+            });
+        }
+        let installation = self.installation_id.ok_or(GithubError::NotInstalled)?;
+        let key = (installation, repository.to_owned(), git_ref.to_owned(), path.to_owned());
+        if let Some(text) = recent(&READ, &key, FILE_REUSE) {
+            return Ok(text);
+        }
+        let token = self.installation_token().await?;
+        let request = format!(
+            "/repos/{repository}/contents/{}?ref={}",
+            url_encode(path, true),
+            url_encode(git_ref, false)
+        );
+        let text = match api(Method::Get, request, Some(token)).await {
+            Err(GithubError::Rejected { status: 404, .. }) => None,
+            Err(error) => return Err(error),
+            Ok(answer) => file_text(answer)?,
+        };
+        remember(&READ, key, text.clone(), FILE_REUSE);
+        Ok(text)
     }
 
     /// Downloads a file of one of a repository's releases into the file at `to`, which
@@ -608,21 +643,77 @@ fn is_login(login: &str) -> bool {
 /// does not ask GitHub each time. New ones show up after this long.
 const LIST_REUSE: Duration = Duration::from_secs(60);
 
+/// How long a file read from a repository is reused. Short, so a file just pushed
+/// shows up soon, but long enough for a page that saves and loads again.
+const FILE_REUSE: Duration = Duration::from_secs(10);
+
 /// Values read from GitHub, each with when it was read.
 type Kept<K, V> = Mutex<HashMap<K, (Instant, V)>>;
 
-/// Returns the value kept for `key`, if it is younger than [`LIST_REUSE`].
-fn recent<K: Eq + Hash, V: Clone>(kept: &Kept<K, V>, key: &K) -> Option<V> {
+/// Returns the value kept for `key`, if it is younger than `reuse`.
+fn recent<K: Eq + Hash, V: Clone>(kept: &Kept<K, V>, key: &K, reuse: Duration) -> Option<V> {
     let kept = kept.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
     let (at, value) = kept.get(key)?;
-    (at.elapsed() < LIST_REUSE).then(|| value.clone())
+    (at.elapsed() < reuse).then(|| value.clone())
 }
 
-/// Keeps `value` for `key`, dropping values that are too old to use.
-fn remember<K: Eq + Hash, V>(kept: &Kept<K, V>, key: K, value: V) {
+/// Keeps `value` for `key`, dropping values older than `reuse`, which are too old to
+/// use.
+fn remember<K: Eq + Hash, V>(kept: &Kept<K, V>, key: K, value: V, reuse: Duration) {
     let mut kept = kept.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-    kept.retain(|_, (at, _)| at.elapsed() < LIST_REUSE);
+    kept.retain(|_, (at, _)| at.elapsed() < reuse);
     kept.insert(key, (Instant::now(), value));
+}
+
+/// The text of a file, from GitHub's answer about a path in a repository, or `None`
+/// when the path holds no file, such as a folder, which comes as a list.
+fn file_text(answer: serde_json::Value) -> Result<Option<String>, GithubError> {
+    #[derive(Deserialize)]
+    struct Contents {
+        #[serde(rename = "type")]
+        kind: String,
+        #[serde(default)]
+        encoding: String,
+        #[serde(default)]
+        content: String,
+    }
+
+    if !answer.is_object() {
+        return Ok(None);
+    }
+    let contents: Contents =
+        serde_json::from_value(answer).map_err(|error| GithubError::Unexpected(error.to_string()))?;
+    if contents.kind != "file" {
+        return Ok(None);
+    }
+    // A file over 1 MiB comes without its content.
+    if contents.encoding != "base64" {
+        return Err(GithubError::Unexpected("the file is too large to read".to_owned()));
+    }
+    // GitHub breaks the encoded text into lines.
+    let encoded: String = contents.content.split_ascii_whitespace().collect();
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(encoded)
+        .map_err(|error| GithubError::Unexpected(error.to_string()))?;
+    String::from_utf8(bytes)
+        .map(Some)
+        .map_err(|_| GithubError::Unexpected("the file is not UTF-8 text".to_owned()))
+}
+
+/// Percent-encodes `text` to go in a URL, keeping `/` when `keep_slash`, as between the
+/// folders of a path.
+fn url_encode(text: &str, keep_slash: bool) -> String {
+    let mut encoded = String::with_capacity(text.len());
+    for byte in text.bytes() {
+        match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                encoded.push(char::from(byte));
+            }
+            b'/' if keep_slash => encoded.push('/'),
+            _ => encoded.push_str(&format!("%{byte:02X}")),
+        }
+    }
+    encoded
 }
 
 /// How many results GitHub returns per page at most.
@@ -726,4 +817,39 @@ fn random_name(len: usize) -> String {
         .iter()
         .map(|byte| char::from(ALPHABET[usize::from(*byte) % ALPHABET.len()]))
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reads_a_file_from_what_github_answers() {
+        // As GitHub sends it, with the encoded text broken into lines.
+        let file = serde_json::json!({
+            "name": "oxploy.toml",
+            "path": "oxploy.toml",
+            "type": "file",
+            "size": 71,
+            "encoding": "base64",
+            "content": "W2Vudl0KQk9UX1RPS0VOID0geyBkZXNjcmlwdGlvbiA9ICJUaGUgYm90J3Mg\ndG9rZW4sIGZyb20gQEJvdEZhdGhlciIgfQo=\n",
+        });
+        assert_eq!(
+            file_text(file).unwrap().as_deref(),
+            Some("[env]\nBOT_TOKEN = { description = \"The bot's token, from @BotFather\" }\n")
+        );
+        // A folder comes as a list, and a submodule is no file.
+        assert!(file_text(serde_json::json!([{ "type": "file", "name": "a" }])).unwrap().is_none());
+        assert!(file_text(serde_json::json!({ "type": "submodule" })).unwrap().is_none());
+        // A file over 1 MiB comes without its content.
+        let large = serde_json::json!({ "type": "file", "encoding": "none", "content": "" });
+        assert!(file_text(large).is_err());
+    }
+
+    #[test]
+    fn encodes_paths_and_refs_for_a_url() {
+        assert_eq!(url_encode("crates/api/oxploy.toml", true), "crates/api/oxploy.toml");
+        assert_eq!(url_encode("feature/a b#1&x=+", false), "feature%2Fa%20b%231%26x%3D%2B");
+        assert_eq!(url_encode("café", false), "caf%C3%A9");
+    }
 }

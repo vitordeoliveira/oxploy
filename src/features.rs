@@ -19,6 +19,7 @@ pub mod mail_server;
 pub mod mcp;
 pub mod monitoring;
 pub mod organization;
+pub mod oxploy_toml;
 pub mod project;
 pub mod runtime;
 pub mod service;

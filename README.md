@@ -50,7 +50,11 @@ when the server has Docker: deploying runs `docker build` and runs the image in 
 container on the project's own network, where the project's other containers reach it by
 its app name, published on `127.0.0.1` at its port. An app reaches another app of its
 project through a line such as `API_URL=${OXPLOY_SHOP_API_URL}` in its Environment tab,
-named after the other app's app name, with `_HOST` and `_PORT` beside `_URL`. Apps keep
+named after the other app's app name, with `_HOST` and `_PORT` beside `_URL`. An
+`oxploy.toml` next to the app's `Cargo.toml` can list the variables it reads, under
+`[env]`: the Environment tab fills them in from the service's branch and shows which ones
+have no value yet, and a deployment stops before the build while a required one has none.
+Apps keep
 running when the panel stops or restarts, and the panel takes them back when it starts.
 Their code, builds and logs live in `data/`; set `OXPLOY_DATA_DIR` to keep them
 elsewhere. Each app also gets a storage folder that deploys keep, in

@@ -355,7 +355,7 @@ async fn service_view(cx: &Cx, tab: ServiceTab, #[default] draft: Option<&Draft>
                             general_tab(project: &project, service: &service, here: &return_to)
                         }
                         ServiceTab::Environment => {
-                            environment_tab(service: &service, here: &return_to, draft: draft)
+                            environment_tab(project: &project, service: &service, here: &return_to, draft: draft)
                         }
                         ServiceTab::Storage => {
                             storage_tab(project: &project, service: &service)
