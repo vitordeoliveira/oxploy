@@ -999,8 +999,9 @@ async fn installed_app(cx: &Cx, account: &str) -> Result<Option<GithubApp>> {
     Ok(app.filter(|app| app.installation_id.is_some()))
 }
 
-/// The repositories of the chosen account. Choosing one updates `repository`, which
-/// reloads the branches.
+/// The repositories of the chosen account, in a field that suggests the ones whose name
+/// holds what is typed, so one is easy to find among many. Typing or picking one
+/// updates `repository`, which reloads the branches.
 ///
 /// The page's first response shows only the saved repository, so it does not wait for
 /// GitHub. The list comes when the browser connects and renders the shard again.
@@ -1013,6 +1014,7 @@ async fn repository_field(
     let app = installed_app(cx, &account).await?;
     let selected = repository.get_untracked();
     let id = element_id(cx);
+    let list_id = element_id(cx);
     let loaded = connected(cx);
     let repositories = match &app {
         Some(app) if loaded => app.repositories().await.map_err(|error| error.to_string()),
@@ -1028,33 +1030,46 @@ async fn repository_field(
             field_label(attrs: attributes! { for=(&id) }, "Repository")
             match repositories {
                 Ok(repositories) => {
-                    select(
-                        attrs: attributes! {
-                            id=(&id)
-                            name="repository"
-                            required=""
-                            @change=$(|e: Event| repository.set(e.target.value))
-                        },
-                        // With `required`, this empty first option is the placeholder.
-                        <option value="" selected=(selected.is_empty().then_some(""))>
-                            "Choose a repository"
-                        </option>
+                    <div class="relative">
+                        icon(
+                            data: iconify_icon!("lucide:search"),
+                            size: 16,
+                            attrs: attributes! { class="pointer-events-none absolute top-1/2 left-3 -translate-y-1/2 text-muted-foreground" }
+                        )
+                        input(
+                            attrs: attributes! {
+                                id=(&id)
+                                name="repository"
+                                list=(&list_id)
+                                value=(&selected)
+                                placeholder="Type to search, such as api"
+                                required=""
+                                autocomplete="off"
+                                spellcheck="false"
+                                class="[&]:pl-9"
+                                @input=$(|e: Event| repository.set(e.target.value))
+                            }
+                        )
+                    </div>
+                    <datalist id=(&list_id)>
                         #[key(choice.full_name.clone())]
                         for choice in &repositories {
-                            <option
-                                value=(&choice.full_name)
-                                selected=((choice.full_name == selected).then_some(""))
-                            >
-                                (&choice.full_name)
-                                if choice.private { " · private" }
-                            </option>
+                            <option value=(&choice.full_name)></option>
                         }
-                    )
+                    </datalist>
                     if !loaded {
                         field_description("Loading the repositories from GitHub…")
                     } else if repositories.is_empty() {
                         field_description(
                             "The app cannot read any repository yet. Add some in its installation settings on GitHub."
+                        )
+                    } else {
+                        field_description(
+                            (match repositories.len() {
+                                1 => "1 repository".to_owned(),
+                                count => format!("{count} repositories"),
+                            })
+                            " this account's app can read. Type part of a name to find one."
                         )
                     }
                 }
@@ -1081,13 +1096,14 @@ async fn branch_field(
     let app = installed_app(cx, &account).await?;
     let id = element_id(cx);
     let loaded = connected(cx);
-    let saved = repository == saved_repository && !saved_branch.is_empty();
+    let saved = repository.trim().eq_ignore_ascii_case(&saved_repository) && !saved_branch.is_empty();
     let branches = match &app {
-        Some(app) if loaded && !repository.is_empty() => Some(
-            app.branches(&repository)
-                .await
-                .map_err(|error| error.to_string()),
-        ),
+        // Only a repository of the list, not the start of one being typed.
+        Some(app) if loaded && !repository.is_empty() => match readable_repository(app, &repository).await {
+            Ok(Some(name)) => Some(app.branches(&name).await.map_err(|error| error.to_string())),
+            Ok(None) => None,
+            Err(error) => Some(Err(error)),
+        },
         Some(_) if saved => Some(Ok(Branches {
             default: saved_branch.clone(),
             names: vec![saved_branch.clone()],
@@ -1127,6 +1143,17 @@ async fn branch_field(
     })
 }
 
+/// The repository named `typed` among those `app` can read, spelled as GitHub spells
+/// it, since its names ignore case. `None` when `app` reads none by that name.
+async fn readable_repository(app: &GithubApp, typed: &str) -> Result<Option<String>, String> {
+    let typed = typed.trim();
+    let repositories = app.repositories().await.map_err(|error| error.to_string())?;
+    Ok(repositories
+        .into_iter()
+        .map(|repository| repository.full_name)
+        .find(|name| name.eq_ignore_ascii_case(typed)))
+}
+
 /// A short message about something that went wrong, in place of a field's control.
 #[component]
 async fn problem_text(symbol: IconData, text: &str) -> Result<impl View> {
@@ -1153,12 +1180,24 @@ struct SourceForm {
 async fn save_source(cx: &Cx, Form(form): Form<SourceForm>) -> Result<SeeOther> {
     let (project, mut service) = current_service(cx).await?;
     // The account must be one of the service's organization.
-    GithubApp::find_in(cx, project.organization_id, form.github_app_id)
+    let app = GithubApp::find_in(cx, project.organization_id, form.github_app_id)
         .await?
         .ok_or_not_found()?;
+    // The field takes any text, so the repository must be one the account's app reads.
+    let repository = match readable_repository(&app, &form.repository).await {
+        Ok(Some(name)) => name,
+        Ok(None) => {
+            return Err(bad_request(
+                "Choose one of the repositories the GitHub account's app can read",
+            )
+            .into());
+        }
+        // Without GitHub's answer, fetching the code checks the name instead.
+        Err(_) => form.repository.clone(),
+    };
     let source = Source {
         github_app_id: form.github_app_id,
-        repository: &form.repository,
+        repository: &repository,
         branch: &form.branch,
         build_path: &form.build_path,
     };
