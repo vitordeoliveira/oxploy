@@ -936,7 +936,7 @@ fn seconds(wait: Duration) -> String {
 
 /// The last line an app wrote to its log, at `log`, leaving out the lines oxploy adds,
 /// which start with `==>`. Only the end of the log is read.
-fn last_said(log: &Path) -> Option<String> {
+pub(super) fn last_said(log: &Path) -> Option<String> {
     let mut log = fs::File::open(log).ok()?;
     let len = log.metadata().ok()?.len();
     log.seek(SeekFrom::Start(len.saturating_sub(LAST_SAID_LEN))).ok()?;

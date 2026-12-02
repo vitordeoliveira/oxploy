@@ -29,7 +29,7 @@ use crate::components::select::select;
 use crate::components::textarea::textarea;
 use crate::components::tabs::{tabs_list, tabs_trigger};
 use crate::features::archive::{self, Runnable};
-use crate::features::deploy::{AppStatus, Deployer, Refusal};
+use crate::features::deploy::{AppStatus, Deployer, Refusal, StartFailure};
 use crate::features::docker;
 use crate::features::deployment::Deployment;
 use crate::features::github::{Branches, GithubApp, Release, Repository};
@@ -611,7 +611,7 @@ pub(super) async fn deploy_card(cx: &Cx, project_id: u64, service_id: u64, chang
                     :class=$(if busy.get() {
                         "flex items-center gap-1.5 text-sm text-muted-foreground"
                     } else if failed.get() {
-                        "flex items-center gap-1.5 text-sm text-destructive"
+                        "flex items-center gap-1.5 text-sm text-destructive [overflow-wrap:anywhere]"
                     } else {
                         "flex items-center gap-1.5 text-sm text-emerald-700 dark:text-emerald-400"
                     })
@@ -705,7 +705,14 @@ async fn restart_app(cx: &Cx, project_id: u64, service_id: u64) -> Result<(bool,
     Ok(match Deployer::get(cx).restart(&mut service).await? {
         Ok(()) if was_stopped => outcome("Started"),
         Ok(()) => outcome("Restarted"),
-        Err(error) => (false, format!("The app could not start: {error}")),
+        Err(StartFailure::NotStarted(error)) => (false, format!("The app could not start: {error}")),
+        Err(StartFailure::Exited { how, said }) => (
+            false,
+            match said {
+                Some(said) => format!("The app exited as it started ({how}): {said}"),
+                None => format!("The app exited as it started ({how}). Its output is in the Logs tab."),
+            },
+        ),
     })
 }
 

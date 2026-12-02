@@ -42,6 +42,11 @@ use super::usage::Usage;
 /// How long a new release may take to start listening on its port.
 const READY_TIMEOUT: Duration = Duration::from_secs(30);
 
+/// How long a restart waits for the app to listen on its port, or to exit, before it
+/// says the app runs. Shorter than a deploy's wait, as an app that does not listen, such
+/// as a worker, would make every restart wait it out.
+const RESTART_WAIT: Duration = Duration::from_secs(10);
+
 /// How often oxploy looks for new GitHub releases of the services that deploy them on
 /// their own.
 const RELEASE_CHECK_INTERVAL: Duration = Duration::from_secs(60);
@@ -68,6 +73,16 @@ pub enum AppStatus {
     Crashing,
     /// The user stopped it.
     Stopped,
+}
+
+/// Why a restart did not leave the app running.
+#[derive(Debug)]
+pub enum StartFailure {
+    /// The process could not be created.
+    NotStarted(std::io::Error),
+    /// The app exited as it started, as `how`, after writing `said` last, which often
+    /// says why. oxploy goes on starting it again, waiting longer each time.
+    Exited { how: String, said: Option<String> },
 }
 
 /// Why a deployment did not start.
@@ -227,8 +242,10 @@ impl Deployer {
         Ok(())
     }
 
-    /// Starts the service's release again, after it was stopped or to restart it.
-    pub async fn restart(&self, service: &mut Service) -> toasty::Result<std::io::Result<()>> {
+    /// Starts the service's live release again, whether it ran or the user had stopped
+    /// it, and waits up to [`RESTART_WAIT`] for it to listen on its port, to say whether
+    /// it exited as it started.
+    pub async fn restart(&self, service: &mut Service) -> toasty::Result<Result<(), StartFailure>> {
         let _hold = self.runtime.hold(service.id);
         service
             .update()
@@ -240,7 +257,16 @@ impl Deployer {
         let Some(launch) = Launch::of(&self.db, service).await? else {
             return Ok(Ok(()));
         };
-        Ok(self.runtime.start(&launch))
+        if let Err(error) = self.runtime.start(&launch) {
+            return Ok(Err(StartFailure::NotStarted(error)));
+        }
+        Ok(match self.runtime.wait_until_ready(&launch, RESTART_WAIT).await {
+            Readiness::Listening | Readiness::NotListening => Ok(()),
+            Readiness::Exited(how) => Err(StartFailure::Exited {
+                how,
+                said: runtime::last_said(&files.app_log()),
+            }),
+        })
     }
 
     /// Puts a backup in place of a database: stops the service, backs up the current
