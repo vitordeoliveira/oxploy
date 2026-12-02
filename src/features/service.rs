@@ -1,4 +1,6 @@
-//! Services, the Rust apps a project deploys, stored in the database.
+//! Services, the Rust apps a project deploys, stored in the database. A project may also
+//! have external MCP servers, which oxploy only calls, and Email services, which receive
+//! email for the project's domains: see [`email`](super::email).
 
 use std::collections::HashSet;
 
@@ -12,6 +14,7 @@ use super::caddy::Caddy;
 use super::databases::{self, ManagedDatabase};
 use super::deploy::Deployer;
 use super::domain::Domain;
+use super::email::EmailDomain;
 use super::environment::{self, EnvironmentError};
 use super::github::is_repository_name;
 use super::mcp::McpTokenTool;
@@ -159,6 +162,9 @@ pub enum ServiceKind {
     App,
     /// An MCP server that runs elsewhere, which oxploy only calls, at its URL.
     ExternalMcp,
+    /// The domains whose email the mail server receives for the project, with their
+    /// mailboxes. Nothing to build or run.
+    Email,
 }
 
 /// Why an external MCP server's URL or token was turned down.
@@ -291,7 +297,9 @@ impl Service {
         let Some((name, description)) = details.normalize() else {
             return Ok(None);
         };
-        Self::insert(cx, project, name, description, None).await.map(Some)
+        Self::insert(cx, project, name, description, ServiceKind::App, None)
+            .await
+            .map(Some)
     }
 
     /// Creates an external MCP server in `project`, which oxploy calls at `url` with
@@ -312,7 +320,20 @@ impl Service {
             Err(problem) => return Ok(Err(problem)),
         };
         let external = (url, token.unwrap_or_else(app_mcp::new_token));
-        Self::insert(cx, project, name, description, Some(external)).await.map(Ok)
+        Self::insert(cx, project, name, description, ServiceKind::ExternalMcp, Some(external))
+            .await
+            .map(Ok)
+    }
+
+    /// Creates an Email service in `project`. Returns `None`, creating nothing, if the
+    /// details are invalid.
+    pub async fn add_email(cx: &Cx, project: &Project, details: &Details<'_>) -> Result<Option<Service>> {
+        let Some((name, description)) = details.normalize() else {
+            return Ok(None);
+        };
+        Self::insert(cx, project, name, description, ServiceKind::Email, None)
+            .await
+            .map(Some)
     }
 
     /// Changes where an external MCP server answers and the token it takes, keeping the
@@ -352,6 +373,16 @@ impl Service {
         self.kind == Some(ServiceKind::ExternalMcp)
     }
 
+    /// Whether it is an Email service, rather than an app.
+    pub fn is_email(&self) -> bool {
+        self.kind == Some(ServiceKind::Email)
+    }
+
+    /// Whether it is an app that oxploy builds and runs.
+    pub fn is_app(&self) -> bool {
+        matches!(self.kind, None | Some(ServiceKind::App))
+    }
+
     /// Whether it serves MCP: an app with MCP turned on in its MCP tab, or an external
     /// MCP server.
     pub fn serves_mcp(&self) -> bool {
@@ -362,13 +393,14 @@ impl Service {
         }
     }
 
-    /// Creates a service named `name`, an app or, with `external`'s URL and token, an
+    /// Creates a service of `kind` named `name`, with `external`'s URL and token for an
     /// external MCP server.
     async fn insert(
         cx: &Cx,
         project: &Project,
         name: String,
         description: Option<String>,
+        kind: ServiceKind,
         external: Option<(String, String)>,
     ) -> Result<Service> {
         let _naming = NAMING.lock().await;
@@ -402,7 +434,7 @@ impl Service {
             default_domain_id: None,
             mcp_path: None,
             mcp_token: external.as_ref().map(|(_, token)| token.clone()),
-            kind: Some(if external.is_some() { ServiceKind::ExternalMcp } else { ServiceKind::App }),
+            kind: Some(kind),
             mcp_url: external.map(|(url, _)| url),
             dockerfile: None,
             container_port: None,
@@ -410,7 +442,7 @@ impl Service {
         .exec(&mut db(cx))
         .await?;
         let mut service = service;
-        if !service.is_external() {
+        if service.is_app() {
             // The port comes with the app, so the project's other apps can use where it
             // answers before its first deploy.
             service.port = assign_port(&db(cx), service.id).await?;
@@ -423,7 +455,7 @@ impl Service {
     pub async fn give_ports(db: &Db) -> toasty::Result<()> {
         let services = Service::all().exec(&mut db.clone()).await?;
         for service in services {
-            if service.port.is_none() && !service.is_external() {
+            if service.port.is_none() && service.is_app() {
                 assign_port(db, service.id).await?;
             }
         }
@@ -638,7 +670,7 @@ impl Service {
 
     /// Whether its app runs in a container: one built with Docker.
     pub fn runs_in_docker(&self) -> bool {
-        !self.is_external() && self.builds_with() == BuildKind::Dockerfile
+        self.is_app() && self.builds_with() == BuildKind::Dockerfile
     }
 
     /// The port the app itself listens on: inside its container for one that runs in
@@ -673,6 +705,7 @@ impl Service {
     pub async fn remove(self, cx: &Cx) -> Result<()> {
         Deployer::get(cx).forget(&self).await?;
         Domain::remove_all(&db(cx), self.id).await?;
+        EmailDomain::remove_all(&db(cx), self.id).await?;
         McpTool::remove_all(&db(cx), self.id).await?;
         McpTokenTool::remove_all(&db(cx), self.id).await?;
         Caddy::get(cx).changed();

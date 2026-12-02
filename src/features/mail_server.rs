@@ -29,7 +29,6 @@ use topcoat::{Result, context::Cx};
 use super::domain::{self, Resolution};
 use super::project::now;
 use crate::db::db;
-use smtp::Recipient;
 
 pub mod authentication;
 pub mod certificate;
@@ -152,20 +151,44 @@ async fn reverse_name(address: Ipv4Addr) -> Option<String> {
         })
 }
 
-/// Whether email to `domain` comes to this server: whether one of the domain's MX
-/// records points to `host`, the mail server's hostname.
-async fn receives_for(domain: &str, host: &str) -> Recipient {
+/// Where a domain's email goes, by its MX records.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Mx {
+    /// One of them points to the mail server's hostname.
+    Here,
+    /// They point elsewhere, the one tried first first.
+    Elsewhere(Vec<String>),
+    /// The domain has none.
+    Missing,
+    /// The DNS did not answer in time.
+    Unknown,
+}
+
+/// Looks up the MX records of `domain` and compares them with `host`, the mail server's
+/// hostname.
+pub async fn mx(domain: &str, host: &str) -> Mx {
     // An address literal, as in `oi@[192.0.2.1]`, names no domain.
     let Some(Ok(name)) = domain::normalize_host(&bare_name(domain)).map(|domain| Name::from_ascii(format!("{domain}."))) else {
-        return Recipient::NotHere;
+        return Mx::Missing;
     };
     let Some(found) = lookup(name, RecordType::MX).await else {
-        return Recipient::Unknown;
+        return Mx::Unknown;
     };
-    let points_here = found
+    let mut exchanges: Vec<(u16, String)> = found
         .iter()
-        .any(|data| matches!(data, RData::MX(mx) if bare_name(&mx.exchange.to_ascii()) == host));
-    if points_here { Recipient::Here } else { Recipient::NotHere }
+        .filter_map(|data| match data {
+            RData::MX(mx) => Some((mx.preference, bare_name(&mx.exchange.to_ascii()))),
+            _ => None,
+        })
+        .collect();
+    if exchanges.is_empty() {
+        return Mx::Missing;
+    }
+    if exchanges.iter().any(|(_, exchange)| exchange == host) {
+        return Mx::Here;
+    }
+    exchanges.sort();
+    Mx::Elsewhere(exchanges.into_iter().map(|(_, exchange)| exchange).collect())
 }
 
 /// The records of type `kind` at `name`, asked of the DNS servers in charge of it, so
@@ -287,11 +310,15 @@ mod tests {
 
     #[tokio::test]
     #[ignore = "needs the internet"]
-    async fn a_domain_is_received_where_its_mx_record_points() {
-        assert_eq!(receives_for("gmail.com", "gmail-smtp-in.l.google.com").await, Recipient::Here);
-        assert_eq!(receives_for("Gmail.com.", "gmail-smtp-in.l.google.com").await, Recipient::Here);
-        assert_eq!(receives_for("gmail.com", "mail.example.com").await, Recipient::NotHere);
-        assert_eq!(receives_for("[192.0.2.1]", "mail.example.com").await, Recipient::NotHere);
+    async fn the_mx_records_of_a_domain_are_looked_up() {
+        assert_eq!(mx("gmail.com", "gmail-smtp-in.l.google.com").await, Mx::Here);
+        assert_eq!(mx("Gmail.com.", "gmail-smtp-in.l.google.com").await, Mx::Here);
+        let Mx::Elsewhere(exchanges) = mx("gmail.com", "mail.example.com").await else {
+            panic!("gmail.com's email goes to Gmail");
+        };
+        assert_eq!(exchanges[0], "gmail-smtp-in.l.google.com", "the one tried first, first");
+        assert_eq!(mx("no-such-name.oxploy.invalid", "mail.example.com").await, Mx::Missing);
+        assert_eq!(mx("[192.0.2.1]", "mail.example.com").await, Mx::Missing);
     }
 
     #[test]

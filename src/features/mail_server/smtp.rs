@@ -41,10 +41,13 @@ const IDLE: Duration = Duration::from_secs(5 * 60);
 /// How long the TLS handshake after `STARTTLS` may take.
 const HANDSHAKE: Duration = Duration::from_secs(60);
 
-/// Whether email to a domain is received here.
+/// Whether email to an address is received here.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Recipient {
     Here,
+    /// The domain is received here, but the address is not.
+    NoSuchAddress,
+    /// The domain is not received here.
     NotHere,
     /// It could not be checked now, so the sender tries again later.
     Unknown,
@@ -79,8 +82,8 @@ pub(super) trait Server {
     /// What `STARTTLS` needs: the host's certificate, once there is one.
     fn tls(&self) -> Option<TlsAcceptor>;
 
-    /// Whether email to `domain` is received here.
-    async fn recipient(&self, domain: &str) -> Recipient;
+    /// Whether email to `address` is received here.
+    async fn recipient(&self, address: &str) -> Recipient;
 
     /// Keeps a message that arrived whole, and returns whether it did.
     async fn keep(&self, envelope: Envelope) -> bool;
@@ -215,20 +218,21 @@ async fn talk<S: AsyncRead + AsyncWrite + Unpin, D: Server>(
             "RCPT" if to.len() >= MAX_RECIPIENTS => "452 Too many recipients".to_owned(),
             "RCPT" => match path(argument, "TO:") {
                 None => "501 Write it as RCPT TO:<address>".to_owned(),
-                Some((address, _)) => match address.rsplit_once('@') {
-                    None => "550 No such address here".to_owned(),
-                    Some((_, domain)) => match server.recipient(domain).await {
-                        Recipient::Here => {
-                            to.push(address);
-                            "250 OK".to_owned()
-                        }
-                        Recipient::NotHere => {
-                            format!("550 This server does not receive email for {domain}")
-                        }
-                        Recipient::Unknown => {
-                            format!("451 Cannot check {domain} now, try again later")
-                        }
-                    },
+                Some((address, _)) => match server.recipient(&address).await {
+                    Recipient::Here => {
+                        to.push(address);
+                        "250 OK".to_owned()
+                    }
+                    Recipient::NoSuchAddress => format!("550 No such address here: {address}"),
+                    Recipient::NotHere => {
+                        let domain = address
+                            .rsplit_once('@')
+                            .map_or(address.as_str(), |(_, domain)| domain);
+                        format!("550 This server does not receive email for {domain}")
+                    }
+                    Recipient::Unknown => {
+                        format!("451 Cannot check {address} now, try again later")
+                    }
                 },
             },
             "DATA" if to.is_empty() => "503 Name a recipient first".to_owned(),
@@ -444,10 +448,11 @@ mod tests {
             self.tls.clone()
         }
 
-        async fn recipient(&self, domain: &str) -> Recipient {
-            match domain {
-                "example.com" => Recipient::Here,
-                "flaky.example" => Recipient::Unknown,
+        async fn recipient(&self, address: &str) -> Recipient {
+            match address.rsplit_once('@').map(|(_, domain)| domain) {
+                _ if address == "nobody@example.com" => Recipient::NoSuchAddress,
+                Some("example.com") => Recipient::Here,
+                Some("flaky.example") => Recipient::Unknown,
                 _ => Recipient::NotHere,
             }
         }
@@ -546,6 +551,7 @@ mod tests {
             "MAIL FROM:<>\r\n",
             "DATA\r\n",
             "RCPT TO:<oi@flaky.example>\r\n",
+            "RCPT TO:<nobody@example.com>\r\n",
             "QUIT\r\n",
         ))
         .await;
@@ -553,8 +559,11 @@ mod tests {
         let codes: Vec<&str> = replies.lines().map(|line| &line[..3]).collect();
         assert_eq!(
             codes,
-            ["220", "503", "250", "503", "250", "503", "451", "221"]
+            [
+                "220", "503", "250", "503", "250", "503", "451", "550", "221"
+            ]
         );
+        assert!(replies.contains("550 No such address here: nobody@example.com\r\n"));
         assert!(kept.is_empty());
     }
 

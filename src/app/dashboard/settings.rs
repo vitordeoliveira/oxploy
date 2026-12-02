@@ -199,7 +199,7 @@ pub async fn page(cx: &Cx) -> Result<impl View> {
             )
             settings_card(
                 title: "Mail server",
-                text: "Receives email for each domain whose MX record points to it. It needs a hostname of its own: the name other mail servers know this server by.",
+                text: "Receives email for the domains of the projects' Email services, which hold their mailboxes. It needs a hostname of its own: the name other mail servers know this server by.",
                 if let Some(mail) = &mail {
                     <div class="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-border p-4">
                         <div class="flex min-w-0 flex-col gap-0.5">
@@ -455,7 +455,7 @@ async fn mail_dns(cx: &Cx) -> Result<impl View> {
 }
 
 /// What a check found: nothing yet, what it should be, or a problem to fix.
-enum Check {
+pub(crate) enum Check {
     Checking,
     Good(String),
     Bad(String),
@@ -566,12 +566,12 @@ async fn mx_record(host: &str) -> Result<impl View> {
         <div class="flex flex-col gap-2 p-4">
             <div class="flex flex-wrap items-center gap-2">
                 <span class="rounded bg-muted px-1.5 py-0.5 font-mono text-xs font-medium">"MX"</span>
-                <span class="text-sm text-muted-foreground">"Each domain that receives email here"</span>
+                <span class="text-sm text-muted-foreground">"Each domain of an Email service"</span>
                 icon(data: iconify_icon!("lucide:arrow-right"), size: 14, attrs: attributes! { class="shrink-0 text-muted-foreground" })
                 copy_text(text: host)
             </div>
             <p class="text-xs text-muted-foreground">
-                "With priority 10. Email to any domain whose MX record points here comes to this server. To try it, give the record to a subdomain, such as test.example.com: the domain's own email stays where it is."
+                "With priority 10. Add the domain to an Email service of a project, with its mailboxes: email comes in only for those, and for postmaster, and any other address is refused. To try it, use a subdomain, such as test.example.com: the domain's own email stays where it is."
             </p>
         </div>
     })
@@ -584,24 +584,35 @@ async fn received_mail(messages: &[Received], #[default] error: &str) -> Result<
     Ok(view! {
         <div class="flex flex-col gap-2">
             <h3 class="text-sm font-medium">"Received"</h3>
-            if !error.is_empty() {
-                <p class="rounded-lg bg-muted px-4 py-3 text-sm text-destructive">"The messages cannot be read: " (error)</p>
-            } else if messages.is_empty() {
-                <p class="rounded-lg border border-dashed border-border px-4 py-3 text-sm text-muted-foreground">
-                    "Nothing yet. Reload the page after sending an email to a domain whose MX record points here."
-                </p>
-            } else {
-                <div class="flex flex-col divide-y divide-border rounded-lg border border-border">
-                    #[key(message.id)]
-                    for message in messages {
-                        received_message(message: message)
-                    }
-                </div>
-            }
+            received_list(
+                messages: messages,
+                error: error,
+                empty: "Nothing yet. Reload the page after sending an email to a mailbox of a project's Email service."
+            )
             field_description(
-                (format!("The last {}. oxploy keeps every message as it arrived, in mail.db in its data folder, with whether its sender passed SPF, DKIM and DMARC. None is refused for failing them yet.", receiver::LISTED))
+                (format!("The last {}, for every Email service. oxploy keeps every message as it arrived, in mail.db in its data folder, with whether its sender passed SPF, DKIM and DMARC. None is refused for failing them yet.", receiver::LISTED))
             )
         </div>
+    })
+}
+
+/// The messages received, the newest first, why they cannot be read, or `empty` when
+/// there are none.
+#[component]
+pub(crate) async fn received_list(messages: &[Received], #[default] error: &str, empty: &str) -> Result<impl View> {
+    Ok(view! {
+        if !error.is_empty() {
+            <p class="rounded-lg bg-muted px-4 py-3 text-sm text-destructive">"The messages cannot be read: " (error)</p>
+        } else if messages.is_empty() {
+            <p class="rounded-lg border border-dashed border-border px-4 py-3 text-sm text-muted-foreground">(empty)</p>
+        } else {
+            <div class="flex flex-col divide-y divide-border rounded-lg border border-border">
+                #[key(message.id)]
+                for message in messages {
+                    received_message(message: message)
+                }
+            </div>
+        }
     })
 }
 
@@ -714,7 +725,7 @@ fn color(verdict: &Verdict) -> &'static str {
 
 /// What a check found, with an icon and a color.
 #[component]
-async fn check_line(check: &Check) -> Result<impl View> {
+pub(crate) async fn check_line(check: &Check) -> Result<impl View> {
     let (symbol, color, text) = match check {
         Check::Checking => (iconify_icon!("lucide:loader"), "text-muted-foreground", "Checking…"),
         Check::Good(text) => (

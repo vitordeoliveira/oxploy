@@ -27,15 +27,15 @@ async fn page(cx: &Cx) -> Result<()> {
     Err(redirect(href!(super::page, ProjectId(project.id)).resolve(cx)).into())
 }
 
-/// The form that makes a service: an app, or an external MCP server with the URL it
-/// answers at and the token it takes.
+/// The form that makes a service: an app, an external MCP server with the URL it answers
+/// at and the token it takes, or an Email service.
 #[derive(Deserialize)]
 pub struct NewServiceForm {
     name: String,
     #[serde(default)]
     description: String,
-    /// `external_mcp` for an external MCP server, `docker` for an app built with Docker.
-    /// Anything else makes an app built with cargo.
+    /// `external_mcp` for an external MCP server, `docker` for an app built with Docker,
+    /// `email` for an Email service. Anything else makes an app built with cargo.
     #[serde(default)]
     kind: String,
     #[serde(default)]
@@ -53,7 +53,12 @@ pub async fn create(cx: &Cx, Form(form): Form<NewServiceForm>) -> Result<SeeOthe
         name: &form.name,
         description: &form.description,
     };
-    let service = if form.kind == "external_mcp" {
+    let service = if form.kind == "email" {
+        match Service::add_email(cx, &project, &details).await? {
+            Some(service) => service,
+            None => return Err(bad_request(INVALID_DETAILS).into()),
+        }
+    } else if form.kind == "external_mcp" {
         match Service::add_external(cx, &project, &details, &form.url, Some(&form.token)).await? {
             Ok(service) => service,
             Err(problem) => return Err(bad_request(problem.to_string()).into()),

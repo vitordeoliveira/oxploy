@@ -198,7 +198,8 @@ impl Telemetry {
 async fn usage(db: &Db) -> toasty::Result<Value> {
     let mut db = db.clone();
     let services = Service::all().exec(&mut db).await?;
-    let (external, apps): (Vec<&Service>, Vec<&Service>) = services.iter().partition(|service| service.is_external());
+    let external: Vec<&Service> = services.iter().filter(|service| service.is_external()).collect();
+    let apps: Vec<&Service> = services.iter().filter(|service| service.is_app()).collect();
     let built = |kind: BuildKind| {
         apps.iter()
             .filter(|service| service.build_kind.unwrap_or(BuildKind::Cargo) == kind)

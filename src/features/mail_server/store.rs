@@ -91,28 +91,42 @@ impl MailStore {
     /// The latest `count` messages, the newest first, each with its ID.
     pub async fn latest(&self, count: usize) -> Result<Vec<(u64, Email)>, String> {
         self.run(move |connection| {
-            let mut statement = connection.prepare(
-                "SELECT id, received_at, peer, helo, mail_from, rcpt_to, message
-                 FROM emails ORDER BY id DESC LIMIT ?1",
-            )?;
-            let rows = statement.query_map([count as i64], |row| {
-                Ok((
-                    row.get::<_, i64>(0)? as u64,
-                    Email {
-                        received_at: row.get(1)?,
-                        peer: row.get(2)?,
-                        helo: row.get(3)?,
-                        mail_from: row.get(4)?,
-                        rcpt_to: row
-                            .get::<_, String>(5)?
-                            .lines()
-                            .map(str::to_owned)
-                            .collect(),
-                        message: row.get(6)?,
-                    },
-                ))
-            })?;
+            let mut statement = connection.prepare(&format!(
+                "SELECT {COLUMNS} FROM emails ORDER BY id DESC LIMIT ?1"
+            ))?;
+            let rows = statement.query_map([count as i64], email)?;
             rows.collect()
+        })
+        .await
+    }
+
+    /// The latest `count` messages to an address at one of `domains`, the newest first,
+    /// each with its ID.
+    pub async fn latest_to(
+        &self,
+        domains: Vec<String>,
+        count: usize,
+    ) -> Result<Vec<(u64, Email)>, String> {
+        self.run(move |connection| {
+            // The recipients are a few addresses a message, so they are read first, and
+            // only the messages to the domains after.
+            let mut ids = Vec::new();
+            let mut recipients =
+                connection.prepare("SELECT id, rcpt_to FROM emails ORDER BY id DESC")?;
+            let mut rows = recipients.query([])?;
+            while ids.len() < count
+                && let Some(row) = rows.next()?
+            {
+                let to: String = row.get(1)?;
+                if to.lines().any(|address| at_one_of(address, &domains)) {
+                    ids.push(row.get::<_, i64>(0)?);
+                }
+            }
+            let mut message =
+                connection.prepare(&format!("SELECT {COLUMNS} FROM emails WHERE id = ?1"))?;
+            ids.into_iter()
+                .map(|id| message.query_row([id], email))
+                .collect()
         })
         .await
     }
@@ -128,6 +142,38 @@ impl MailStore {
             .map_err(|error| error.to_string())?
             .map_err(|error| format!("{}: {error}", self.path.display()))
     }
+}
+
+/// The columns [`email`] reads, in its order.
+const COLUMNS: &str = "id, received_at, peer, helo, mail_from, rcpt_to, message";
+
+/// A message with its ID, from a row of [`COLUMNS`].
+fn email(row: &rusqlite::Row) -> rusqlite::Result<(u64, Email)> {
+    Ok((
+        row.get::<_, i64>(0)? as u64,
+        Email {
+            received_at: row.get(1)?,
+            peer: row.get(2)?,
+            helo: row.get(3)?,
+            mail_from: row.get(4)?,
+            rcpt_to: row
+                .get::<_, String>(5)?
+                .lines()
+                .map(str::to_owned)
+                .collect(),
+            message: row.get(6)?,
+        },
+    ))
+}
+
+/// Whether `address` is at one of `domains`, whatever their case.
+fn at_one_of(address: &str, domains: &[String]) -> bool {
+    address.rsplit_once('@').is_some_and(|(_, domain)| {
+        let domain = domain.trim_end_matches('.');
+        domains
+            .iter()
+            .any(|wanted| wanted.eq_ignore_ascii_case(domain))
+    })
 }
 
 /// Opens the database, creating it and its table the first time.
@@ -212,6 +258,44 @@ mod tests {
         assert_eq!(
             test.store.latest(1).await.unwrap(),
             [(second, email("Second"))]
+        );
+    }
+
+    #[tokio::test]
+    async fn the_messages_to_some_domains_are_listed_the_newest_first() {
+        let test = TestStore::new();
+        let to = |address: &str, subject: &str| Email {
+            rcpt_to: vec![address.to_owned()],
+            ..email(subject)
+        };
+        let first = test
+            .store
+            .keep(to("oi@Example.com", "First"))
+            .await
+            .unwrap();
+        test.store
+            .keep(to("oi@other.example", "Other"))
+            .await
+            .unwrap();
+        let third = test
+            .store
+            .keep(to("sales@example.com", "Third"))
+            .await
+            .unwrap();
+
+        let domains = vec!["example.com".to_owned()];
+        let listed = test.store.latest_to(domains.clone(), 10).await.unwrap();
+        assert_eq!(
+            listed.iter().map(|(id, _)| *id).collect::<Vec<_>>(),
+            [third, first]
+        );
+        assert_eq!(test.store.latest_to(domains, 1).await.unwrap()[0].0, third);
+        assert!(
+            test.store
+                .latest_to(Vec::new(), 10)
+                .await
+                .unwrap()
+                .is_empty()
         );
     }
 }

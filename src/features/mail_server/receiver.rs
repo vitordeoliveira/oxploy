@@ -1,6 +1,7 @@
 //! Receiving email. While the mail server is on, oxploy listens on port 25 and keeps what
-//! arrives for any domain whose MX record points to the mail server's hostname, in
-//! `mail.db`: see [`store`](super::store).
+//! arrives for the mailboxes of the projects' Email services, in `mail.db`: see
+//! [`email`](crate::features::email) and [`store`](super::store). Any other address is
+//! refused before the message is sent.
 //!
 //! Each message is kept as it arrived, under the two fields a server that takes a message
 //! for good adds on top, as RFC 5321 asks: `Return-Path`, the sender of the envelope, and
@@ -31,12 +32,13 @@ use tokio::task::JoinHandle;
 use tokio_rustls::TlsAcceptor;
 use topcoat::context::{Cx, app_context};
 
+use super::MailServer;
 use super::authentication::{self, Authentication};
 use super::certificate::{CertificateStatus, Certificates};
 use super::smtp::{self, Envelope, Recipient};
 use super::store::{Email, MailStore};
-use super::{MailServer, receives_for};
 use crate::features::caddy::Caddy;
+use crate::features::email::{self, Delivery};
 use crate::features::project::now;
 
 /// The port other mail servers deliver to.
@@ -103,6 +105,8 @@ pub struct Receiver {
 struct Shared {
     port: u16,
     store: MailStore,
+    /// Where the mailboxes are, to tell which addresses receive email.
+    db: Db,
     /// The certificate STARTTLS presents. `None` in tests, which have no Caddy.
     certificates: Option<Certificates>,
     /// Checks who sent each message. `None` when this server's DNS resolver cannot be
@@ -132,6 +136,7 @@ impl Receiver {
         let receiver = Receiver::new(
             port,
             MailStore::in_data_dir(),
+            db.clone(),
             Some(Certificates::start(caddy)),
             authenticator,
         );
@@ -141,10 +146,12 @@ impl Receiver {
         receiver
     }
 
-    /// A receiver that listens on `port` once told to, and keeps messages in `store`.
+    /// A receiver that listens on `port` once told to, for the mailboxes in `db`, and
+    /// keeps messages in `store`.
     fn new(
         port: u16,
         store: MailStore,
+        db: Db,
         certificates: Option<Certificates>,
         authenticator: Option<MessageAuthenticator>,
     ) -> Receiver {
@@ -152,6 +159,7 @@ impl Receiver {
             shared: Arc::new(Shared {
                 port,
                 store,
+                db,
                 certificates,
                 authenticator,
                 listening: Mutex::new(Listening::Off),
@@ -185,6 +193,16 @@ impl Receiver {
     /// The latest messages received, the newest first, or why they cannot be read.
     pub async fn received(&self) -> Result<Vec<Received>, String> {
         let emails = self.shared.store.latest(LISTED).await?;
+        Ok(emails
+            .into_iter()
+            .map(|(id, email)| read(id, email))
+            .collect())
+    }
+
+    /// The latest messages received for an address at one of `domains`, the newest
+    /// first, or why they cannot be read.
+    pub async fn received_for(&self, domains: Vec<String>) -> Result<Vec<Received>, String> {
+        let emails = self.shared.store.latest_to(domains, LISTED).await?;
         Ok(emails
             .into_iter()
             .map(|(id, email)| read(id, email))
@@ -275,8 +293,16 @@ impl smtp::Server for Session {
         self.shared.certificates.as_ref()?.acceptor(&self.host)
     }
 
-    async fn recipient(&self, domain: &str) -> Recipient {
-        receives_for(domain, &self.host).await
+    async fn recipient(&self, address: &str) -> Recipient {
+        match email::delivery(&self.shared.db, address).await {
+            Ok(Delivery::Mailbox) => Recipient::Here,
+            Ok(Delivery::NoSuchMailbox) => Recipient::NoSuchAddress,
+            Ok(Delivery::OtherDomain) => Recipient::NotHere,
+            Err(error) => {
+                eprintln!("oxploy: could not look up the mailbox of {address}: {error}");
+                Recipient::Unknown
+            }
+        }
     }
 
     async fn keep(&self, envelope: Envelope) -> bool {
@@ -434,86 +460,140 @@ mod tests {
     use tokio::net::TcpStream;
 
     use super::*;
+    use crate::db::TestDb;
+    use crate::features::email::{EmailDomain, Mailbox};
     use crate::features::mail_server::store::TestStore;
 
-    #[tokio::test]
-    #[ignore = "needs the internet"]
-    async fn email_sent_over_the_network_is_kept() {
-        let test = TestStore::new();
+    /// A receiver on a free port of this machine, for the mailbox `oi@example.com`.
+    async fn receiver(
+        store: &MailStore,
+        db: &Db,
+        authenticator: Option<MessageAuthenticator>,
+    ) -> (Receiver, u16) {
+        let domain = EmailDomain::add(db, 1, "example.com")
+            .await
+            .unwrap()
+            .unwrap();
+        Mailbox::add(db, 1, domain.id, "oi").await.unwrap().unwrap();
         let port = std::net::TcpListener::bind("127.0.0.1:0")
             .unwrap()
             .local_addr()
             .unwrap()
             .port();
-        let receiver = Receiver::new(
-            port,
-            test.store.clone(),
-            None,
-            MessageAuthenticator::new_system_conf().ok(),
-        );
-        // gmail.com's MX records point to this name, so this server takes email for it.
-        receiver.listen("gmail-smtp-in.l.google.com").await;
+        let receiver = Receiver::new(port, store.clone(), db.clone(), None, authenticator);
+        receiver.listen("mail.example.com").await;
         assert_eq!(receiver.listening(), Listening::On);
+        (receiver, port)
+    }
 
+    /// Sends `commands` to the server at `port`, one a line, and returns the code of the
+    /// greeting and of each reply.
+    async fn talk(port: u16, commands: &[&str]) -> Vec<String> {
         let stream = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
         let (read, mut write) = stream.into_split();
         let mut lines = BufReader::new(read).lines();
-        let mut replies = Vec::new();
-        replies.push(lines.next_line().await.unwrap().unwrap());
-        for command in [
-            "HELO sender.example",
-            "MAIL FROM:<ana@sender.example>",
-            "RCPT TO:<someone@gmail.com>",
-            "RCPT TO:<someone@example.com>",
-            "DATA",
-            "Subject: Hello\r\n\r\nA message.\r\n.",
-            "QUIT",
-        ] {
+        let mut codes = vec![lines.next_line().await.unwrap().unwrap()[..3].to_owned()];
+        for command in commands {
             write
                 .write_all(format!("{command}\r\n").as_bytes())
                 .await
                 .unwrap();
-            replies.push(lines.next_line().await.unwrap().unwrap());
+            codes.push(lines.next_line().await.unwrap().unwrap()[..3].to_owned());
         }
-        let codes: Vec<&str> = replies.iter().map(|reply| &reply[..3]).collect();
+        codes
+    }
+
+    const MESSAGE: [&str; 9] = [
+        "HELO sender.example",
+        "MAIL FROM:<ana@sender.example>",
+        "RCPT TO:<OI@Example.com>",
+        "RCPT TO:<nobody@example.com>",
+        "RCPT TO:<oi@elsewhere.example>",
+        "RCPT TO:<postmaster@example.com>",
+        "DATA",
+        "Subject: Hello\r\n\r\nA message.\r\n.",
+        "QUIT",
+    ];
+
+    #[tokio::test]
+    async fn email_for_a_mailbox_is_kept_and_for_other_addresses_refused() {
+        let (test, db) = (TestStore::new(), TestDb::new().await);
+        let (receiver, port) = receiver(&test.store, &db.db, None).await;
         assert_eq!(
-            codes,
-            ["220", "250", "250", "250", "550", "354", "250", "221"]
+            talk(port, &MESSAGE).await,
+            [
+                "220", "250", "250", "250", "550", "550", "250", "354", "250", "221"
+            ]
         );
 
         receiver.stop().await;
         assert_eq!(receiver.listening(), Listening::Off);
         assert!(TcpStream::connect(("127.0.0.1", port)).await.is_err());
 
-        // A receiver started again, as after a restart, finds it in the database.
-        let received = Receiver::new(port, test.store.clone(), None, None)
-            .received()
-            .await
-            .unwrap();
+        // A receiver started again, as after a restart, finds it in mail.db.
+        let again = Receiver::new(port, test.store.clone(), db.db.clone(), None, None);
+        let received = again.received().await.unwrap();
         assert_eq!(received.len(), 1);
         assert_eq!(received[0].from, "ana@sender.example");
-        assert_eq!(received[0].to, ["someone@gmail.com"]);
+        assert_eq!(received[0].to, ["OI@Example.com", "postmaster@example.com"]);
         assert_eq!(received[0].peer, "127.0.0.1");
         assert_eq!(received[0].subject.as_deref(), Some("Hello"));
+        let kept = String::from_utf8_lossy(&received[0].message);
+        assert!(kept.starts_with(
+            "Return-Path: <ana@sender.example>\r\nReceived: from sender.example ([127.0.0.1])\r\n\tby mail.example.com with SMTP;\r\n\t"
+        ));
+        assert!(kept.ends_with("\r\nSubject: Hello\r\n\r\nA message.\r\n"));
+
+        // Its Email service lists it by its domain, and another's does not.
+        assert_eq!(
+            again
+                .received_for(vec!["example.com".to_owned()])
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
+        assert!(
+            again
+                .received_for(vec!["other.example".to_owned()])
+                .await
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[tokio::test]
+    #[ignore = "needs the internet"]
+    async fn who_sent_a_message_is_checked_before_it_is_kept() {
+        let (test, db) = (TestStore::new(), TestDb::new().await);
+        let (receiver, port) = receiver(
+            &test.store,
+            &db.db,
+            MessageAuthenticator::new_system_conf().ok(),
+        )
+        .await;
+        talk(port, &MESSAGE).await;
+        receiver.stop().await;
+
+        let received = receiver.received().await.unwrap();
         let kept = String::from_utf8_lossy(&received[0].message);
         // sender.example has no DNS, so there is no SPF record to check, and the message
         // has neither a signature nor a From field.
         assert!(
             kept.starts_with(concat!(
                 "Return-Path: <ana@sender.example>\r\n",
-                "Authentication-Results: gmail-smtp-in.l.google.com;\r\n",
+                "Authentication-Results: mail.example.com;\r\n",
                 "\tspf=none smtp.mailfrom=sender.example;\r\n",
                 "\tdkim=none;\r\n",
                 "\tdmarc=none\r\n",
                 "Received: from sender.example ([127.0.0.1])\r\n",
-                "\tby gmail-smtp-in.l.google.com with SMTP;\r\n\t",
+                "\tby mail.example.com with SMTP;\r\n\t",
             )),
             "{kept}"
         );
         let checks = received[0].authentication.as_ref().unwrap();
         assert_eq!(checks.spf.result, "none");
         assert_eq!(checks.dmarc.result, "none");
-        assert!(kept.ends_with("\r\nSubject: Hello\r\n\r\nA message.\r\n"));
     }
 
     fn gmail() -> Envelope {

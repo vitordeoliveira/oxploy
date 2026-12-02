@@ -658,7 +658,7 @@ impl FromOxploy {
 ///   app name, at the port its app listens on;
 /// - a container does not reach a native app, whose 127.0.0.1 is not the container's.
 fn address(caller: &Service, app: &Service) -> Option<(String, u64, bool)> {
-    if app.is_external() {
+    if !app.is_app() {
         return None;
     }
     let port = app.port?;

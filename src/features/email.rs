@@ -1,0 +1,545 @@
+//! Email services: the domains a project receives email for, on this server's mail
+//! server, and the mailboxes at each. The mail server itself, the hostname other mail
+//! servers know it by and its DNS records, is the server's: see
+//! [`mail_server`](super::mail_server).
+//!
+//! A mailbox is an address that receives email, such as `sales@example.com`. Its
+//! members are people's addresses elsewhere, such as their Gmail, which will get a copy
+//! of what it receives and may reply as it, once oxploy sends email.
+//!
+//! Email comes in only for these mailboxes, and for `postmaster` at each domain, which
+//! RFC 5321 asks every mail server to take. Any other address is refused while the
+//! sending server is still talking, so nothing is kept for it.
+
+use toasty::Db;
+
+use super::domain::normalize_host;
+use super::project::now;
+
+/// The most characters the part of an address before the `@` may have, as RFC 5321
+/// allows.
+pub const MAX_LOCAL_PART: usize = 64;
+
+/// The most characters an address may have.
+pub const MAX_ADDRESS: usize = 254;
+
+/// The mailbox every domain has without being made, as RFC 5321 asks.
+const POSTMASTER: &str = "postmaster";
+
+/// A domain whose email an Email service receives. Its MX record points to the mail
+/// server's hostname.
+#[derive(Debug, toasty::Model)]
+pub struct EmailDomain {
+    #[key]
+    #[auto]
+    pub id: u64,
+
+    #[index]
+    pub service_id: u64,
+
+    /// In lowercase, such as `example.com`. A domain belongs to one service at most.
+    #[unique]
+    pub name: String,
+
+    /// When it was added, in seconds since the Unix epoch.
+    pub created_at: i64,
+}
+
+/// An address that receives email, at one of a service's domains.
+#[derive(Debug, toasty::Model)]
+pub struct Mailbox {
+    #[key]
+    #[auto]
+    pub id: u64,
+
+    #[index]
+    pub service_id: u64,
+
+    #[index]
+    pub domain_id: u64,
+
+    /// The whole address, in lowercase, such as `sales@example.com`.
+    #[unique]
+    pub address: String,
+
+    /// When it was made, in seconds since the Unix epoch.
+    pub created_at: i64,
+}
+
+/// Someone who will get a copy of what a mailbox receives, at their own address
+/// elsewhere, and may reply as the mailbox.
+#[derive(Debug, toasty::Model)]
+pub struct MailboxMember {
+    #[key]
+    #[auto]
+    pub id: u64,
+
+    #[index]
+    pub mailbox_id: u64,
+
+    /// In lowercase, such as `ana@gmail.com`.
+    pub address: String,
+
+    /// When they were added, in seconds since the Unix epoch.
+    pub created_at: i64,
+}
+
+/// What becomes of email to an address.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Delivery {
+    /// It comes in: a mailbox has the address, or it is the postmaster of a domain here.
+    Mailbox,
+    /// The domain is received here, but no mailbox has the address.
+    NoSuchMailbox,
+    /// No Email service receives the domain.
+    OtherDomain,
+}
+
+/// What becomes of email to `address`, as the sending server named it.
+pub async fn delivery(db: &Db, address: &str) -> toasty::Result<Delivery> {
+    let Some((local, domain)) = split(address) else {
+        return Ok(Delivery::OtherDomain);
+    };
+    let mut db = db.clone();
+    if EmailDomain::filter_by_name(&domain)
+        .first()
+        .exec(&mut db)
+        .await?
+        .is_none()
+    {
+        return Ok(Delivery::OtherDomain);
+    }
+    if local == POSTMASTER {
+        return Ok(Delivery::Mailbox);
+    }
+    let found = Mailbox::filter_by_address(format!("{local}@{domain}"))
+        .first()
+        .exec(&mut db)
+        .await?;
+    Ok(if found.is_some() {
+        Delivery::Mailbox
+    } else {
+        Delivery::NoSuchMailbox
+    })
+}
+
+/// An address's part before the `@` in lowercase, and its domain as a hostname, or
+/// `None` when it is no address at a domain, such as one at `[192.0.2.1]`.
+fn split(address: &str) -> Option<(String, String)> {
+    let (local, domain) = address.trim().rsplit_once('@')?;
+    let domain = normalize_host(domain.trim_end_matches('.'))?;
+    let local = local.to_ascii_lowercase();
+    (!local.is_empty() && address.len() <= MAX_ADDRESS).then_some((local, domain))
+}
+
+/// The part before the `@` of a new mailbox's address, in lowercase, or `None` when it
+/// is not one: letters, digits, and `.`, `_`, `-` or `+`, without a dot at either end
+/// or two in a row. A whole address pasted in is cut at its `@`.
+fn local_part(text: &str) -> Option<String> {
+    let text = text.trim().to_ascii_lowercase();
+    let local = text.split('@').next().unwrap_or_default();
+    let valid = !local.is_empty()
+        && local.len() <= MAX_LOCAL_PART
+        && !local.starts_with('.')
+        && !local.ends_with('.')
+        && !local.contains("..")
+        && local
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | '+'));
+    valid.then(|| local.to_owned())
+}
+
+/// What an Email service holds: its domains, and its mailboxes with their members, each
+/// in alphabetical order.
+pub struct Mail {
+    pub domains: Vec<EmailDomain>,
+    pub mailboxes: Vec<(Mailbox, Vec<MailboxMember>)>,
+}
+
+impl Mail {
+    /// What the service of `service_id` holds.
+    pub async fn of(db: &Db, service_id: u64) -> toasty::Result<Mail> {
+        let mut db = db.clone();
+        let mut domains = EmailDomain::filter_by_service_id(service_id)
+            .exec(&mut db)
+            .await?;
+        domains.sort_by(|a, b| a.name.cmp(&b.name));
+        let mut mailboxes = Vec::new();
+        let mut found = Mailbox::filter_by_service_id(service_id)
+            .exec(&mut db)
+            .await?;
+        found.sort_by(|a, b| a.address.cmp(&b.address));
+        for mailbox in found {
+            let mut members = MailboxMember::filter_by_mailbox_id(mailbox.id)
+                .exec(&mut db)
+                .await?;
+            members.sort_by(|a, b| a.address.cmp(&b.address));
+            mailboxes.push((mailbox, members));
+        }
+        Ok(Mail { domains, mailboxes })
+    }
+
+    /// The names of the service's domains.
+    pub fn domain_names(&self) -> Vec<String> {
+        self.domains
+            .iter()
+            .map(|domain| domain.name.clone())
+            .collect()
+    }
+}
+
+impl EmailDomain {
+    /// Adds `name` to the service of `service_id`. Returns what is wrong instead, adding
+    /// nothing, when it is no domain or another service has it.
+    pub async fn add(
+        db: &Db,
+        service_id: u64,
+        name: &str,
+    ) -> toasty::Result<Result<EmailDomain, String>> {
+        let Some(name) = normalize_host(name.trim().trim_end_matches('.')) else {
+            return Ok(Err(format!(
+                "{} is not a domain, such as example.com",
+                name.trim()
+            )));
+        };
+        let mut db = db.clone();
+        if let Some(taken) = EmailDomain::filter_by_name(&name)
+            .first()
+            .exec(&mut db)
+            .await?
+        {
+            return Ok(Err(if taken.service_id == service_id {
+                format!("{name} is here already")
+            } else {
+                format!("{name} receives email in another Email service")
+            }));
+        }
+        let domain = toasty::create!(EmailDomain {
+            service_id,
+            name,
+            created_at: now(),
+        })
+        .exec(&mut db)
+        .await?;
+        Ok(Ok(domain))
+    }
+
+    /// The domain of `id`, if the service of `service_id` has it.
+    pub async fn find_of(db: &Db, service_id: u64, id: u64) -> toasty::Result<Option<EmailDomain>> {
+        let domain = EmailDomain::filter_by_id(id)
+            .first()
+            .exec(&mut db.clone())
+            .await?;
+        Ok(domain.filter(|domain| domain.service_id == service_id))
+    }
+
+    /// Deletes the domain with its mailboxes. Email to it is refused from then on; what
+    /// it received stays in `mail.db`.
+    pub async fn remove(self, db: &Db) -> toasty::Result<()> {
+        let mut conn = db.clone();
+        for mailbox in Mailbox::filter_by_domain_id(self.id)
+            .exec(&mut conn)
+            .await?
+        {
+            mailbox.remove(db).await?;
+        }
+        EmailDomain::filter_by_id(self.id)
+            .delete()
+            .exec(&mut conn)
+            .await?;
+        Ok(())
+    }
+
+    /// Deletes every domain of the service of `service_id`, with their mailboxes.
+    pub async fn remove_all(db: &Db, service_id: u64) -> toasty::Result<()> {
+        for domain in EmailDomain::filter_by_service_id(service_id)
+            .exec(&mut db.clone())
+            .await?
+        {
+            domain.remove(db).await?;
+        }
+        Ok(())
+    }
+}
+
+impl Mailbox {
+    /// Makes the mailbox `local_part@<domain>` at the domain of `domain_id`, which must be
+    /// the service's. Returns what is wrong instead, making nothing.
+    pub async fn add(
+        db: &Db,
+        service_id: u64,
+        domain_id: u64,
+        local_part: &str,
+    ) -> toasty::Result<Result<Mailbox, String>> {
+        let Some(domain) = EmailDomain::find_of(db, service_id, domain_id).await? else {
+            return Ok(Err("Choose one of this service's domains".to_owned()));
+        };
+        let Some(local) = self::local_part(local_part) else {
+            return Ok(Err(format!(
+                "{} cannot start an address: use letters, digits, and . _ - or +, such as sales",
+                local_part.trim()
+            )));
+        };
+        let address = format!("{local}@{}", domain.name);
+        let mut db = db.clone();
+        if Mailbox::filter_by_address(&address)
+            .first()
+            .exec(&mut db)
+            .await?
+            .is_some()
+        {
+            return Ok(Err(format!("{address} exists already")));
+        }
+        let mailbox = toasty::create!(Mailbox {
+            service_id,
+            domain_id,
+            address,
+            created_at: now(),
+        })
+        .exec(&mut db)
+        .await?;
+        Ok(Ok(mailbox))
+    }
+
+    /// The mailbox of `id`, if the service of `service_id` has it.
+    pub async fn find_of(db: &Db, service_id: u64, id: u64) -> toasty::Result<Option<Mailbox>> {
+        let mailbox = Mailbox::filter_by_id(id)
+            .first()
+            .exec(&mut db.clone())
+            .await?;
+        Ok(mailbox.filter(|mailbox| mailbox.service_id == service_id))
+    }
+
+    /// Deletes the mailbox with its members. What it received stays in `mail.db`.
+    pub async fn remove(self, db: &Db) -> toasty::Result<()> {
+        let mut db = db.clone();
+        MailboxMember::filter_by_mailbox_id(self.id)
+            .delete()
+            .exec(&mut db)
+            .await?;
+        Mailbox::filter_by_id(self.id)
+            .delete()
+            .exec(&mut db)
+            .await?;
+        Ok(())
+    }
+}
+
+impl MailboxMember {
+    /// Adds `address` to the members of `mailbox`. Returns what is wrong instead, adding
+    /// nothing, when it is no address, is a member already, or is at a domain this server
+    /// receives: a copy sent there would come back.
+    pub async fn add(
+        db: &Db,
+        mailbox: &Mailbox,
+        address: &str,
+    ) -> toasty::Result<Result<MailboxMember, String>> {
+        let typed = address.trim();
+        let Some((local, domain)) =
+            split(typed).filter(|(local, _)| !local.contains(char::is_whitespace))
+        else {
+            return Ok(Err(format!(
+                "{typed} is not an address, such as ana@gmail.com"
+            )));
+        };
+        let address = format!("{local}@{domain}");
+        let mut db = db.clone();
+        if EmailDomain::filter_by_name(&domain)
+            .first()
+            .exec(&mut db)
+            .await?
+            .is_some()
+        {
+            return Ok(Err(format!(
+                "{domain} receives email here. Members are addresses elsewhere, such as a Gmail one"
+            )));
+        }
+        let members = MailboxMember::filter_by_mailbox_id(mailbox.id)
+            .exec(&mut db)
+            .await?;
+        if members.iter().any(|member| member.address == address) {
+            return Ok(Err(format!("{address} is a member already")));
+        }
+        let member = toasty::create!(MailboxMember {
+            mailbox_id: mailbox.id,
+            address,
+            created_at: now(),
+        })
+        .exec(&mut db)
+        .await?;
+        Ok(Ok(member))
+    }
+
+    /// The member of `id`, if it is one of `mailbox`'s.
+    pub async fn find_of(
+        db: &Db,
+        mailbox: &Mailbox,
+        id: u64,
+    ) -> toasty::Result<Option<MailboxMember>> {
+        let member = MailboxMember::filter_by_id(id)
+            .first()
+            .exec(&mut db.clone())
+            .await?;
+        Ok(member.filter(|member| member.mailbox_id == mailbox.id))
+    }
+
+    pub async fn remove(self, db: &Db) -> toasty::Result<()> {
+        MailboxMember::filter_by_id(self.id)
+            .delete()
+            .exec(&mut db.clone())
+            .await?;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::db::TestDb;
+
+    #[tokio::test]
+    async fn email_comes_in_only_for_mailboxes_and_postmaster() {
+        let test = TestDb::new().await;
+        let db = &test.db;
+        let domain = EmailDomain::add(db, 1, "Example.com.")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(domain.name, "example.com");
+        Mailbox::add(db, 1, domain.id, "Sales")
+            .await
+            .unwrap()
+            .unwrap();
+
+        assert_eq!(
+            delivery(db, "sales@example.com").await.unwrap(),
+            Delivery::Mailbox
+        );
+        assert_eq!(
+            delivery(db, "SALES@Example.COM.").await.unwrap(),
+            Delivery::Mailbox
+        );
+        assert_eq!(
+            delivery(db, "postmaster@example.com").await.unwrap(),
+            Delivery::Mailbox
+        );
+        assert_eq!(
+            delivery(db, "nobody@example.com").await.unwrap(),
+            Delivery::NoSuchMailbox
+        );
+        assert_eq!(
+            delivery(db, "sales@other.example").await.unwrap(),
+            Delivery::OtherDomain
+        );
+        assert_eq!(
+            delivery(db, "sales@[192.0.2.1]").await.unwrap(),
+            Delivery::OtherDomain
+        );
+        assert_eq!(
+            delivery(db, "no-at-sign").await.unwrap(),
+            Delivery::OtherDomain
+        );
+    }
+
+    #[tokio::test]
+    async fn a_domain_and_an_address_belong_to_one_service() {
+        let test = TestDb::new().await;
+        let db = &test.db;
+        let domain = EmailDomain::add(db, 1, "example.com")
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            EmailDomain::add(db, 1, "example.com")
+                .await
+                .unwrap()
+                .unwrap_err()
+                .contains("here already")
+        );
+        assert!(
+            EmailDomain::add(db, 2, "EXAMPLE.com")
+                .await
+                .unwrap()
+                .unwrap_err()
+                .contains("another")
+        );
+        assert!(
+            EmailDomain::add(db, 2, "not a domain")
+                .await
+                .unwrap()
+                .is_err()
+        );
+
+        let sales = Mailbox::add(db, 1, domain.id, "sales@whatever.example")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(sales.address, "sales@example.com");
+        assert!(
+            Mailbox::add(db, 1, domain.id, "sales")
+                .await
+                .unwrap()
+                .is_err()
+        );
+        assert!(
+            Mailbox::add(db, 2, domain.id, "support")
+                .await
+                .unwrap()
+                .is_err(),
+            "not service 2's domain"
+        );
+        for bad in ["", ".sales", "sales.", "sa..les", "sa les", "ação"] {
+            assert!(
+                Mailbox::add(db, 1, domain.id, bad).await.unwrap().is_err(),
+                "{bad:?}"
+            );
+        }
+
+        let ana = MailboxMember::add(db, &sales, " Ana@Gmail.com ")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(ana.address, "ana@gmail.com");
+        assert!(
+            MailboxMember::add(db, &sales, "ana@gmail.com")
+                .await
+                .unwrap()
+                .is_err(),
+            "a member already"
+        );
+        assert!(
+            MailboxMember::add(db, &sales, "vitor@example.com")
+                .await
+                .unwrap()
+                .is_err(),
+            "received here"
+        );
+        assert!(
+            MailboxMember::add(db, &sales, "not an address")
+                .await
+                .unwrap()
+                .is_err()
+        );
+
+        let mail = Mail::of(db, 1).await.unwrap();
+        assert_eq!(mail.domain_names(), ["example.com"]);
+        assert_eq!(mail.mailboxes.len(), 1);
+        assert_eq!(mail.mailboxes[0].1.len(), 1);
+
+        // Deleting the domain takes its mailboxes and their members with it.
+        EmailDomain::remove_all(db, 1).await.unwrap();
+        assert!(Mail::of(db, 1).await.unwrap().mailboxes.is_empty());
+        assert_eq!(
+            delivery(db, "sales@example.com").await.unwrap(),
+            Delivery::OtherDomain
+        );
+        assert!(
+            MailboxMember::filter_by_id(ana.id)
+                .first()
+                .exec(&mut db.clone())
+                .await
+                .unwrap()
+                .is_none()
+        );
+    }
+}

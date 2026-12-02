@@ -31,7 +31,7 @@ use crate::features::deploy::Deployer;
 use crate::features::docker;
 use crate::features::project::Project;
 use crate::features::service::Service;
-use services::service_id::{self, ServiceId, docker_unavailable, external_badge};
+use services::service_id::{self, ServiceId, docker_unavailable, email_badge, external_badge};
 
 module_param!(pub project_id: u64, error = not_found);
 
@@ -105,7 +105,7 @@ pub async fn page(cx: &Cx) -> Result<impl View> {
                 empty_state(
                     symbol: iconify_icon!("lucide:box"),
                     title: "No services yet",
-                    text: "A service is one app that oxploy builds and keeps running, a Rust app built with cargo or any app with a Dockerfile, or an MCP server that runs elsewhere.",
+                    text: "A service is one app that oxploy builds and keeps running, a Rust app built with cargo or any app with a Dockerfile, an MCP server that runs elsewhere, or the email of the project's domains.",
                     button(
                         attrs: attributes! { type="button" @click=$(|_e: Event| creating.set(true)) },
                         icon(data: iconify_icon!("lucide:plus"))
@@ -150,15 +150,16 @@ pub async fn page(cx: &Cx) -> Result<impl View> {
 const KIND_CHOICE: &str = "flex cursor-pointer flex-col gap-1 rounded-lg border border-border p-3 text-sm transition-colors has-[:checked]:border-primary has-[:checked]:bg-primary/5 has-[:disabled]:cursor-not-allowed has-[:disabled]:opacity-60";
 
 /// A dialog that makes a service: a Rust app built with cargo or an app built with
-/// Docker, whose repository is connected after, or an external MCP server, with the URL
-/// it answers at and the token it takes. The Docker app needs Docker on the server.
+/// Docker, whose repository is connected after, an external MCP server, with the URL
+/// it answers at and the token it takes, or an Email service, whose domains and
+/// mailboxes are added after. The Docker app needs Docker on the server.
 #[component]
 async fn new_service_dialog(cx: &Cx, open: &Signal<bool>, action: String) -> Result<impl View> {
     let open = open.clone();
     let docker_status = docker::status().await;
     let has_docker = docker_status.is_ok();
     let external = signal(cx, || false);
-    let (to_app, to_docker, to_external) = (external.clone(), external.clone(), external.clone());
+    let (to_app, to_docker, to_external, to_email) = (external.clone(), external.clone(), external.clone(), external.clone());
     let title_id = element_id(cx);
     let name_id = element_id(cx);
     let description_id = element_id(cx);
@@ -173,10 +174,10 @@ async fn new_service_dialog(cx: &Cx, open: &Signal<bool>, action: String) -> Res
                 attrs: attributes! { class="[&]:max-w-2xl" },
                 dialog_header(
                     dialog_title(attrs: attributes! { id=(&title_id) }, "New service")
-                    dialog_description("An app this project deploys, built with cargo or with Docker, or an MCP server that runs elsewhere, whose tools reach this organization's MCP.")
+                    dialog_description("An app this project deploys, built with cargo or with Docker, an MCP server that runs elsewhere, whose tools reach this organization's MCP, or the email of the project's domains.")
                 )
                 <form method="post" action=(&action) class="flex flex-col gap-4">
-                    <fieldset class="grid grid-cols-1 gap-2 sm:grid-cols-3">
+                    <fieldset class="grid grid-cols-1 gap-2 sm:grid-cols-2">
                         <legend class="sr-only">"Kind"</legend>
                         <label class=(KIND_CHOICE)>
                             <span class="flex items-center gap-2 font-medium">
@@ -227,6 +228,20 @@ async fn new_service_dialog(cx: &Cx, open: &Signal<bool>, action: String) -> Res
                                 "External MCP server"
                             </span>
                             <span class="text-xs text-muted-foreground">"An MCP server that runs elsewhere, which oxploy calls at its URL."</span>
+                        </label>
+                        <label class=(KIND_CHOICE)>
+                            <span class="flex items-center gap-2 font-medium">
+                                <input
+                                    type="radio"
+                                    name="kind"
+                                    value="email"
+                                    class="accent-primary"
+                                    @change=$(|_e: Event| to_email.set(false))
+                                >
+                                icon(data: iconify_icon!("lucide:mail"), size: 16)
+                                "Email"
+                            </span>
+                            <span class="text-xs text-muted-foreground">"Mailboxes at the project's domains, on this server's mail server. You add the domains after."</span>
                         </label>
                     </fieldset>
                     if let Err(why) = &docker_status {
@@ -312,6 +327,7 @@ async fn new_service_dialog(cx: &Cx, open: &Signal<bool>, action: String) -> Res
 async fn service_card(cx: &Cx, project: &Project, service: &Service) -> Result<impl View> {
     let status = Deployer::get(cx).status(service);
     let external = service.is_external();
+    let email = service.is_email();
 
     Ok(view! {
         <li class="relative flex min-h-36 flex-col gap-3 rounded-xl border border-border bg-card p-4 transition-colors hover:border-primary/50">
@@ -319,6 +335,8 @@ async fn service_card(cx: &Cx, project: &Project, service: &Service) -> Result<i
                 <span class="flex size-9 shrink-0 items-center justify-center rounded-lg bg-primary/10 text-primary">
                     if external {
                         icon(data: iconify_icon!("lucide:plug"), size: 18)
+                    } else if email {
+                        icon(data: iconify_icon!("lucide:mail"), size: 18)
                     } else if service.runs_in_docker() {
                         icon(data: iconify_icon!("lucide:container"), size: 18)
                     } else {
@@ -337,6 +355,8 @@ async fn service_card(cx: &Cx, project: &Project, service: &Service) -> Result<i
                 </div>
                 if external {
                     external_badge()
+                } else if email {
+                    email_badge()
                 } else {
                     deploy_status(status: status)
                 }
