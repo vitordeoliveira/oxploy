@@ -2290,7 +2290,7 @@ checksum = "7e036b411754132fd6b74e94b74e9a13c5cf606fa93d1885c35860d3060820b1"
 
 [[package]]
 name = "oxploy"
-version = "0.16.0"
+version = "0.17.0"
 dependencies = [
  "argon2",
  "base64 0.23.1",
