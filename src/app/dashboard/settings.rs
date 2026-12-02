@@ -575,7 +575,7 @@ async fn mx_record(host: &str) -> Result<impl View> {
                 copy_text(text: host)
             </div>
             <p class="text-xs text-muted-foreground">
-                "With priority 10. Add the domain to an Email service of a project, with its mailboxes: email comes in only for those, and for postmaster, and any other address is refused. To try it, use a subdomain, such as test.example.com: the domain's own email stays where it is."
+                "With priority 10. Add the domain to an Email service of a project, with its mailboxes: email comes in only for those and for postmaster, and any other address is refused, unless the domain has a catch-all. To try it, use a subdomain, such as test.example.com: the domain's own email stays where it is."
             </p>
         </div>
     })

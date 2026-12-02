@@ -139,3 +139,8 @@ snapshot_name = "0026_snapshot.toml"
 id = 545476753891323682
 name = "0027_add_server_mailbox_members.sql"
 snapshot_name = "0027_snapshot.toml"
+
+[[migrations]]
+id = 8861238260046036772
+name = "0028_add_email_domain_catch_all.sql"
+snapshot_name = "0028_snapshot.toml"

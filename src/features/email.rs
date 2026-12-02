@@ -8,7 +8,10 @@
 //! of what it receives and may reply as it, once oxploy sends email.
 //!
 //! Email comes in only for these mailboxes, and for `postmaster` at each domain, which
-//! RFC 5321 asks every mail server to take. The mail server itself has two mailboxes
+//! RFC 5321 asks every mail server to take. A domain may also have a catch-all: one of
+//! the service's mailboxes, which receives the email to the domain's addresses that no
+//! mailbox has. It is off at first, since it takes in the spam sent to made-up
+//! addresses too. The mail server itself has two mailboxes
 //! too, at its hostname, with members of their own: [`SERVER_MAILBOXES`]. Any other
 //! address is refused while the sending server is still talking, so nothing is kept for
 //! it.
@@ -50,6 +53,10 @@ pub struct EmailDomain {
     /// In lowercase, such as `example.com`. A domain belongs to one service at most.
     #[unique]
     pub name: String,
+
+    /// The service's mailbox that receives email to the domain's addresses that no
+    /// mailbox has, or `None` while they are refused.
+    pub catch_all_mailbox_id: Option<u64>,
 
     /// When it was added, in seconds since the Unix epoch.
     pub created_at: i64,
@@ -121,6 +128,8 @@ pub enum Delivery {
     Mailbox,
     /// It comes in for one of the mail server's own mailboxes, at its hostname.
     Server,
+    /// It comes in for the catch-all of its domain, since no mailbox has the address.
+    CatchAll,
     /// The domain is received here, but no mailbox has the address.
     NoSuchMailbox,
     /// No Email service receives the domain.
@@ -138,27 +147,28 @@ pub async fn delivery(db: &Db, host: &str, address: &str) -> toasty::Result<Deli
         return Ok(Delivery::Server);
     }
     let mut db = db.clone();
-    if EmailDomain::filter_by_name(&domain)
+    let Some(found) = EmailDomain::filter_by_name(&domain)
         .first()
         .exec(&mut db)
         .await?
-        .is_none()
-    {
+    else {
         return Ok(if at_host {
             Delivery::NoSuchMailbox
         } else {
             Delivery::OtherDomain
         });
-    }
+    };
     if local == POSTMASTER {
         return Ok(Delivery::Mailbox);
     }
-    let found = Mailbox::filter_by_address(format!("{local}@{domain}"))
+    let mailbox = Mailbox::filter_by_address(format!("{local}@{domain}"))
         .first()
         .exec(&mut db)
         .await?;
-    Ok(if found.is_some() {
+    Ok(if mailbox.is_some() {
         Delivery::Mailbox
+    } else if found.catch_all_mailbox_id.is_some() {
+        Delivery::CatchAll
     } else {
         Delivery::NoSuchMailbox
     })
@@ -312,6 +322,7 @@ impl EmailDomain {
         let domain = toasty::create!(EmailDomain {
             service_id,
             name,
+            catch_all_mailbox_id: None,
             created_at: now(),
         })
         .exec(&mut db)
@@ -326,6 +337,24 @@ impl EmailDomain {
             .exec(&mut db.clone())
             .await?;
         Ok(domain.filter(|domain| domain.service_id == service_id))
+    }
+
+    /// Sends the email to the domain's addresses that no mailbox has to `mailbox`, which
+    /// must be the service's, or refuses it again with `None`. Returns what is wrong
+    /// instead, changing nothing.
+    pub async fn set_catch_all(
+        mut self,
+        db: &Db,
+        mailbox: Option<&Mailbox>,
+    ) -> toasty::Result<Result<(), String>> {
+        if mailbox.is_some_and(|mailbox| mailbox.service_id != self.service_id) {
+            return Ok(Err("Choose one of this service's mailboxes".to_owned()));
+        }
+        self.update()
+            .catch_all_mailbox_id(mailbox.map(|mailbox| mailbox.id))
+            .exec(&mut db.clone())
+            .await?;
+        Ok(Ok(()))
     }
 
     /// Deletes the domain with its mailboxes. Email to it is refused from then on; what
@@ -405,8 +434,17 @@ impl Mailbox {
         Ok(mailbox.filter(|mailbox| mailbox.service_id == service_id))
     }
 
-    /// Deletes the mailbox with its members. What it received stays in `mail.db`.
+    /// Deletes the mailbox with its members, and turns off the catch-all of each domain
+    /// it was the catch-all of. What it received stays in `mail.db`.
     pub async fn remove(self, db: &Db) -> toasty::Result<()> {
+        for domain in EmailDomain::filter_by_service_id(self.service_id)
+            .exec(&mut db.clone())
+            .await?
+        {
+            if domain.catch_all_mailbox_id == Some(self.id) {
+                domain.set_catch_all(db, None).await?.ok();
+            }
+        }
         let mut db = db.clone();
         MailboxMember::filter_by_mailbox_id(self.id)
             .delete()
@@ -699,6 +737,85 @@ mod tests {
             .await
             .unwrap();
         assert!(server_mailboxes(db).await.unwrap()[0].1.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_catch_all_takes_the_addresses_no_mailbox_has() {
+        let test = TestDb::new().await;
+        let db = &test.db;
+        let domain = EmailDomain::add(db, 1, "example.com")
+            .await
+            .unwrap()
+            .unwrap();
+        let sales = Mailbox::add(db, 1, domain.id, "sales")
+            .await
+            .unwrap()
+            .unwrap();
+        let contact = Mailbox::add(db, 1, domain.id, "contact")
+            .await
+            .unwrap()
+            .unwrap();
+        let other = EmailDomain::add(db, 2, "other.example")
+            .await
+            .unwrap()
+            .unwrap();
+        let elsewhere = Mailbox::add(db, 2, other.id, "hi").await.unwrap().unwrap();
+        let find = async || {
+            EmailDomain::find_of(db, 1, domain.id)
+                .await
+                .unwrap()
+                .unwrap()
+        };
+
+        assert!(
+            find()
+                .await
+                .set_catch_all(db, Some(&elsewhere))
+                .await
+                .unwrap()
+                .is_err(),
+            "another service's mailbox"
+        );
+        find()
+            .await
+            .set_catch_all(db, Some(&contact))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(find().await.catch_all_mailbox_id, Some(contact.id));
+        for (address, expected) in [
+            ("nobody@example.com", Delivery::CatchAll),
+            ("sales@example.com", Delivery::Mailbox),
+            ("postmaster@example.com", Delivery::Mailbox),
+            ("nobody@other.example", Delivery::NoSuchMailbox),
+        ] {
+            assert_eq!(
+                delivery(db, HOST, address).await.unwrap(),
+                expected,
+                "{address}"
+            );
+        }
+
+        // Removing the mailbox turns the catch-all off.
+        contact.remove(db).await.unwrap();
+        assert_eq!(find().await.catch_all_mailbox_id, None);
+        assert_eq!(
+            delivery(db, HOST, "nobody@example.com").await.unwrap(),
+            Delivery::NoSuchMailbox
+        );
+
+        find()
+            .await
+            .set_catch_all(db, Some(&sales))
+            .await
+            .unwrap()
+            .unwrap();
+        find().await.set_catch_all(db, None).await.unwrap().unwrap();
+        assert_eq!(
+            delivery(db, HOST, "nobody@example.com").await.unwrap(),
+            Delivery::NoSuchMailbox,
+            "turned off"
+        );
     }
 
     #[tokio::test]

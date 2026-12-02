@@ -50,6 +50,7 @@ pub async fn email_page(cx: &Cx, project: &Project, service: &Service) -> Result
     let remove_mailbox_url = href!(remove_mailbox, ProjectId(project_id), ServiceId(service_id)).resolve(cx);
     let add_member_url = href!(add_member, ProjectId(project_id), ServiceId(service_id)).resolve(cx);
     let remove_member_url = href!(remove_member, ProjectId(project_id), ServiceId(service_id)).resolve(cx);
+    let catch_all_url = href!(set_catch_all, ProjectId(project_id), ServiceId(service_id)).resolve(cx);
     let settings_url = href!(settings::page).resolve(cx);
     let host = server.map(|server| server.host);
     // Keyed by domain and by mailbox, so each one gets a dialog of its own.
@@ -82,10 +83,54 @@ pub async fn email_page(cx: &Cx, project: &Project, service: &Service) -> Result
             (format!("Remove {}", domain.name), text)
         })
         .collect();
-    let mailbox_titles: Vec<String> = mail
+    let address_of = |id: u64| {
+        mail.mailboxes
+            .iter()
+            .find(|(mailbox, _)| mailbox.id == id)
+            .map(|(mailbox, _)| mailbox.address.as_str())
+    };
+    let mailbox_dialogs: Vec<(String, String)> = mail
         .mailboxes
         .iter()
-        .map(|(mailbox, _)| format!("Remove {}", mailbox.address))
+        .map(|(mailbox, _)| {
+            // Where email to it goes once it is gone: to its domain's catch-all, unless it is that.
+            let caught = mail
+                .domains
+                .iter()
+                .find(|domain| domain.id == mailbox.domain_id)
+                .and_then(|domain| domain.catch_all_mailbox_id)
+                .filter(|id| *id != mailbox.id)
+                .and_then(address_of);
+            let mut text = match caught {
+                Some(catch_all) => format!(
+                    "Email to it goes to {catch_all}, its domain's catch-all, from then on, and its members are forgotten."
+                ),
+                None => "Email to it is refused from then on, and its members are forgotten.".to_owned(),
+            };
+            let catching: Vec<&str> = mail
+                .domains
+                .iter()
+                .filter(|domain| domain.catch_all_mailbox_id == Some(mailbox.id))
+                .map(|domain| domain.name.as_str())
+                .collect();
+            match catching.as_slice() {
+                [] => {}
+                [domain] => text.push_str(&format!(
+                    " It is the catch-all of {domain}, which then refuses email to addresses without a mailbox."
+                )),
+                domains => text.push_str(&format!(
+                    " It is the catch-all of {}, which then refuse email to addresses without a mailbox.",
+                    domains.join(" and ")
+                )),
+            }
+            text.push_str(" What it received stays.");
+            (format!("Remove {}", mailbox.address), text)
+        })
+        .collect();
+    let mailbox_choices: Vec<(u64, String)> = mail
+        .mailboxes
+        .iter()
+        .map(|(mailbox, _)| (mailbox.id, mailbox.address.clone()))
         .collect();
     let (domain_id, local_id) = (element_id(cx), element_id(cx));
 
@@ -93,7 +138,7 @@ pub async fn email_page(cx: &Cx, project: &Project, service: &Service) -> Result
         <div class="flex flex-col gap-6">
             settings_card(
                 title: "Domains",
-                text: "The domains whose email this service receives. Each one's MX record points to the mail server, which takes email only for the mailboxes below, and for postmaster.",
+                text: "The domains whose email this service receives. Each one's MX record points to the mail server, which takes email only for the mailboxes below and for postmaster, or for any address once the domain has a catch-all.",
                 if host.is_none() {
                     <p class="flex items-start gap-2 rounded-lg bg-muted px-4 py-3 text-sm">
                         icon(data: iconify_icon!("lucide:triangle-alert"), size: 16, attrs: attributes! { class="mt-0.5 shrink-0 text-amber-700 dark:text-amber-400" })
@@ -136,6 +181,8 @@ pub async fn email_page(cx: &Cx, project: &Project, service: &Service) -> Result
                                 service_id: service.id,
                                 domain: domain,
                                 host: host.as_deref(),
+                                mailboxes: &mailbox_choices,
+                                catch_all_url: &catch_all_url,
                                 removing: &removing_domains[index]
                             )
                         }
@@ -231,8 +278,8 @@ pub async fn email_page(cx: &Cx, project: &Project, service: &Service) -> Result
         for (index, (mailbox, _)) in mail.mailboxes.iter().enumerate() {
             remove_dialog(
                 open: &removing_mailboxes[index],
-                title: &mailbox_titles[index],
-                text: "Email to it is refused from then on, and its members are forgotten. What it received stays.",
+                title: &mailbox_dialogs[index].0,
+                text: &mailbox_dialogs[index].1,
                 action: &remove_mailbox_url,
                 id: mailbox.id,
                 submit: "Remove mailbox"
@@ -241,16 +288,21 @@ pub async fn email_page(cx: &Cx, project: &Project, service: &Service) -> Result
     })
 }
 
-/// One domain: the MX record it needs, where it points now, and its button.
+/// One domain: the MX record it needs, where it points now, its catch-all among the
+/// service's `mailboxes`, and its button.
 #[component]
 async fn domain_row(
+    cx: &Cx,
     project_id: u64,
     service_id: u64,
     domain: &EmailDomain,
     host: Option<&str>,
+    mailboxes: &[(u64, String)],
+    catch_all_url: &str,
     removing: &Signal<bool>,
 ) -> Result<impl View> {
     let removing = removing.clone();
+    let catch_all_id = element_id(cx);
 
     Ok(view! {
         <li class="flex flex-col gap-2 p-4">
@@ -278,6 +330,24 @@ async fn domain_row(
                     <span class="text-xs text-muted-foreground">"priority 10"</span>
                 </div>
                 mx_status(project_id: project_id, service_id: service_id, domain: domain.name.clone())
+            }
+            if !mailboxes.is_empty() {
+                <form method="post" action=(catch_all_url) class="flex flex-col gap-2 pt-1 sm:flex-row sm:items-center">
+                    <input type="hidden" name="id" value=(domain.id.to_string())>
+                    <label for=(&catch_all_id) class="shrink-0 text-xs font-medium text-muted-foreground">"Catch-all"</label>
+                    select(
+                        attrs: attributes! { id=(&catch_all_id) name="mailbox_id" class="font-mono sm:max-w-xs" },
+                        <option value="" selected=(domain.catch_all_mailbox_id.is_none().then_some(""))>"Off: other addresses are refused"</option>
+                        #[key(*id)]
+                        for (id, address) in mailboxes {
+                            <option value=(id.to_string()) selected=((domain.catch_all_mailbox_id == Some(*id)).then_some(""))>(address)</option>
+                        }
+                    )
+                    button(variant: ButtonVariant::Outline, size: ButtonSize::Sm, attrs: attributes! { type="submit" }, "Save")
+                </form>
+                <p class="text-xs text-muted-foreground">
+                    "Email to an address of the domain that no mailbox has goes to the one picked, instead of being refused. It takes in the spam sent to made-up addresses too."
+                </p>
             }
         </li>
     })
@@ -508,6 +578,32 @@ async fn remove_domain(cx: &Cx, Form(form): Form<Chosen>) -> Result<SeeOther> {
     let (project, service) = current_email_service(cx).await?;
     let domain = EmailDomain::find_of(&db(cx), service.id, form.id).await?.ok_or_not_found()?;
     domain.remove(&db(cx)).await?;
+    Ok(back(cx, &project, &service))
+}
+
+/// The catch-all form: a domain, and a mailbox, or nothing to turn it off.
+#[derive(Deserialize)]
+struct CatchAllForm {
+    id: u64,
+    mailbox_id: String,
+}
+
+/// Sends the email to a domain's addresses that no mailbox has to one of the service's
+/// mailboxes, or refuses it again.
+#[route(POST "./set-catch-all")]
+async fn set_catch_all(cx: &Cx, Form(form): Form<CatchAllForm>) -> Result<SeeOther> {
+    let (project, service) = current_email_service(cx).await?;
+    let domain = EmailDomain::find_of(&db(cx), service.id, form.id).await?.ok_or_not_found()?;
+    let mailbox = match form.mailbox_id.trim() {
+        "" => None,
+        id => {
+            let id = id.parse().map_err(|_| bad_request("Choose one of this service's mailboxes"))?;
+            Some(Mailbox::find_of(&db(cx), service.id, id).await?.ok_or_not_found()?)
+        }
+    };
+    if let Err(problem) = domain.set_catch_all(&db(cx), mailbox.as_ref()).await? {
+        return Err(bad_request(problem).into());
+    }
     Ok(back(cx, &project, &service))
 }
 

@@ -296,7 +296,7 @@ impl smtp::Server for Session {
 
     async fn recipient(&self, address: &str) -> Recipient {
         match email::delivery(&self.shared.db, &self.host, address).await {
-            Ok(Delivery::Mailbox | Delivery::Server) => Recipient::Here,
+            Ok(Delivery::Mailbox | Delivery::Server | Delivery::CatchAll) => Recipient::Here,
             Ok(Delivery::NoSuchMailbox) => Recipient::NoSuchAddress,
             Ok(Delivery::OtherDomain) => Recipient::NotHere,
             Err(error) => {
