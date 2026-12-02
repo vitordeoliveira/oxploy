@@ -2,7 +2,7 @@
 //! yet say what they will hold. An external MCP server and an Email service have
 //! nothing to deploy, so each has a page of its own instead.
 
-mod email;
+pub(crate) mod email;
 mod general;
 mod history;
 mod hosts;

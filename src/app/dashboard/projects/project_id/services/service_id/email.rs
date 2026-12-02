@@ -87,7 +87,7 @@ pub async fn email_page(cx: &Cx, project: &Project, service: &Service) -> Result
         .iter()
         .map(|(mailbox, _)| format!("Remove {}", mailbox.address))
         .collect();
-    let (domain_id, local_id, member_label) = (element_id(cx), element_id(cx), element_id(cx));
+    let (domain_id, local_id) = (element_id(cx), element_id(cx));
 
     Ok(view! {
         <div class="flex flex-col gap-6">
@@ -199,7 +199,6 @@ pub async fn email_page(cx: &Cx, project: &Project, service: &Service) -> Result
                                     members: members,
                                     add_member_url: &add_member_url,
                                     remove_member_url: &remove_member_url,
-                                    member_label: &member_label,
                                     removing: &removing_mailboxes[index]
                                 )
                             }
@@ -330,11 +329,11 @@ async fn mailbox_row(
     members: &[MailboxMember],
     add_member_url: &str,
     remove_member_url: &str,
-    member_label: &str,
     removing: &Signal<bool>,
 ) -> Result<impl View> {
     let removing = removing.clone();
     let mailbox_id = mailbox.id.to_string();
+    let members: Vec<(u64, String)> = members.iter().map(|member| (member.id, member.address.clone())).collect();
 
     Ok(view! {
         <li class="flex flex-col gap-3 p-4">
@@ -353,49 +352,78 @@ async fn mailbox_row(
                     icon(data: iconify_icon!("lucide:trash-2"))
                 )
             </div>
-            <div class="flex flex-wrap items-center gap-2 text-sm">
-                <span class="text-xs font-medium text-muted-foreground">"Members"</span>
-                if members.is_empty() {
-                    <span class="text-xs text-muted-foreground">"none yet"</span>
-                }
-                #[key(member.id)]
-                for member in members {
-                    <form method="post" action=(remove_member_url) class="inline-flex items-center gap-1 rounded-full border border-border py-0.5 pr-1 pl-2.5">
-                        <input type="hidden" name="mailbox_id" value=(&mailbox_id)>
-                        <input type="hidden" name="id" value=(member.id.to_string())>
-                        <span class="font-mono text-xs">(&member.address)</span>
-                        <button
-                            type="submit"
-                            title="Remove"
-                            aria-label=(format!("Remove {} from {}", member.address, mailbox.address))
-                            class="rounded-full p-0.5 text-muted-foreground hover:bg-muted hover:text-destructive"
-                        >
-                            icon(data: iconify_icon!("lucide:x"), size: 12)
-                        </button>
-                    </form>
-                }
-            </div>
-            <form method="post" action=(add_member_url) class="flex flex-col gap-2 sm:flex-row sm:items-center">
-                <input type="hidden" name="mailbox_id" value=(&mailbox_id)>
-                input(
-                    attrs: attributes! {
-                        name="address"
-                        type="email"
-                        placeholder="ana@gmail.com"
-                        required=""
-                        maxlength=(MAX_ADDRESS.to_string())
-                        aria-label=(format!("A member of {}", mailbox.address))
-                        aria-describedby=(member_label)
-                        class="font-mono sm:max-w-xs"
-                        spellcheck="false"
-                        autocomplete="off"
-                        autocapitalize="off"
-                    }
-                )
-                button(variant: ButtonVariant::Outline, size: ButtonSize::Sm, attrs: attributes! { type="submit" }, "Add member")
-            </form>
-            field_description(attrs: attributes! { id=(member_label) }, "An address elsewhere, such as a Gmail one, of someone who reads and answers this mailbox.")
+            mailbox_members(
+                address: &mailbox.address,
+                name: "mailbox_id",
+                value: &mailbox_id,
+                members: &members,
+                add_url: add_member_url,
+                remove_url: remove_member_url,
+                description: "An address elsewhere, such as a Gmail one, of someone who reads and answers this mailbox."
+            )
         </li>
+    })
+}
+
+/// The members of the mailbox at `address`, each with a button that removes it, and the
+/// form that adds one. Both forms send `value` as `name`, which names the mailbox, with
+/// the member's `id` or its `address`.
+#[component]
+pub(crate) async fn mailbox_members(
+    cx: &Cx,
+    address: &str,
+    name: &str,
+    value: &str,
+    members: &[(u64, String)],
+    add_url: &str,
+    remove_url: &str,
+    description: &str,
+) -> Result<impl View> {
+    let description_id = element_id(cx);
+
+    Ok(view! {
+        <div class="flex flex-wrap items-center gap-2 text-sm">
+            <span class="text-xs font-medium text-muted-foreground">"Members"</span>
+            if members.is_empty() {
+                <span class="text-xs text-muted-foreground">"none yet"</span>
+            }
+            #[key(*id)]
+            for (id, member) in members {
+                <form method="post" action=(remove_url) class="inline-flex items-center gap-1 rounded-full border border-border py-0.5 pr-1 pl-2.5">
+                    <input type="hidden" name=(name) value=(value)>
+                    <input type="hidden" name="id" value=(id.to_string())>
+                    <span class="font-mono text-xs">(member)</span>
+                    <button
+                        type="submit"
+                        title="Remove"
+                        aria-label=(format!("Remove {member} from {address}"))
+                        class="rounded-full p-0.5 text-muted-foreground hover:bg-muted hover:text-destructive"
+                    >
+                        icon(data: iconify_icon!("lucide:x"), size: 12)
+                    </button>
+                </form>
+            }
+        </div>
+        <form method="post" action=(add_url) class="flex flex-col gap-2 sm:flex-row sm:items-center">
+            <input type="hidden" name=(name) value=(value)>
+            input(
+                attrs: attributes! {
+                    name="address"
+                    type="email"
+                    placeholder="ana@gmail.com"
+                    required=""
+                    maxlength=(MAX_ADDRESS.to_string())
+                    aria-label=(format!("A member of {address}"))
+                    aria-describedby=(&description_id)
+                    class="font-mono sm:max-w-xs"
+                    spellcheck="false"
+                    autocomplete="off"
+                    autocapitalize="off"
+                }
+            )
+            button(variant: ButtonVariant::Outline, size: ButtonSize::Sm, attrs: attributes! { type="submit" }, "Add member")
+        </form>
+        field_description(attrs: attributes! { id=(&description_id) }, (description))
     })
 }
 

@@ -9,8 +9,9 @@
 //!
 //! Email comes in only for these mailboxes, and for `postmaster` at each domain, which
 //! RFC 5321 asks every mail server to take. The mail server itself has two mailboxes
-//! too, at its hostname: [`SERVER_MAILBOXES`]. Any other address is refused while the
-//! sending server is still talking, so nothing is kept for it.
+//! too, at its hostname, with members of their own: [`SERVER_MAILBOXES`]. Any other
+//! address is refused while the sending server is still talking, so nothing is kept for
+//! it.
 
 use toasty::Db;
 
@@ -93,6 +94,26 @@ pub struct MailboxMember {
     pub created_at: i64,
 }
 
+/// Someone who will get a copy of what one of the mail server's own mailboxes receives,
+/// such as its postmaster's, at their own address elsewhere.
+#[derive(Debug, toasty::Model)]
+pub struct ServerMailboxMember {
+    #[key]
+    #[auto]
+    pub id: u64,
+
+    /// The mailbox's part before the `@`, one of [`SERVER_MAILBOXES`]. The members stay
+    /// when the hostname changes.
+    #[index]
+    pub mailbox: String,
+
+    /// In lowercase, such as `ana@gmail.com`.
+    pub address: String,
+
+    /// When they were added, in seconds since the Unix epoch.
+    pub created_at: i64,
+}
+
 /// What becomes of email to an address.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Delivery {
@@ -167,6 +188,51 @@ fn local_part(text: &str) -> Option<String> {
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | '+'));
     valid.then(|| local.to_owned())
+}
+
+/// `typed` as a member's address, in lowercase, or what is wrong with it: it is no
+/// address, or it is at a domain this server receives, the mail server's hostname among
+/// them, where a copy sent to it would come back.
+async fn member_address(db: &Db, typed: &str) -> toasty::Result<Result<String, String>> {
+    let typed = typed.trim();
+    let Some((local, domain)) =
+        split(typed).filter(|(local, _)| !local.contains(char::is_whitespace))
+    else {
+        return Ok(Err(format!(
+            "{typed} is not an address, such as ana@gmail.com"
+        )));
+    };
+    let at_host = MailServer::get_in(db)
+        .await?
+        .is_some_and(|server| server.host == domain);
+    let received = at_host
+        || EmailDomain::filter_by_name(&domain)
+            .first()
+            .exec(&mut db.clone())
+            .await?
+            .is_some();
+    if received {
+        return Ok(Err(format!(
+            "{domain} receives email here. Members are addresses elsewhere, such as a Gmail one"
+        )));
+    }
+    Ok(Ok(format!("{local}@{domain}")))
+}
+
+/// The mail server's own mailboxes, each with its part before the `@` and its members,
+/// in alphabetical order.
+pub async fn server_mailboxes(
+    db: &Db,
+) -> toasty::Result<Vec<(&'static str, Vec<ServerMailboxMember>)>> {
+    let mut mailboxes = Vec::new();
+    for mailbox in SERVER_MAILBOXES {
+        let mut members = ServerMailboxMember::filter_by_mailbox(mailbox)
+            .exec(&mut db.clone())
+            .await?;
+        members.sort_by(|a, b| a.address.cmp(&b.address));
+        mailboxes.push((mailbox, members));
+    }
+    Ok(mailboxes)
 }
 
 /// What an Email service holds: its domains, and its mailboxes with their members, each
@@ -363,26 +429,11 @@ impl MailboxMember {
         mailbox: &Mailbox,
         address: &str,
     ) -> toasty::Result<Result<MailboxMember, String>> {
-        let typed = address.trim();
-        let Some((local, domain)) =
-            split(typed).filter(|(local, _)| !local.contains(char::is_whitespace))
-        else {
-            return Ok(Err(format!(
-                "{typed} is not an address, such as ana@gmail.com"
-            )));
+        let address = match member_address(db, address).await? {
+            Ok(address) => address,
+            Err(problem) => return Ok(Err(problem)),
         };
-        let address = format!("{local}@{domain}");
         let mut db = db.clone();
-        if EmailDomain::filter_by_name(&domain)
-            .first()
-            .exec(&mut db)
-            .await?
-            .is_some()
-        {
-            return Ok(Err(format!(
-                "{domain} receives email here. Members are addresses elsewhere, such as a Gmail one"
-            )));
-        }
         let members = MailboxMember::filter_by_mailbox_id(mailbox.id)
             .exec(&mut db)
             .await?;
@@ -414,6 +465,64 @@ impl MailboxMember {
 
     pub async fn remove(self, db: &Db) -> toasty::Result<()> {
         MailboxMember::filter_by_id(self.id)
+            .delete()
+            .exec(&mut db.clone())
+            .await?;
+        Ok(())
+    }
+}
+
+impl ServerMailboxMember {
+    /// Adds `address` to the members of the mail server's mailbox `mailbox`, such as
+    /// `postmaster`. Returns what is wrong instead, adding nothing, as
+    /// [`MailboxMember::add`] does.
+    pub async fn add(
+        db: &Db,
+        mailbox: &str,
+        address: &str,
+    ) -> toasty::Result<Result<ServerMailboxMember, String>> {
+        let Some(mailbox) = SERVER_MAILBOXES.into_iter().find(|known| *known == mailbox) else {
+            return Ok(Err(format!(
+                "The mail server's mailboxes are {}",
+                SERVER_MAILBOXES.join(" and ")
+            )));
+        };
+        let address = match member_address(db, address).await? {
+            Ok(address) => address,
+            Err(problem) => return Ok(Err(problem)),
+        };
+        let mut db = db.clone();
+        let members = ServerMailboxMember::filter_by_mailbox(mailbox)
+            .exec(&mut db)
+            .await?;
+        if members.iter().any(|member| member.address == address) {
+            return Ok(Err(format!("{address} is a member already")));
+        }
+        let member = toasty::create!(ServerMailboxMember {
+            mailbox: mailbox.to_owned(),
+            address,
+            created_at: now(),
+        })
+        .exec(&mut db)
+        .await?;
+        Ok(Ok(member))
+    }
+
+    /// The member of `id` of the mail server's mailbox `mailbox`.
+    pub async fn find_of(
+        db: &Db,
+        mailbox: &str,
+        id: u64,
+    ) -> toasty::Result<Option<ServerMailboxMember>> {
+        let member = ServerMailboxMember::filter_by_id(id)
+            .first()
+            .exec(&mut db.clone())
+            .await?;
+        Ok(member.filter(|member| member.mailbox == mailbox))
+    }
+
+    pub async fn remove(self, db: &Db) -> toasty::Result<()> {
+        ServerMailboxMember::filter_by_id(self.id)
             .delete()
             .exec(&mut db.clone())
             .await?;
@@ -509,6 +618,87 @@ mod tests {
                 .unwrap_err()
                 .contains("own hostname")
         );
+    }
+
+    #[tokio::test]
+    async fn the_mail_servers_mailboxes_have_members_elsewhere() {
+        let test = TestDb::new().await;
+        let db = &test.db;
+        toasty::create!(MailServer {
+            host: HOST.to_owned(),
+            created_at: now(),
+        })
+        .exec(&mut db.clone())
+        .await
+        .unwrap();
+        let domain = EmailDomain::add(db, 1, "example.com")
+            .await
+            .unwrap()
+            .unwrap();
+
+        let ana = ServerMailboxMember::add(db, "postmaster", " Ana@Gmail.com ")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(ana.address, "ana@gmail.com");
+        ServerMailboxMember::add(db, "abuse", "ana@gmail.com")
+            .await
+            .unwrap()
+            .unwrap();
+        for (mailbox, address, why) in [
+            ("postmaster", "ana@gmail.com", "a member already"),
+            ("postmaster", "vitor@example.com", "received here"),
+            (
+                "postmaster",
+                "vitor@mail.example.org",
+                "the mail server's hostname",
+            ),
+            ("postmaster", "not an address", "no address"),
+            ("sales", "vitor@gmail.com", "no mailbox of the server"),
+        ] {
+            assert!(
+                ServerMailboxMember::add(db, mailbox, address)
+                    .await
+                    .unwrap()
+                    .is_err(),
+                "{why}"
+            );
+        }
+        let sales = Mailbox::add(db, 1, domain.id, "sales")
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            MailboxMember::add(db, &sales, "postmaster@mail.example.org")
+                .await
+                .unwrap()
+                .is_err(),
+            "a project's mailbox refuses the hostname too"
+        );
+
+        let mailboxes = server_mailboxes(db).await.unwrap();
+        assert_eq!(
+            mailboxes
+                .iter()
+                .map(|(mailbox, members)| (*mailbox, members.len()))
+                .collect::<Vec<_>>(),
+            [("postmaster", 1), ("abuse", 1)]
+        );
+        assert!(
+            ServerMailboxMember::find_of(db, "abuse", ana.id)
+                .await
+                .unwrap()
+                .is_none(),
+            "ana's postmaster membership is not abuse's"
+        );
+        ServerMailboxMember::find_of(db, "postmaster", ana.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .remove(db)
+            .await
+            .unwrap();
+        assert!(server_mailboxes(db).await.unwrap()[0].1.is_empty());
     }
 
     #[tokio::test]

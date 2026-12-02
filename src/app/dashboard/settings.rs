@@ -9,7 +9,7 @@ use topcoat::{
     icon::{icon, iconify::iconify_icon},
     router::{
         content::Form,
-        error::{SeeOther, bad_request, see_other},
+        error::{RouterErrorExt, SeeOther, bad_request, see_other},
         href, page, route,
     },
     runtime::{Event, Signal, connected, procedure, shard, signal},
@@ -20,6 +20,7 @@ use super::projects::created_at;
 use super::proxy::{caddy_notice, resolution_label};
 use super::require_server_owner;
 use super::update::{update_dialog, version_card};
+use crate::app::dashboard::projects::project_id::services::service_id::email::mailbox_members;
 use crate::app::dashboard::projects::project_id::services::service_id::settings_card;
 use crate::components::alert_dialog::alert_dialog;
 use crate::components::button::{ButtonSize, ButtonVariant, button};
@@ -32,7 +33,7 @@ use crate::components::switch::switch;
 use crate::db::db;
 use crate::features::caddy::{Caddy, CaddyStatus};
 use crate::features::domain::{self, PanelDomain, Resolution};
-use crate::features::email::SERVER_MAILBOXES;
+use crate::features::email::{self, ServerMailboxMember};
 use crate::features::mail_server::authentication::{Authentication, Verdict};
 use crate::features::mail_server::certificate::CertificateStatus;
 use crate::features::mail_server::receiver::{self, Listening, Received, Receiver};
@@ -72,6 +73,7 @@ pub async fn page(cx: &Cx) -> Result<impl View> {
     let mail_host_id = element_id(cx);
     let turn_on_mail_url = href!(turn_on_mail_server).resolve(cx);
     let turn_off_mail_url = href!(turn_off_mail_server).resolve(cx);
+    let own_mailboxes = email::server_mailboxes(&db(cx)).await?;
     let (received, received_error) = match Receiver::get(cx).received().await {
         Ok(received) => (received, String::new()),
         Err(error) => (Vec::new(), error),
@@ -217,7 +219,7 @@ pub async fn page(cx: &Cx) -> Result<impl View> {
                         </form>
                     </div>
                     mail_dns()
-                    server_mailboxes(host: &mail.host)
+                    server_mailboxes(host: &mail.host, mailboxes: &own_mailboxes)
                     received_mail(host: &mail.host, messages: &received, error: &received_error)
                 } else {
                     <form method="post" action=(&turn_on_mail_url) class="flex flex-col gap-4 sm:flex-row sm:items-end">
@@ -579,22 +581,45 @@ async fn mx_record(host: &str) -> Result<impl View> {
     })
 }
 
-/// The mail server's own mailboxes, at its hostname `host`.
+/// The mail server's own mailboxes, at its hostname `host`, with their members.
 #[component]
-async fn server_mailboxes(host: &str) -> Result<impl View> {
-    let addresses: Vec<String> = SERVER_MAILBOXES.iter().map(|local| format!("{local}@{host}")).collect();
+async fn server_mailboxes(
+    cx: &Cx,
+    host: &str,
+    mailboxes: &[(&'static str, Vec<ServerMailboxMember>)],
+) -> Result<impl View> {
+    let add_url = href!(add_server_member).resolve(cx);
+    let remove_url = href!(remove_server_member).resolve(cx);
+    let rows: Vec<_> = mailboxes
+        .iter()
+        .map(|(mailbox, members)| {
+            let members: Vec<(u64, String)> = members.iter().map(|member| (member.id, member.address.clone())).collect();
+            (format!("{mailbox}@{host}"), *mailbox, members)
+        })
+        .collect();
 
     Ok(view! {
         <div class="flex flex-col gap-2">
             <h3 class="text-sm font-medium">"Server mailboxes"</h3>
             <ul class="divide-y divide-border rounded-lg border border-border">
                 #[key(address.clone())]
-                for address in &addresses {
-                    <li class="flex items-center p-4">copy_text(text: address)</li>
+                for (address, mailbox, members) in &rows {
+                    <li class="flex flex-col gap-3 p-4">
+                        <div class="flex items-center">copy_text(text: address)</div>
+                        mailbox_members(
+                            address: address,
+                            name: "mailbox",
+                            value: mailbox,
+                            members: members,
+                            add_url: &add_url,
+                            remove_url: &remove_url,
+                            description: "An address elsewhere, such as a Gmail one, of someone who looks after this server."
+                        )
+                    </li>
                 }
             </ul>
             field_description(
-                "They always receive email, with no domain or mailbox to make: other mail servers write to postmaster about a problem with this one, and people report spam sent from it to abuse. Send one an email to try the mail server, and it shows under Received."
+                "They always receive email, with no domain or mailbox to make: other mail servers write to postmaster about a problem with this one, and people report spam sent from it to abuse. Their members will get a copy of what each receives, once oxploy sends email. Send one an email to try the mail server, and it shows under Received."
             )
         </div>
     })
@@ -872,6 +897,41 @@ async fn turn_off_mail_server(cx: &Cx) -> Result<SeeOther> {
     require_server_owner(cx).await?;
     MailServer::turn_off(cx).await?;
     Receiver::get(cx).stop().await;
+    Ok(see_other(href!(page).resolve(cx)))
+}
+
+/// The form that adds a member to one of the mail server's own mailboxes.
+#[derive(Deserialize)]
+struct ServerMemberForm {
+    mailbox: String,
+    address: String,
+}
+
+/// Adds a member to one of the mail server's own mailboxes.
+#[route(POST "./add-server-member")]
+async fn add_server_member(cx: &Cx, Form(form): Form<ServerMemberForm>) -> Result<SeeOther> {
+    require_server_owner(cx).await?;
+    if let Err(problem) = ServerMailboxMember::add(&db(cx), &form.mailbox, &form.address).await? {
+        return Err(bad_request(problem).into());
+    }
+    Ok(see_other(href!(page).resolve(cx)))
+}
+
+/// The form that names a member of one of the mail server's own mailboxes.
+#[derive(Deserialize)]
+struct ChosenServerMember {
+    mailbox: String,
+    id: u64,
+}
+
+/// Removes a member of one of the mail server's own mailboxes.
+#[route(POST "./remove-server-member")]
+async fn remove_server_member(cx: &Cx, Form(form): Form<ChosenServerMember>) -> Result<SeeOther> {
+    require_server_owner(cx).await?;
+    let member = ServerMailboxMember::find_of(&db(cx), &form.mailbox, form.id)
+        .await?
+        .ok_or_not_found()?;
+    member.remove(&db(cx)).await?;
     Ok(see_other(href!(page).resolve(cx)))
 }
 
