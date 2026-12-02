@@ -32,6 +32,7 @@ use crate::components::switch::switch;
 use crate::db::db;
 use crate::features::caddy::{Caddy, CaddyStatus};
 use crate::features::domain::{self, PanelDomain, Resolution};
+use crate::features::email::SERVER_MAILBOXES;
 use crate::features::mail_server::authentication::{Authentication, Verdict};
 use crate::features::mail_server::certificate::CertificateStatus;
 use crate::features::mail_server::receiver::{self, Listening, Received, Receiver};
@@ -199,7 +200,7 @@ pub async fn page(cx: &Cx) -> Result<impl View> {
             )
             settings_card(
                 title: "Mail server",
-                text: "Receives email for the domains of the projects' Email services, which hold their mailboxes. It needs a hostname of its own: the name other mail servers know this server by.",
+                text: "Receives email for the domains of the projects' Email services, which hold their mailboxes, and for its own postmaster and abuse. It needs a hostname of its own: the name other mail servers know this server by.",
                 if let Some(mail) = &mail {
                     <div class="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-border p-4">
                         <div class="flex min-w-0 flex-col gap-0.5">
@@ -216,7 +217,8 @@ pub async fn page(cx: &Cx) -> Result<impl View> {
                         </form>
                     </div>
                     mail_dns()
-                    received_mail(messages: &received, error: &received_error)
+                    server_mailboxes(host: &mail.host)
+                    received_mail(host: &mail.host, messages: &received, error: &received_error)
                 } else {
                     <form method="post" action=(&turn_on_mail_url) class="flex flex-col gap-4 sm:flex-row sm:items-end">
                         field(
@@ -577,20 +579,41 @@ async fn mx_record(host: &str) -> Result<impl View> {
     })
 }
 
+/// The mail server's own mailboxes, at its hostname `host`.
+#[component]
+async fn server_mailboxes(host: &str) -> Result<impl View> {
+    let addresses: Vec<String> = SERVER_MAILBOXES.iter().map(|local| format!("{local}@{host}")).collect();
+
+    Ok(view! {
+        <div class="flex flex-col gap-2">
+            <h3 class="text-sm font-medium">"Server mailboxes"</h3>
+            <ul class="divide-y divide-border rounded-lg border border-border">
+                #[key(address.clone())]
+                for address in &addresses {
+                    <li class="flex items-center p-4">copy_text(text: address)</li>
+                }
+            </ul>
+            field_description(
+                "They always receive email, with no domain or mailbox to make: other mail servers write to postmaster about a problem with this one, and people report spam sent from it to abuse. Send one an email to try the mail server, and it shows under Received."
+            )
+        </div>
+    })
+}
+
 /// The messages received, the newest first, each opening to its text and the message as
 /// it arrived.
 #[component]
-async fn received_mail(messages: &[Received], #[default] error: &str) -> Result<impl View> {
+async fn received_mail(host: &str, messages: &[Received], #[default] error: &str) -> Result<impl View> {
+    let empty = format!(
+        "Nothing yet. Reload the page after sending an email to postmaster@{host}, or to a mailbox of a project's Email service."
+    );
+
     Ok(view! {
         <div class="flex flex-col gap-2">
             <h3 class="text-sm font-medium">"Received"</h3>
-            received_list(
-                messages: messages,
-                error: error,
-                empty: "Nothing yet. Reload the page after sending an email to a mailbox of a project's Email service."
-            )
+            received_list(messages: messages, error: error, empty: &empty)
             field_description(
-                (format!("The last {}, for every Email service. oxploy keeps every message as it arrived, in mail.db in its data folder, with whether its sender passed SPF, DKIM and DMARC. None is refused for failing them yet.", receiver::LISTED))
+                (format!("The last {}, for the server's mailboxes and every Email service. oxploy keeps every message as it arrived, in mail.db in its data folder, with whether its sender passed SPF, DKIM and DMARC. None is refused for failing them yet.", receiver::LISTED))
             )
         </div>
     })

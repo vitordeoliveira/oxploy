@@ -8,12 +8,14 @@
 //! of what it receives and may reply as it, once oxploy sends email.
 //!
 //! Email comes in only for these mailboxes, and for `postmaster` at each domain, which
-//! RFC 5321 asks every mail server to take. Any other address is refused while the
+//! RFC 5321 asks every mail server to take. The mail server itself has two mailboxes
+//! too, at its hostname: [`SERVER_MAILBOXES`]. Any other address is refused while the
 //! sending server is still talking, so nothing is kept for it.
 
 use toasty::Db;
 
 use super::domain::normalize_host;
+use super::mail_server::MailServer;
 use super::project::now;
 
 /// The most characters the part of an address before the `@` may have, as RFC 5321
@@ -25,6 +27,13 @@ pub const MAX_ADDRESS: usize = 254;
 
 /// The mailbox every domain has without being made, as RFC 5321 asks.
 const POSTMASTER: &str = "postmaster";
+
+/// The mailboxes of the mail server itself, at its hostname, which nobody makes:
+/// `postmaster`, where other mail servers write about a problem with this one, and
+/// `abuse`, where people report spam sent from it, as RFC 2142 names them. They also
+/// try the mail server before any domain points to it, since a hostname without an MX
+/// record receives at its A record.
+pub const SERVER_MAILBOXES: [&str; 2] = [POSTMASTER, "abuse"];
 
 /// A domain whose email an Email service receives. Its MX record points to the mail
 /// server's hostname.
@@ -89,17 +98,24 @@ pub struct MailboxMember {
 pub enum Delivery {
     /// It comes in: a mailbox has the address, or it is the postmaster of a domain here.
     Mailbox,
+    /// It comes in for one of the mail server's own mailboxes, at its hostname.
+    Server,
     /// The domain is received here, but no mailbox has the address.
     NoSuchMailbox,
     /// No Email service receives the domain.
     OtherDomain,
 }
 
-/// What becomes of email to `address`, as the sending server named it.
-pub async fn delivery(db: &Db, address: &str) -> toasty::Result<Delivery> {
+/// What becomes of email to `address`, as the sending server named it, at the mail
+/// server of hostname `host`.
+pub async fn delivery(db: &Db, host: &str, address: &str) -> toasty::Result<Delivery> {
     let Some((local, domain)) = split(address) else {
         return Ok(Delivery::OtherDomain);
     };
+    let at_host = domain == host;
+    if at_host && SERVER_MAILBOXES.contains(&local.as_str()) {
+        return Ok(Delivery::Server);
+    }
     let mut db = db.clone();
     if EmailDomain::filter_by_name(&domain)
         .first()
@@ -107,7 +123,11 @@ pub async fn delivery(db: &Db, address: &str) -> toasty::Result<Delivery> {
         .await?
         .is_none()
     {
-        return Ok(Delivery::OtherDomain);
+        return Ok(if at_host {
+            Delivery::NoSuchMailbox
+        } else {
+            Delivery::OtherDomain
+        });
     }
     if local == POSTMASTER {
         return Ok(Delivery::Mailbox);
@@ -190,7 +210,8 @@ impl Mail {
 
 impl EmailDomain {
     /// Adds `name` to the service of `service_id`. Returns what is wrong instead, adding
-    /// nothing, when it is no domain or another service has it.
+    /// nothing, when it is no domain, another service has it, or it is the mail server's
+    /// hostname, whose mailboxes are the server's.
     pub async fn add(
         db: &Db,
         service_id: u64,
@@ -202,6 +223,14 @@ impl EmailDomain {
                 name.trim()
             )));
         };
+        if MailServer::get_in(db)
+            .await?
+            .is_some_and(|server| server.host == name)
+        {
+            return Ok(Err(format!(
+                "{name} is the mail server's own hostname. Its postmaster and abuse mailboxes are in Settings"
+            )));
+        }
         let mut db = db.clone();
         if let Some(taken) = EmailDomain::filter_by_name(&name)
             .first()
@@ -397,6 +426,9 @@ mod tests {
     use super::*;
     use crate::db::TestDb;
 
+    /// The mail server's hostname in these tests.
+    const HOST: &str = "mail.example.org";
+
     #[tokio::test]
     async fn email_comes_in_only_for_mailboxes_and_postmaster() {
         let test = TestDb::new().await;
@@ -412,32 +444,70 @@ mod tests {
             .unwrap();
 
         assert_eq!(
-            delivery(db, "sales@example.com").await.unwrap(),
+            delivery(db, HOST, "sales@example.com").await.unwrap(),
             Delivery::Mailbox
         );
         assert_eq!(
-            delivery(db, "SALES@Example.COM.").await.unwrap(),
+            delivery(db, HOST, "SALES@Example.COM.").await.unwrap(),
             Delivery::Mailbox
         );
         assert_eq!(
-            delivery(db, "postmaster@example.com").await.unwrap(),
+            delivery(db, HOST, "postmaster@example.com").await.unwrap(),
             Delivery::Mailbox
         );
         assert_eq!(
-            delivery(db, "nobody@example.com").await.unwrap(),
+            delivery(db, HOST, "nobody@example.com").await.unwrap(),
             Delivery::NoSuchMailbox
         );
         assert_eq!(
-            delivery(db, "sales@other.example").await.unwrap(),
+            delivery(db, HOST, "sales@other.example").await.unwrap(),
             Delivery::OtherDomain
         );
         assert_eq!(
-            delivery(db, "sales@[192.0.2.1]").await.unwrap(),
+            delivery(db, HOST, "sales@[192.0.2.1]").await.unwrap(),
             Delivery::OtherDomain
         );
         assert_eq!(
-            delivery(db, "no-at-sign").await.unwrap(),
+            delivery(db, HOST, "no-at-sign").await.unwrap(),
             Delivery::OtherDomain
+        );
+    }
+
+    #[tokio::test]
+    async fn the_mail_server_takes_postmaster_and_abuse_at_its_hostname() {
+        let test = TestDb::new().await;
+        let db = &test.db;
+        for address in ["postmaster@mail.example.org", "Abuse@MAIL.example.org."] {
+            assert_eq!(
+                delivery(db, HOST, address).await.unwrap(),
+                Delivery::Server,
+                "{address}"
+            );
+        }
+        assert_eq!(
+            delivery(db, HOST, "sales@mail.example.org").await.unwrap(),
+            Delivery::NoSuchMailbox
+        );
+        assert_eq!(
+            delivery(db, HOST, "abuse@example.org").await.unwrap(),
+            Delivery::OtherDomain,
+            "only at the hostname itself"
+        );
+
+        // No Email service may take the hostname.
+        toasty::create!(MailServer {
+            host: HOST.to_owned(),
+            created_at: now(),
+        })
+        .exec(&mut db.clone())
+        .await
+        .unwrap();
+        assert!(
+            EmailDomain::add(db, 1, "Mail.Example.org")
+                .await
+                .unwrap()
+                .unwrap_err()
+                .contains("own hostname")
         );
     }
 
@@ -530,7 +600,7 @@ mod tests {
         EmailDomain::remove_all(db, 1).await.unwrap();
         assert!(Mail::of(db, 1).await.unwrap().mailboxes.is_empty());
         assert_eq!(
-            delivery(db, "sales@example.com").await.unwrap(),
+            delivery(db, HOST, "sales@example.com").await.unwrap(),
             Delivery::OtherDomain
         );
         assert!(

@@ -1,5 +1,6 @@
 //! Receiving email. While the mail server is on, oxploy listens on port 25 and keeps what
-//! arrives for the mailboxes of the projects' Email services, in `mail.db`: see
+//! arrives for the mailboxes of the projects' Email services, and for the server's own
+//! postmaster and abuse, in `mail.db`: see
 //! [`email`](crate::features::email) and [`store`](super::store). Any other address is
 //! refused before the message is sent.
 //!
@@ -294,8 +295,8 @@ impl smtp::Server for Session {
     }
 
     async fn recipient(&self, address: &str) -> Recipient {
-        match email::delivery(&self.shared.db, address).await {
-            Ok(Delivery::Mailbox) => Recipient::Here,
+        match email::delivery(&self.shared.db, &self.host, address).await {
+            Ok(Delivery::Mailbox | Delivery::Server) => Recipient::Here,
             Ok(Delivery::NoSuchMailbox) => Recipient::NoSuchAddress,
             Ok(Delivery::OtherDomain) => Recipient::NotHere,
             Err(error) => {
@@ -503,13 +504,15 @@ mod tests {
         codes
     }
 
-    const MESSAGE: [&str; 9] = [
+    const MESSAGE: [&str; 11] = [
         "HELO sender.example",
         "MAIL FROM:<ana@sender.example>",
         "RCPT TO:<OI@Example.com>",
         "RCPT TO:<nobody@example.com>",
         "RCPT TO:<oi@elsewhere.example>",
         "RCPT TO:<postmaster@example.com>",
+        "RCPT TO:<abuse@mail.example.com>",
+        "RCPT TO:<oi@mail.example.com>",
         "DATA",
         "Subject: Hello\r\n\r\nA message.\r\n.",
         "QUIT",
@@ -522,7 +525,7 @@ mod tests {
         assert_eq!(
             talk(port, &MESSAGE).await,
             [
-                "220", "250", "250", "250", "550", "550", "250", "354", "250", "221"
+                "220", "250", "250", "250", "550", "550", "250", "250", "550", "354", "250", "221"
             ]
         );
 
@@ -535,7 +538,14 @@ mod tests {
         let received = again.received().await.unwrap();
         assert_eq!(received.len(), 1);
         assert_eq!(received[0].from, "ana@sender.example");
-        assert_eq!(received[0].to, ["OI@Example.com", "postmaster@example.com"]);
+        assert_eq!(
+            received[0].to,
+            [
+                "OI@Example.com",
+                "postmaster@example.com",
+                "abuse@mail.example.com"
+            ]
+        );
         assert_eq!(received[0].peer, "127.0.0.1");
         assert_eq!(received[0].subject.as_deref(), Some("Hello"));
         let kept = String::from_utf8_lossy(&received[0].message);
