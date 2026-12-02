@@ -739,8 +739,9 @@ async fn release_choices(
 
 /// The files of the release of the service's repository that `tag` picks, to choose
 /// the one to deploy, as it is saved: with the release's version as `*`. Choosing one
-/// updates `file`, which lists the binaries in it. Without a release to choose from,
-/// the name is typed.
+/// updates `file`, which lists the binaries in it. A repository without such a release
+/// says so, keeping the saved file. Without a source, or an answer from GitHub, the
+/// name is typed.
 #[shard]
 async fn release_file_field(
     cx: &Cx,
@@ -755,9 +756,8 @@ async fn release_file_field(
     let (choose, type_in) = (file.clone(), file.clone());
     let reason = match &choices {
         ReleaseChoices::NoSource => "Save a source above to choose from its releases. Meanwhile, type the file's name.".to_owned(),
-        ReleaseChoices::NoRelease(why) => format!("{why}. Type the file's name, or publish a release and come back to choose it."),
         ReleaseChoices::Failed(error) => format!("{error}. Type the file's name meanwhile."),
-        ReleaseChoices::Loading | ReleaseChoices::Found { .. } => String::new(),
+        ReleaseChoices::Loading | ReleaseChoices::NoRelease(_) | ReleaseChoices::Found { .. } => String::new(),
     };
 
     Ok(view! {
@@ -793,6 +793,14 @@ async fn release_file_field(
                         </option>
                     )
                     field_description("Loading the release from GitHub…")
+                }
+                ReleaseChoices::NoRelease(why) => {
+                    <input type="hidden" name="file" value=(&saved)>
+                    <p id=(&id) class="flex min-h-10 items-center gap-2 text-sm text-muted-foreground">
+                        icon(data: iconify_icon!("lucide:package-x"), size: 16, attrs: attributes! { class="shrink-0" })
+                        (why)
+                    </p>
+                    field_description("Publish a release on GitHub, and its files show up here to choose from.")
                 }
                 _ => {
                     input(
@@ -838,6 +846,8 @@ fn release_file_options(release: &Release, saved: &str) -> Vec<(String, String)>
 
 /// What the binary field offers, for the file chosen.
 enum BinaryChoices {
+    /// The repository has no release to look into.
+    NoRelease,
     NoFile,
     /// The file is not an archive, so it is the binary.
     TheFile,
@@ -862,7 +872,9 @@ async fn release_binary_field(
     let id = element_id(cx);
     let file = file.trim().to_owned();
     let saved = service.github_asset_binary.clone().unwrap_or_default();
-    let binaries = if file.is_empty() {
+    let binaries = if matches!(choices, ReleaseChoices::NoRelease(_)) {
+        BinaryChoices::NoRelease
+    } else if file.is_empty() {
         BinaryChoices::NoFile
     } else if !archive::is_archive(&file) {
         BinaryChoices::TheFile
@@ -917,6 +929,14 @@ async fn release_binary_field(
         field(
             field_label(attrs: attributes! { for=(&id) }, "Binary")
             match &binaries {
+                BinaryChoices::NoRelease => {
+                    // The saved binary stays, as the saved file does.
+                    <input type="hidden" name="binary" value=(&saved)>
+                    select(
+                        attrs: attributes! { id=(&id) disabled="" },
+                        <option>"No release yet"</option>
+                    )
+                }
                 BinaryChoices::NoFile => {
                     select(
                         attrs: attributes! { id=(&id) name="binary" disabled="" },
