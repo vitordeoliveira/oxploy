@@ -37,6 +37,7 @@ use crate::db::db;
 pub mod authentication;
 pub mod certificate;
 mod client;
+pub mod compose;
 pub mod dkim;
 pub mod receiver;
 pub mod records;

@@ -1,47 +1,127 @@
-//! The signed-in user's inboxes: what each mailbox they read received, the newest
-//! first. Whose mailbox it is, or who was given it on the Users page, reads it here: see
-//! [`inbox`](crate::features::inbox). The super admin also reads the mail server's own,
-//! postmaster and abuse.
+//! The signed-in user's inboxes: what each mailbox they read received and sent, the
+//! newest first. Whose mailbox it is, or who was given it on the Users page, reads it
+//! here: see [`inbox`](crate::features::inbox). The super admin also reads the mail
+//! server's own, postmaster and abuse. Whoever may read and send writes new messages
+//! and answers from here, signed with the DKIM key of the mailbox's domain.
 
+use mail_parser::MessageParser;
+use serde::Deserialize;
 use topcoat::{
     Result,
     context::Cx,
     icon::{icon, iconify::iconify_icon},
-    router::{error::RouterErrorExt, href, page, query_params},
-    view::{View, attributes, component, view},
+    router::{
+        content::Form,
+        error::{RouterErrorExt, SeeOther, see_other},
+        href, page, query_params, route,
+    },
+    view::{View, attributes, component, element_id, view},
 };
 
 use super::projects::created_at;
-use super::require_panel;
+use super::{once, require_panel};
+use crate::components::button::{ButtonSize, ButtonVariant, button, button_variants};
+use crate::components::field::{field, field_error, field_label};
+use crate::components::input::input;
+use crate::components::textarea::textarea;
 use crate::db::db;
-use crate::features::inbox::{MailboxAccess, inboxes_of};
+use crate::features::inbox::{self, MAX_TEXT, MailboxAccess, Written, inboxes_of};
+use crate::features::mail_server::compose;
 use crate::features::mail_server::receiver::{INBOX, Received, Receiver};
+use crate::features::mail_server::sender::{OutgoingState, Sender, Sent};
 use crate::features::time_zone;
 
-/// The page's address, with the inbox it opens, by its key, such as `m12` or
-/// `postmaster`. The first inbox opens without one.
+/// The page's address: the inbox it opens, by its key, such as `m12` or `postmaster`,
+/// the first without one; `sent` as the folder for what it sent; `new`, or the ID of a
+/// message to answer, to write; and a message that could not be sent, left by
+/// [`send`].
 #[query_params]
 struct InboxQuery {
     mailbox: Option<String>,
+    folder: Option<String>,
+    write: Option<String>,
+    shown: Option<String>,
+}
+
+/// A message that could not be sent, to fill the form in again, with why.
+struct Unsent {
+    to: String,
+    cc: String,
+    subject: String,
+    text: String,
+    answering: Option<u64>,
+    problem: String,
+}
+
+/// What the form starts with.
+#[derive(Default)]
+struct Prefill {
+    to: String,
+    cc: String,
+    subject: String,
+    text: String,
+    /// The message it answers, by its ID.
+    answering: Option<u64>,
+    problem: Option<String>,
 }
 
 #[page]
 pub async fn page(cx: &Cx) -> Result<impl View> {
     let (signed_in, _, _) = require_panel(cx).await?;
     let inboxes = inboxes_of(&db(cx), &signed_in.user).await?;
-    let wanted = query_params::<InboxQuery>(cx)
-        .ok()
-        .and_then(|query| query.mailbox.clone());
-    let open = match wanted {
+    let query = query_params::<InboxQuery>(cx).ok();
+    let param = |pick: fn(&InboxQuery) -> &Option<String>| query.as_ref().and_then(|query| pick(query).clone());
+    let open = match param(|query| &query.mailbox) {
         Some(key) => inboxes.iter().position(|inbox| inbox.key() == key).ok_or_not_found()?,
         None => 0,
     };
     let inbox = inboxes.get(open).ok_or_not_found()?.clone();
-    let (messages, error) = match Receiver::get(cx).received_at(&inbox.address).await {
-        Ok(messages) => (messages, String::new()),
-        Err(error) => (Vec::new(), error),
-    };
+    let sends = inbox.access >= MailboxAccess::Send;
+    let sent_folder = param(|query| &query.folder).as_deref() == Some("sent");
     let here = href!(page).resolve(cx);
+    let inbox_url = format!("{here}?mailbox={}", inbox.key());
+
+    // The form, when asked for or when a message came back unsent.
+    let unsent = param(|query| &query.shown).and_then(|id| once::take::<Unsent>(signed_in.user.id, &id));
+    let writing = if !sends {
+        None
+    } else if let Some(unsent) = unsent {
+        Some(Prefill {
+            to: unsent.to,
+            cc: unsent.cc,
+            subject: unsent.subject,
+            text: unsent.text,
+            answering: unsent.answering,
+            problem: Some(unsent.problem),
+        })
+    } else {
+        match param(|query| &query.write).as_deref() {
+            Some("new") => Some(Prefill::default()),
+            Some(id) => {
+                let id: u64 = id.parse().ok().ok_or_not_found()?;
+                let answered = Receiver::get(cx)
+                    .received_in(&inbox.address, id)
+                    .await
+                    .ok()
+                    .flatten()
+                    .ok_or_not_found()?;
+                Some(reply_to(&answered))
+            }
+            None => None,
+        }
+    };
+
+    let (messages, sent, error) = if sent_folder {
+        match Sender::get(cx).sent_by(&inbox.address).await {
+            Ok(sent) => (Vec::new(), grouped(sent), String::new()),
+            Err(error) => (Vec::new(), Vec::new(), error),
+        }
+    } else {
+        match Receiver::get(cx).received_at(&inbox.address).await {
+            Ok(messages) => (messages, Vec::new(), String::new()),
+            Err(error) => (Vec::new(), Vec::new(), error),
+        }
+    };
     // Each inbox with its link, what kind it is, and what they may do with it.
     let links: Vec<(String, String, &'static str, &'static str, bool)> = inboxes
         .iter()
@@ -57,14 +137,24 @@ pub async fn page(cx: &Cx) -> Result<impl View> {
             )
         })
         .collect();
-    let sends = inbox.access >= MailboxAccess::Send;
+    let received_url = inbox_url.clone();
+    let sent_url = format!("{inbox_url}&folder=sent");
+    let new_url = format!("{inbox_url}&write=new");
+    let (to_id, cc_id, subject_id, text_id) = (element_id(cx), element_id(cx), element_id(cx), element_id(cx));
+    let tab = |active: bool| {
+        if active {
+            "rounded-md bg-foreground/10 px-3 py-1 text-sm font-medium"
+        } else {
+            "rounded-md px-3 py-1 text-sm text-muted-foreground hover:text-foreground"
+        }
+    };
 
     Ok(view! {
         <div class="flex flex-1 flex-col gap-6">
             <div class="flex flex-col gap-1">
                 <h1 class="text-2xl font-semibold tracking-tight">"Inbox"</h1>
                 <p class="max-w-2xl text-sm text-muted-foreground">
-                    "What each mailbox you read received, the newest first: the last " (INBOX.to_string()) ". Reload the page to see what came in since."
+                    "What each mailbox you read received and sent, the newest first: the last " (INBOX.to_string()) ". Reload the page to see what came in since."
                 </p>
             </div>
             <div class="grid flex-1 items-start gap-4 md:grid-cols-[18rem_minmax(0,1fr)]">
@@ -87,18 +177,76 @@ pub async fn page(cx: &Cx) -> Result<impl View> {
                     }
                 </nav>
                 <section class="flex min-w-0 flex-col gap-3">
-                    <div class="flex flex-wrap items-baseline gap-x-2">
-                        <h2 class="truncate font-mono text-sm font-semibold">(&inbox.address)</h2>
-                        <span class="text-xs text-muted-foreground">
-                            if sends {
-                                "You read it, and will send as it once oxploy sends from the panel."
-                            } else {
-                                "You read it."
+                    <div class="flex flex-wrap items-center justify-between gap-2">
+                        <div class="flex min-w-0 flex-col">
+                            <h2 class="font-mono text-sm font-semibold break-all">(&inbox.address)</h2>
+                            <span class="text-xs text-muted-foreground">
+                                if sends { "You read it and send as it." } else { "You read it." }
+                            </span>
+                        </div>
+                        <div class="flex items-center gap-2">
+                            <nav aria-label="Folder" class="flex items-center gap-1">
+                                <a href=(&received_url) class=(tab(!sent_folder)) aria-current=((!sent_folder).then_some("page"))>"Received"</a>
+                                <a href=(&sent_url) class=(tab(sent_folder)) aria-current=(sent_folder.then_some("page"))>"Sent"</a>
+                            </nav>
+                            if sends && writing.is_none() {
+                                <a href=(&new_url) class=(button_variants(ButtonVariant::Primary, ButtonSize::Sm))>
+                                    icon(data: iconify_icon!("lucide:pencil"))
+                                    "New message"
+                                </a>
                             }
-                        </span>
+                        </div>
                     </div>
+                    if let Some(prefill) = &writing {
+                        <form method="post" action=(href!(send)) class="flex flex-col gap-3 rounded-xl border border-border bg-card p-4">
+                            <input type="hidden" name="mailbox" value=(inbox.key())>
+                            <input type="hidden" name="answering" value=(prefill.answering.map(|id| id.to_string()).unwrap_or_default())>
+                            <p class="text-sm font-medium">
+                                if prefill.answering.is_some() { "Reply" } else { "New message" }
+                                <span class="font-normal text-muted-foreground">" from " <span class="font-mono">(&inbox.address)</span></span>
+                            </p>
+                            field(
+                                field_label(attrs: attributes! { for=(&to_id) }, "To")
+                                input(attrs: attributes! { id=(&to_id) name="to" value=(&prefill.to) required="" placeholder="ana@gmail.com, bia@gmail.com" class="font-mono" autocomplete="off" autocapitalize="off" spellcheck="false" })
+                            )
+                            field(
+                                field_label(attrs: attributes! { for=(&cc_id) }, "Cc")
+                                input(attrs: attributes! { id=(&cc_id) name="cc" value=(&prefill.cc) placeholder="Optional" class="font-mono" autocomplete="off" autocapitalize="off" spellcheck="false" })
+                            )
+                            field(
+                                field_label(attrs: attributes! { for=(&subject_id) }, "Subject")
+                                input(attrs: attributes! { id=(&subject_id) name="subject" value=(&prefill.subject) autocomplete="off" })
+                            )
+                            field(
+                                field_label(attrs: attributes! { for=(&text_id) }, "Message")
+                                textarea(
+                                    attrs: attributes! { id=(&text_id) name="text" class="min-h-64" maxlength=(MAX_TEXT.to_string()) },
+                                    // A line break right after the tag is dropped by the browser.
+                                    "\n" (&prefill.text)
+                                )
+                            )
+                            if let Some(problem) = &prefill.problem {
+                                field_error((problem))
+                            }
+                            <div class="flex items-center justify-end gap-2">
+                                <a href=(&inbox_url) class=(button_variants(ButtonVariant::Ghost, ButtonSize::Md))>"Cancel"</a>
+                                button(attrs: attributes! { type="submit" }, icon(data: iconify_icon!("lucide:send")) "Send")
+                            </div>
+                        </form>
+                    }
                     if !error.is_empty() {
                         <p class="rounded-lg bg-muted px-4 py-3 text-sm text-destructive">"The messages cannot be read: " (&error)</p>
+                    } else if sent_folder && sent.is_empty() {
+                        <p class="rounded-xl border border-dashed border-border p-10 text-center text-sm text-muted-foreground">
+                            "Nothing sent from " (&inbox.address) " yet."
+                        </p>
+                    } else if sent_folder {
+                        <ul class="divide-y divide-border rounded-xl border border-border bg-card">
+                            #[key(group.id)]
+                            for group in &sent {
+                                sent_message(group: group)
+                            }
+                        </ul>
                     } else if messages.is_empty() {
                         <div class="flex flex-col items-center justify-center gap-3 rounded-xl border border-dashed border-border p-10 text-center">
                             <span class="flex size-12 items-center justify-center rounded-xl bg-primary/10 text-primary">
@@ -113,7 +261,10 @@ pub async fn page(cx: &Cx) -> Result<impl View> {
                         <ul class="divide-y divide-border rounded-xl border border-border bg-card">
                             #[key(message.id)]
                             for message in &messages {
-                                inbox_message(message: message)
+                                inbox_message(
+                                    message: message,
+                                    reply_url: if sends { format!("{inbox_url}&write={}", message.id) } else { String::new() }
+                                )
                             }
                         </ul>
                     }
@@ -123,10 +274,141 @@ pub async fn page(cx: &Cx) -> Result<impl View> {
     })
 }
 
-/// A message, which opens to who sent it, when, and its text, with the message as it
-/// arrived under that.
+/// The form filled in to answer `message`: to whoever it asks answers to go to, under
+/// its subject, with its text quoted.
+fn reply_to(message: &Received) -> Prefill {
+    let parsed = MessageParser::default().parse_headers(&message.message);
+    let address = parsed.as_ref().and_then(|parsed| {
+        parsed
+            .reply_to()
+            .and_then(|list| list.first())
+            .or_else(|| parsed.from().and_then(|list| list.first()))
+            .and_then(|mailbox| mailbox.address().map(str::to_owned))
+    });
+    let to = address.unwrap_or_else(|| message.from.clone());
+    let who = message.sender.clone().unwrap_or_else(|| to.clone());
+    let when = time_zone::at(jiff::Timestamp::from_second(message.at).unwrap_or_default())
+        .strftime("%Y-%m-%d %H:%M")
+        .to_string();
+    Prefill {
+        to,
+        subject: compose::reply_subject(message.subject.as_deref().unwrap_or_default()),
+        text: compose::quoted(&message.text, &who, &when),
+        answering: Some(message.id),
+        ..Prefill::default()
+    }
+}
+
+/// A message sent, once for all its recipients, with how it went for each.
+struct SentGroup {
+    /// The ID of its first row, which names it on the page.
+    id: u64,
+    at: i64,
+    subject: String,
+    text: String,
+    /// Each recipient, with how its delivery went and the color that says so.
+    recipients: Vec<(String, String, &'static str)>,
+}
+
+/// The rows of `sent`, a row for each recipient, as the messages they are: rows queued
+/// together with the same message are one.
+fn grouped(sent: Vec<Sent>) -> Vec<SentGroup> {
+    let mut groups: Vec<(i64, Vec<u8>, SentGroup)> = Vec::new();
+    for row in sent {
+        let (status, color) = status(&row);
+        if let Some((_, _, group)) = groups
+            .iter_mut()
+            .find(|(at, message, _)| *at == row.queued_at && *message == row.message)
+        {
+            group.recipients.push((row.to, status, color));
+            continue;
+        }
+        let parsed = MessageParser::default().parse(&row.message);
+        let subject = parsed
+            .as_ref()
+            .and_then(|parsed| parsed.subject().map(str::to_owned))
+            .filter(|subject| !subject.trim().is_empty())
+            .unwrap_or_else(|| "(no subject)".to_owned());
+        let text = parsed
+            .as_ref()
+            .and_then(|parsed| parsed.body_text(0).map(|text| text.into_owned()))
+            .unwrap_or_default();
+        groups.push((
+            row.queued_at,
+            row.message,
+            SentGroup {
+                id: row.id,
+                at: row.queued_at,
+                subject,
+                text,
+                recipients: vec![(row.to, status, color)],
+            },
+        ));
+    }
+    groups.into_iter().map(|(_, _, group)| group).collect()
+}
+
+/// How a message's delivery to one recipient went, and the color that says so.
+fn status(sent: &Sent) -> (String, &'static str) {
+    match sent.state {
+        OutgoingState::Queued if sent.attempts == 0 => ("Sending…".to_owned(), "text-muted-foreground"),
+        OutgoingState::Queued => (
+            format!(
+                "Trying again at {}",
+                time_zone::at(jiff::Timestamp::from_second(sent.next_attempt_at).unwrap_or_default()).strftime("%H:%M")
+            ),
+            "text-amber-700 dark:text-amber-400",
+        ),
+        OutgoingState::Sent => ("Sent".to_owned(), "text-emerald-600 dark:text-emerald-400"),
+        OutgoingState::Failed => (format!("Failed: {}", sent.reply), "text-destructive"),
+    }
+}
+
+/// A message sent, which opens to its text and how it went for each recipient.
 #[component]
-async fn inbox_message(message: &Received) -> Result<impl View> {
+async fn sent_message(group: &SentGroup) -> Result<impl View> {
+    let to: Vec<&str> = group.recipients.iter().map(|(to, _, _)| to.as_str()).collect();
+    let to = to.join(", ");
+    // The status of the first recipient stands for all in the list, unless they differ.
+    let summary = match group.recipients.as_slice() {
+        [(_, status, color)] => (status.clone(), *color),
+        many if many.iter().all(|(_, status, _)| status == "Sent") => ("Sent".to_owned(), "text-emerald-600 dark:text-emerald-400"),
+        _ => ("See each recipient".to_owned(), "text-muted-foreground"),
+    };
+
+    Ok(view! {
+        <li>
+            <details class="group">
+                <summary class="flex cursor-pointer items-start gap-3 px-4 py-3 select-none">
+                    icon(data: iconify_icon!("lucide:chevron-right"), size: 14, attrs: attributes! { class="mt-1 shrink-0 transition-transform group-open:rotate-90" })
+                    <div class="flex min-w-0 flex-1 flex-col gap-0.5">
+                        <span class="truncate text-sm font-medium">"To " (&to)</span>
+                        <span class="truncate text-sm text-muted-foreground">(&group.subject)</span>
+                    </div>
+                    <div class="flex shrink-0 flex-col items-end gap-0.5 text-xs">
+                        <span class=(summary.1)>(&summary.0)</span>
+                        <span class="text-muted-foreground">created_at(seconds: group.at)</span>
+                    </div>
+                </summary>
+                <div class="flex flex-col gap-3 border-t border-border px-4 py-3">
+                    <dl class="grid grid-cols-1 gap-x-4 gap-y-1 text-xs sm:grid-cols-[minmax(0,16rem)_minmax(0,1fr)]">
+                        #[key(recipient.clone())]
+                        for (recipient, status, color) in &group.recipients {
+                            <dt class="font-mono break-all">(recipient)</dt>
+                            <dd class=(format!("break-all {color}"))>(status)</dd>
+                        }
+                    </dl>
+                    <pre class="max-h-[32rem] overflow-y-auto rounded-md bg-muted/40 px-3 py-2 font-sans text-sm whitespace-pre-wrap break-words">(&group.text)</pre>
+                </div>
+            </details>
+        </li>
+    })
+}
+
+/// A message, which opens to who sent it, when, and its text, with the message as it
+/// arrived under that, and the link that answers it when `reply_url` is one.
+#[component]
+async fn inbox_message(message: &Received, reply_url: String) -> Result<impl View> {
     let subject = message
         .subject
         .as_deref()
@@ -158,14 +440,22 @@ async fn inbox_message(message: &Received) -> Result<impl View> {
                     <span class="shrink-0 text-xs text-muted-foreground" title=(&when)>created_at(seconds: message.at)</span>
                 </summary>
                 <div class="flex flex-col gap-3 border-t border-border px-4 py-3">
-                    <dl class="grid grid-cols-1 gap-x-4 gap-y-1 text-xs sm:grid-cols-[4rem_minmax(0,1fr)]">
-                        <dt class="font-medium">"From"</dt>
-                        <dd class="break-all text-muted-foreground">(sender)</dd>
-                        <dt class="font-medium">"To"</dt>
-                        <dd class="break-all text-muted-foreground">(&to)</dd>
-                        <dt class="font-medium">"Date"</dt>
-                        <dd class="text-muted-foreground">(&when)</dd>
-                    </dl>
+                    <div class="flex flex-wrap items-start justify-between gap-3">
+                        <dl class="grid grid-cols-1 gap-x-4 gap-y-1 text-xs sm:grid-cols-[4rem_minmax(0,1fr)]">
+                            <dt class="font-medium">"From"</dt>
+                            <dd class="break-all text-muted-foreground">(sender)</dd>
+                            <dt class="font-medium">"To"</dt>
+                            <dd class="break-all text-muted-foreground">(&to)</dd>
+                            <dt class="font-medium">"Date"</dt>
+                            <dd class="text-muted-foreground">(&when)</dd>
+                        </dl>
+                        if !reply_url.is_empty() {
+                            <a href=(&reply_url) class=(button_variants(ButtonVariant::Outline, ButtonSize::Sm))>
+                                icon(data: iconify_icon!("lucide:reply"))
+                                "Reply"
+                            </a>
+                        }
+                    </div>
                     <pre class="max-h-[32rem] overflow-y-auto rounded-md bg-muted/40 px-3 py-2 font-sans text-sm whitespace-pre-wrap break-words">(&message.text)</pre>
                     <details class="group/original rounded-md border border-border">
                         <summary class="flex cursor-pointer items-center gap-2 px-3 py-2 text-xs font-medium select-none">
@@ -178,4 +468,53 @@ async fn inbox_message(message: &Received) -> Result<impl View> {
             </details>
         </li>
     })
+}
+
+/// The form that sends a message from an inbox.
+#[derive(Deserialize)]
+struct SendForm {
+    mailbox: String,
+    #[serde(default)]
+    to: String,
+    #[serde(default)]
+    cc: String,
+    #[serde(default)]
+    subject: String,
+    #[serde(default)]
+    text: String,
+    /// The ID of the message it answers, or nothing.
+    #[serde(default)]
+    answering: String,
+}
+
+/// Sends a message from one of the inboxes the signed-in user may send from, and shows
+/// what that inbox sent. One that cannot be sent goes back to the form, with why.
+#[route(POST "./send")]
+async fn send(cx: &Cx, Form(form): Form<SendForm>) -> Result<SeeOther> {
+    let (signed_in, _, _) = require_panel(cx).await?;
+    let answering = form.answering.trim().parse().ok();
+    let written = Written {
+        to: &form.to,
+        cc: &form.cc,
+        subject: &form.subject,
+        text: &form.text,
+        answering,
+    };
+    let inbox_url = format!("{}?mailbox={}", href!(page).resolve(cx), form.mailbox);
+    let sent = inbox::send(&db(cx), Receiver::get(cx), Sender::get(cx), &signed_in.user, &form.mailbox, &written).await?;
+    match sent {
+        Ok(()) => Ok(see_other(format!("{inbox_url}&folder=sent"))),
+        Err(problem) => {
+            let unsent = Unsent {
+                to: form.to,
+                cc: form.cc,
+                subject: form.subject,
+                text: form.text,
+                answering,
+                problem,
+            };
+            let id = once::leave(signed_in.user.id, unsent);
+            Ok(see_other(format!("{inbox_url}&shown={id}")))
+        }
+    }
 }

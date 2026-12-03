@@ -223,6 +223,13 @@ impl Receiver {
             .collect())
     }
 
+    /// The message of `id`, if it went to the inbox at `address`, or why it cannot be
+    /// read.
+    pub async fn received_in(&self, address: &str, id: u64) -> Result<Option<Received>, String> {
+        let email = self.shared.store.one_for(address.to_owned(), id).await?;
+        Ok(email.map(|email| read(id, email)))
+    }
+
     /// Listens for email for the mail server at `host`, in place of any earlier listener,
     /// and holds a certificate for it.
     pub async fn listen(&self, host: &str) {

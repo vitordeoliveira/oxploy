@@ -400,6 +400,38 @@ impl MailStore {
         .await
     }
 
+    /// The latest `count` messages queued from `address`, a row for each recipient, the
+    /// newest first, each with its ID.
+    pub async fn latest_sent_by(&self, address: String, count: usize) -> Result<Vec<(u64, Outgoing)>, String> {
+        self.run(move |connection| {
+            let mut statement = connection.prepare(&format!(
+                "SELECT {OUTGOING} FROM outgoing WHERE mail_from = ?1 COLLATE NOCASE ORDER BY id DESC LIMIT ?2"
+            ))?;
+            let rows = statement.query_map(params![address, count as i64], outgoing)?;
+            rows.collect()
+        })
+        .await
+    }
+
+    /// The message of `id`, if it went to the inbox at `address`, as
+    /// [`latest_for`](Self::latest_for) counts it.
+    pub async fn one_for(&self, address: String, id: u64) -> Result<Option<Email>, String> {
+        self.run(move |connection| {
+            let mut statement =
+                connection.prepare(&format!("SELECT {COLUMNS} FROM emails WHERE id = ?1"))?;
+            let found = statement
+                .query_map([id as i64], email)?
+                .next()
+                .transpose()?
+                .map(|(_, email)| email);
+            Ok(found.filter(|email| {
+                let inboxes = if email.delivered_to.is_empty() { &email.rcpt_to } else { &email.delivered_to };
+                inboxes.iter().any(|inbox| same_address(inbox, &address))
+            }))
+        })
+        .await
+    }
+
     /// Runs `work` on a connection, off the async threads, since SQLite blocks.
     async fn run<T: Send + 'static>(
         &self,

@@ -87,6 +87,8 @@ pub struct Sent {
     pub mx: String,
     /// The TLS it went over, as in `version=TLSv1.3 cipher=TLS_AES_256_GCM_SHA384`.
     pub tls: Option<String>,
+    /// The message as it went out, which only an inbox shows.
+    pub message: Vec<u8>,
 }
 
 /// The part of the mail server that sends email, shared by every request.
@@ -195,6 +197,13 @@ impl Sender {
         Ok(rows.into_iter().map(|(id, row)| read(id, row)).collect())
     }
 
+    /// The latest messages queued from `address`, a row for each recipient, the newest
+    /// first, or why they cannot be read.
+    pub async fn sent_by(&self, address: &str) -> Result<Vec<Sent>, String> {
+        let rows = self.shared.store.latest_sent_by(address.to_owned(), super::receiver::INBOX).await?;
+        Ok(rows.into_iter().map(|(id, row)| read(id, row)).collect())
+    }
+
     /// The latest messages queued from an address at one of `domains`, the newest first,
     /// or why they cannot be read.
     pub async fn sent_from(&self, domains: Vec<String>) -> Result<Vec<Sent>, String> {
@@ -217,6 +226,7 @@ fn read(id: u64, row: Outgoing) -> Sent {
         reply: row.reply,
         mx: row.mx,
         tls: row.tls,
+        message: row.message,
     }
 }
 

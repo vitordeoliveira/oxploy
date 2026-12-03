@@ -277,7 +277,7 @@ pub async fn send_test(db: &Db, sender: &Sender, from: &str, to: &str) -> toasty
 }
 
 /// `typed` as the address of a recipient, or what is wrong with it.
-fn recipient(typed: &str) -> Result<String, String> {
+pub(crate) fn recipient(typed: &str) -> Result<String, String> {
     let typed = typed.trim();
     split(typed)
         .filter(|(local, _)| !local.contains(|c: char| c.is_whitespace() || matches!(c, '<' | '>')))

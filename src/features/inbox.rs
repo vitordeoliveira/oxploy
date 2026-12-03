@@ -9,8 +9,13 @@
 
 use toasty::Db;
 
-use super::email::{EmailDomain, Mailbox, SERVER_MAILBOXES};
+use mail_parser::MessageParser;
+
+use super::email::{self, EmailDomain, Mailbox, SERVER_MAILBOXES};
 use super::mail_server::MailServer;
+use super::mail_server::compose::{self, Draft};
+use super::mail_server::receiver::Receiver;
+use super::mail_server::sender::{self, Sender};
 use super::project::now;
 use super::user::User;
 
@@ -166,6 +171,123 @@ pub async fn inboxes_of(db: &Db, user: &User) -> toasty::Result<Vec<Inbox>> {
     Ok(inboxes)
 }
 
+/// The most people a message from the panel goes to, To and Cc together.
+pub const MAX_RECIPIENTS: usize = 20;
+
+/// The most bytes a message written in the panel holds.
+pub const MAX_TEXT: usize = 200_000;
+
+/// A message as its writer filled it in, in an inbox.
+pub struct Written<'a> {
+    /// The addresses it goes to, and the ones that get a copy, as typed: separated by
+    /// commas, semicolons or spaces.
+    pub to: &'a str,
+    pub cc: &'a str,
+    pub subject: &'a str,
+    pub text: &'a str,
+    /// The message of the inbox it answers, by its ID in `mail.db`.
+    pub answering: Option<u64>,
+}
+
+/// Sends `written` from the inbox of `key`, which `user` may send from, signed with the
+/// DKIM key of its domain. Returns what is wrong instead, sending nothing: they may not
+/// send from it, an address is not one, there are too many, or the domain does not
+/// publish its key yet.
+pub async fn send(
+    db: &Db,
+    receiver: &Receiver,
+    sender: &Sender,
+    user: &User,
+    key: &str,
+    written: &Written<'_>,
+) -> toasty::Result<Result<(), String>> {
+    let inbox = inboxes_of(db, user)
+        .await?
+        .into_iter()
+        .find(|inbox| inbox.key() == key && inbox.access >= MailboxAccess::Send);
+    let Some(inbox) = inbox else {
+        return Ok(Err("You may not send from this mailbox".to_owned()));
+    };
+    let (to, cc) = match (recipients(written.to), recipients(written.cc)) {
+        (Ok(to), Ok(cc)) => (to, cc),
+        (Err(problem), _) | (_, Err(problem)) => return Ok(Err(problem)),
+    };
+    if to.is_empty() {
+        return Ok(Err("Write who it goes to, such as ana@gmail.com".to_owned()));
+    }
+    if to.len() + cc.len() > MAX_RECIPIENTS {
+        return Ok(Err(format!("A message goes to {MAX_RECIPIENTS} people at most, To and Cc together")));
+    }
+    if written.text.len() > MAX_TEXT {
+        return Ok(Err("The message is too long to send from here".to_owned()));
+    }
+    let domain = inbox.address.rsplit_once('@').map_or("", |(_, domain)| domain);
+    let key = match sender::may_send(db, domain).await? {
+        Ok(key) => key,
+        Err(problem) => return Ok(Err(problem)),
+    };
+    // The message it answers, when it is one of this inbox's, for the conversation.
+    let answered = match written.answering {
+        Some(id) => receiver.received_in(&inbox.address, id).await.ok().flatten(),
+        None => None,
+    };
+    let (in_reply_to, references) = match &answered {
+        Some(answered) => conversation(&answered.message),
+        None => (None, Vec::new()),
+    };
+    let name = (inbox.address == user.email).then(|| format!("{} {}", user.first_name, user.last_name));
+    let draft = Draft {
+        from: &inbox.address,
+        name: name.as_deref(),
+        to: &to,
+        cc: &cc,
+        subject: written.subject,
+        text: written.text,
+        html: None,
+        reply_to: None,
+        in_reply_to: in_reply_to.as_deref(),
+        references: &references,
+    };
+    let message = match compose::message(&draft, &key, now()) {
+        Ok(message) => message,
+        Err(problem) => return Ok(Err(format!("The message could not be signed: {problem}"))),
+    };
+    let everyone: Vec<String> = to.into_iter().chain(cc).collect();
+    Ok(sender
+        .send(&inbox.address, everyone, message)
+        .await
+        .map_err(|problem| format!("The message could not be queued: {problem}")))
+}
+
+/// The addresses in `typed`, each once, or what is wrong with one of them.
+fn recipients(typed: &str) -> Result<Vec<String>, String> {
+    let mut found: Vec<String> = Vec::new();
+    for part in typed.split(|c: char| c == ',' || c == ';' || c.is_whitespace()) {
+        if part.is_empty() {
+            continue;
+        }
+        let address = email::recipient(part)?;
+        if !found.contains(&address) {
+            found.push(address);
+        }
+    }
+    Ok(found)
+}
+
+/// The Message-ID of `message` and the conversation before it, from its References, as
+/// a reply to it names them, each in angle brackets.
+pub fn conversation(message: &[u8]) -> (Option<String>, Vec<String>) {
+    let Some(parsed) = MessageParser::default().parse_headers(message) else {
+        return (None, Vec::new());
+    };
+    let id = parsed.message_id().map(|id| format!("<{id}>"));
+    let references = parsed
+        .references()
+        .map(|ids| ids.iter().map(|id| format!("<{id}>")).collect())
+        .unwrap_or_default();
+    (id, references)
+}
+
 /// Who reads `mailbox`, with what they may do, in the order they were added.
 pub async fn readers_of(db: &Db, mailbox: &Mailbox) -> toasty::Result<Vec<(User, MailboxAccess)>> {
     let mut conn = db.clone();
@@ -282,6 +404,26 @@ mod tests {
     use super::*;
     use crate::db::TestDb;
     use crate::features::user::{NewMember, NewUser};
+
+    #[test]
+    fn a_message_goes_to_each_address_typed_once() {
+        assert_eq!(
+            recipients(" Ana@Gmail.com, bia@gmail.com;ana@gmail.com\ncaio@example.org ").unwrap(),
+            ["ana@gmail.com", "bia@gmail.com", "caio@example.org"]
+        );
+        assert!(recipients("").unwrap().is_empty());
+        assert!(recipients("ana@gmail.com, not-an-address").is_err());
+    }
+
+    #[test]
+    fn a_reply_names_the_conversation_it_belongs_to() {
+        let message = b"Message-ID: <two@gmail.com>\r\nReferences: <one@gmail.com>\r\nSubject: Hi\r\n\r\nHi\r\n";
+        assert_eq!(
+            conversation(message),
+            (Some("<two@gmail.com>".to_owned()), vec!["<one@gmail.com>".to_owned()])
+        );
+        assert_eq!(conversation(b"Subject: none\r\n\r\n"), (None, Vec::new()));
+    }
 
     #[tokio::test]
     async fn people_read_their_own_mailbox_and_the_ones_given_to_them() {
