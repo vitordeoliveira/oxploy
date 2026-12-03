@@ -31,7 +31,10 @@ CREATE TABLE IF NOT EXISTS emails (
     rcpt_to TEXT NOT NULL,
     -- The message as it arrived, under the Return-Path and Received fields this server
     -- adds: what an .eml file holds.
-    message BLOB NOT NULL
+    message BLOB NOT NULL,
+    -- The inboxes it went to, one per line: the address of a mailbox, or of one of the
+    -- mail server's own. Empty for a message kept before oxploy said.
+    delivered_to TEXT NOT NULL DEFAULT ''
 );
 
 CREATE TABLE IF NOT EXISTS outgoing (
@@ -77,6 +80,10 @@ pub struct Email {
     pub rcpt_to: Vec<String>,
     /// The message: its header fields, a blank line, and its body.
     pub message: Vec<u8>,
+    /// The inboxes it went to: the address of a mailbox, which the catch-all of a domain
+    /// may be for an address without one, or of one of the mail server's own. Empty for
+    /// a message kept before oxploy said, whose recipients name them.
+    pub delivered_to: Vec<String>,
 }
 
 /// A message to send, to one recipient, with how its delivery goes.
@@ -170,8 +177,8 @@ impl MailStore {
     pub async fn keep(&self, email: Email) -> Result<u64, String> {
         self.run(move |connection| {
             connection.execute(
-                "INSERT INTO emails (received_at, peer, helo, mail_from, rcpt_to, message)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                "INSERT INTO emails (received_at, peer, helo, mail_from, rcpt_to, message, delivered_to)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
                 params![
                     email.received_at,
                     email.peer,
@@ -179,6 +186,7 @@ impl MailStore {
                     email.mail_from,
                     email.rcpt_to.join("\n"),
                     email.message,
+                    email.delivered_to.join("\n"),
                 ],
             )?;
             Ok(connection.last_insert_rowid() as u64)
@@ -229,18 +237,22 @@ impl MailStore {
         .await
     }
 
-    /// The latest `count` messages to `address`, the newest first, each with its ID.
+    /// The latest `count` messages that went to the inbox at `address`, the newest
+    /// first, each with its ID. A message kept before oxploy said which inboxes it went
+    /// to counts when one of its recipients is `address`.
     pub async fn latest_for(&self, address: String, count: usize) -> Result<Vec<(u64, Email)>, String> {
         self.run(move |connection| {
             let mut ids = Vec::new();
-            let mut recipients =
-                connection.prepare("SELECT id, rcpt_to FROM emails ORDER BY id DESC")?;
+            let mut recipients = connection
+                .prepare("SELECT id, rcpt_to, delivered_to FROM emails ORDER BY id DESC")?;
             let mut rows = recipients.query([])?;
             while ids.len() < count
                 && let Some(row) = rows.next()?
             {
                 let to: String = row.get(1)?;
-                if to.lines().any(|to| same_address(to, &address)) {
+                let delivered: String = row.get(2)?;
+                let inboxes = if delivered.is_empty() { to } else { delivered };
+                if inboxes.lines().any(|inbox| same_address(inbox, &address)) {
                     ids.push(row.get::<_, i64>(0)?);
                 }
             }
@@ -402,7 +414,7 @@ impl MailStore {
 }
 
 /// The columns [`email`] reads, in its order.
-const COLUMNS: &str = "id, received_at, peer, helo, mail_from, rcpt_to, message";
+const COLUMNS: &str = "id, received_at, peer, helo, mail_from, rcpt_to, message, delivered_to";
 
 /// A message with its ID, from a row of [`COLUMNS`].
 fn email(row: &rusqlite::Row) -> rusqlite::Result<(u64, Email)> {
@@ -419,6 +431,11 @@ fn email(row: &rusqlite::Row) -> rusqlite::Result<(u64, Email)> {
                 .map(str::to_owned)
                 .collect(),
             message: row.get(6)?,
+            delivered_to: row
+                .get::<_, String>(7)?
+                .lines()
+                .map(str::to_owned)
+                .collect(),
         },
     ))
 }
@@ -477,6 +494,13 @@ fn connect(path: &Path) -> rusqlite::Result<Connection> {
     // A write is on the disk before it returns, since the 250 that follows is a promise.
     connection.pragma_update(None, "synchronous", "FULL")?;
     connection.execute_batch(SCHEMA)?;
+    // A database made before oxploy kept the inboxes a message went to gets the column.
+    let has_delivered_to = connection
+        .prepare("SELECT 1 FROM pragma_table_info('emails') WHERE name = 'delivered_to'")?
+        .exists([])?;
+    if !has_delivered_to {
+        connection.execute_batch("ALTER TABLE emails ADD COLUMN delivered_to TEXT NOT NULL DEFAULT ''")?;
+    }
     Ok(connection)
 }
 
@@ -526,6 +550,56 @@ mod tests {
             mail_from: "ana@sender.example".to_owned(),
             rcpt_to: vec!["oi@example.com".to_owned(), "vendas@example.com".to_owned()],
             message: format!("Subject: {subject}\r\n\r\nHi\r\n").into_bytes(),
+            delivered_to: Vec::new(),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_message_is_listed_in_the_inboxes_it_went_to() {
+        let test = TestStore::new();
+        // Caught by oi@'s catch-all, and one kept before oxploy said where it went.
+        let caught = test
+            .store
+            .keep(Email {
+                rcpt_to: vec!["nobody@example.com".to_owned()],
+                delivered_to: vec!["oi@example.com".to_owned()],
+                ..email("Caught")
+            })
+            .await
+            .unwrap();
+        let older = test.store.keep(email("Older")).await.unwrap();
+        let ids = async |address: &str| {
+            test.store
+                .latest_for(address.to_owned(), 10)
+                .await
+                .unwrap()
+                .into_iter()
+                .map(|(id, _)| id)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(ids("oi@example.com").await, [older, caught]);
+        assert_eq!(ids("nobody@example.com").await, Vec::<u64>::new());
+        assert_eq!(ids("vendas@example.com").await, [older]);
+    }
+
+    #[test]
+    fn a_database_made_before_inboxes_were_kept_gets_their_column() {
+        let path = std::env::temp_dir().join(format!("oxploy-test-mail-old-{}.db", std::process::id()));
+        let old = Connection::open(&path).unwrap();
+        old.execute_batch(
+            "CREATE TABLE emails (id INTEGER PRIMARY KEY AUTOINCREMENT, received_at INTEGER NOT NULL, peer TEXT NOT NULL, helo TEXT NOT NULL, mail_from TEXT NOT NULL, rcpt_to TEXT NOT NULL, message BLOB NOT NULL);
+             INSERT INTO emails (received_at, peer, helo, mail_from, rcpt_to, message) VALUES (1, 'p', 'h', 'f', 'oi@example.com', x'00');",
+        )
+        .unwrap();
+        drop(old);
+        let connection = connect(&path).unwrap();
+        let delivered: String = connection
+            .query_row("SELECT delivered_to FROM emails", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(delivered, "");
+        drop(connection);
+        for suffix in ["", "-wal", "-shm"] {
+            let _ = std::fs::remove_file(format!("{}{suffix}", path.display()));
         }
     }
 

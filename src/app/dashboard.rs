@@ -38,7 +38,7 @@ use crate::components::sidebar::{
     sidebar_group_label, sidebar_header, sidebar_inset, sidebar_menu, sidebar_menu_button,
     sidebar_menu_item, sidebar_provider, sidebar_rail, sidebar_trigger,
 };
-use crate::features::email::Mailbox;
+use crate::features::inbox::inboxes_of;
 use crate::features::mail_server::MailServer;
 use crate::features::organization::Organization;
 use crate::features::permission::{Access, Area, Grants};
@@ -69,23 +69,24 @@ pub async fn require_sign_in(cx: &Cx) -> Result<SignedIn> {
     Ok(signed_in)
 }
 
-/// Returns who is signed in and reaches the panel at all, with their inbox and whether
+/// Returns who is signed in and reaches the panel at all, with whether they read an
+/// inbox and whether
 /// they reach an organization: the super admin, a member given something to do in one,
 /// or a member whose email is a mailbox here and who reads it. Anyone else goes where
 /// [`require_sign_in`] sends them.
-pub async fn require_panel(cx: &Cx) -> Result<(SignedIn, Option<Mailbox>, bool)> {
+pub async fn require_panel(cx: &Cx) -> Result<(SignedIn, bool, bool)> {
     let Some(signed_in) = UserSession::current(cx).await? else {
         return Err(see_other(href!(super::login::page).resolve(cx)).into());
     };
     if signed_in.user.has_temporary_password() {
         return Err(see_other(href!(super::password::page).resolve(cx)).into());
     }
-    let inbox = signed_in.user.inbox(&db(cx)).await?;
+    let reads_inbox = !inboxes_of(&db(cx), &signed_in.user).await?.is_empty();
     let reaches = signed_in.user.reaches_workspace(&db(cx)).await?;
-    if !reaches && inbox.is_none() {
+    if !reaches && !reads_inbox {
         return Err(see_other(href!(super::welcome::page).resolve(cx)).into());
     }
-    Ok((signed_in, inbox, reaches))
+    Ok((signed_in, reads_inbox, reaches))
 }
 
 /// Returns the organization this browser is working in, with what the signed-in user
@@ -185,7 +186,7 @@ const CURRENT_PAGE: &str = "relative before:absolute before:inset-y-2 before:lef
 
 #[layout]
 async fn layout(cx: &Cx, slot: Slot<'_>) -> Result<impl View> {
-    let (mut signed_in, inbox, reaches) = require_panel(cx).await?;
+    let (mut signed_in, reads_inbox, reaches) = require_panel(cx).await?;
     // A member given nothing in any organization reaches only their inbox.
     let (organization, menu, grants) = if reaches {
         let organizations = signed_in.organizations(cx).await?;
@@ -205,7 +206,6 @@ async fn layout(cx: &Cx, slot: Slot<'_>) -> Result<impl View> {
     let sees = |area: Area| grants.allows(area, Access::View);
     let (sees_projects, sees_git, sees_mcp, sees_email) =
         (sees(Area::Projects), sees(Area::Git), sees(Area::Mcp), sees(Area::Email));
-    let inbox_address = inbox.as_ref().map(|mailbox| mailbox.address.clone()).unwrap_or_default();
 
     // Whether the sidebar is expanded on desktop, and whether it is shown on mobile.
     let open = signal(cx, || true);
@@ -320,7 +320,7 @@ async fn layout(cx: &Cx, slot: Slot<'_>) -> Result<impl View> {
                     </div>
                 )
                 sidebar_content(
-                    if inbox.is_some() {
+                    if reads_inbox {
                         sidebar_group(
                             sidebar_menu(
                                 sidebar_menu_item(
@@ -497,7 +497,10 @@ async fn layout(cx: &Cx, slot: Slot<'_>) -> Result<impl View> {
                                     "Server"
                                 </li>
                             } else if in_inbox {
-                                <li class="truncate font-mono text-muted-foreground max-sm:hidden">(&inbox_address)</li>
+                                <li class="flex items-center gap-1.5 text-muted-foreground max-sm:hidden">
+                                    icon(data: iconify_icon!("lucide:mail"), size: 14)
+                                    "Email"
+                                </li>
                             } else {
                                 <li class="truncate text-muted-foreground max-sm:hidden">(&organization)</li>
                             }

@@ -14,6 +14,7 @@ pub mod domain;
 pub mod email;
 pub mod environment;
 pub mod github;
+pub mod inbox;
 pub mod machine;
 pub mod mail_server;
 pub mod mcp;

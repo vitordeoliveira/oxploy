@@ -61,7 +61,7 @@ pub async fn page(cx: &Cx) -> Result<impl View> {
         "From postmaster@{host}, signed with the hostname's DKIM key. Send it to a Gmail address, then open it there with Show original to see whether SPF, DKIM and DMARC passed."
     );
     let received_text = format!(
-        "The last {}, for the server's mailboxes and every organization's domains, the newest first. oxploy keeps every message as it arrived, in mail.db in its data folder, with whether its sender passed SPF, DKIM and DMARC. None is refused for failing them yet.",
+        "The last {}, for the server's mailboxes and every organization's domains, the newest first, with whether each sender passed SPF, DKIM and DMARC. None is refused for failing them yet. oxploy keeps every message as it arrived, in mail.db in its data folder, but shows what one says only in the Inbox of whoever reads its mailbox: postmaster's and abuse's are yours.",
         receiver::LISTED
     );
     let received_empty = format!(
@@ -516,10 +516,10 @@ pub(crate) async fn sent_list(messages: &[Sent], #[default] error: &str, empty: 
     })
 }
 
-/// A message sent, which opens to how its delivery went and the message as it went out.
+/// A message sent, which opens to how its delivery went. What it said is not shown:
+/// only whoever reads its mailbox reads it, in their inbox.
 #[component]
 async fn sent_message(message: &Sent) -> Result<impl View> {
-    let subject = message.subject.as_deref().filter(|subject| !subject.trim().is_empty()).unwrap_or("(no subject)");
     let (status, color) = match message.state {
         OutgoingState::Queued if message.attempts == 0 => ("Sending…".to_owned(), "text-muted-foreground"),
         OutgoingState::Queued => (
@@ -541,15 +541,14 @@ async fn sent_message(message: &Sent) -> Result<impl View> {
         (None, OutgoingState::Sent) => "None: it went unencrypted".to_owned(),
         (None, _) => "None yet".to_owned(),
     };
-    let original: String = String::from_utf8_lossy(&message.message).chars().take(64 * 1024).collect();
 
     Ok(view! {
         <details class="group">
             <summary class="flex cursor-pointer items-start gap-2 px-4 py-3 select-none">
                 icon(data: iconify_icon!("lucide:chevron-right"), size: 14, attrs: attributes! { class="mt-1 shrink-0 transition-transform group-open:rotate-90" })
                 <div class="flex min-w-0 flex-1 flex-col gap-0.5">
-                    <span class="truncate text-sm font-medium">(subject)</span>
-                    <span class="truncate text-xs text-muted-foreground">(&message.from) " to " (&message.to)</span>
+                    <span class="truncate font-mono text-sm">(&message.from)</span>
+                    <span class="truncate font-mono text-xs text-muted-foreground">"to " (&message.to)</span>
                 </div>
                 <div class="flex shrink-0 flex-col items-end gap-0.5 text-xs">
                     <span class=(color)>(&status)</span>
@@ -571,13 +570,6 @@ async fn sent_message(message: &Sent) -> Result<impl View> {
                     <dt class="font-medium">"Attempts"</dt>
                     <dd class="text-muted-foreground">(message.attempts.to_string())</dd>
                 </dl>
-                <details class="group/original rounded-md border border-border">
-                    <summary class="flex cursor-pointer items-center gap-2 px-3 py-2 text-xs font-medium select-none">
-                        icon(data: iconify_icon!("lucide:chevron-right"), size: 12, attrs: attributes! { class="shrink-0 transition-transform group-open/original:rotate-90" })
-                        "The message as it went out"
-                    </summary>
-                    <pre class="max-h-96 overflow-auto border-t border-border bg-muted/40 px-3 py-2 font-mono text-xs">(&original)</pre>
-                </details>
             </div>
         </details>
     })
@@ -603,26 +595,26 @@ pub(crate) async fn received_list(messages: &[Received], #[default] error: &str,
     })
 }
 
-/// A message received, which opens to its text and the message as it arrived.
+/// A message received, which opens to how it came in and whether its sender passed SPF,
+/// DKIM and DMARC. What it says is not shown: only whoever reads its mailbox reads it,
+/// in their inbox.
 #[component]
 async fn received_message(message: &Received) -> Result<impl View> {
-    let subject = message.subject.as_deref().filter(|subject| !subject.trim().is_empty()).unwrap_or("(no subject)");
-    let sender = message.sender.as_deref().unwrap_or(if message.from.is_empty() { "A bounce" } else { &message.from });
+    let sender = if message.from.is_empty() { "A bounce" } else { message.from.as_str() };
     let to = message.to.join(", ");
     let envelope_from = if message.from.is_empty() { "<>".to_owned() } else { message.from.clone() };
     let sent_by = format!("{} ({})", message.helo, message.peer);
     let encryption = message.tls.as_deref().unwrap_or("None: it came unencrypted");
     let checks = checks(message.authentication.as_ref());
     let size = format!("{:.1} KB", message.message.len() as f64 / 1024.0);
-    let original: String = String::from_utf8_lossy(&message.message).chars().take(64 * 1024).collect();
 
     Ok(view! {
         <details class="group">
             <summary class="flex cursor-pointer items-start gap-2 px-4 py-3 select-none">
                 icon(data: iconify_icon!("lucide:chevron-right"), size: 14, attrs: attributes! { class="mt-1 shrink-0 transition-transform group-open:rotate-90" })
                 <div class="flex min-w-0 flex-1 flex-col gap-0.5">
-                    <span class="truncate text-sm font-medium">(subject)</span>
-                    <span class="truncate text-xs text-muted-foreground">(sender) " to " (&to)</span>
+                    <span class="truncate font-mono text-sm">(sender)</span>
+                    <span class="truncate font-mono text-xs text-muted-foreground">"to " (&to)</span>
                 </div>
                 <span class="shrink-0 text-xs text-muted-foreground">created_at(seconds: message.at)</span>
             </summary>
@@ -644,14 +636,6 @@ async fn received_message(message: &Received) -> Result<impl View> {
                     <dt class="font-medium">"Size"</dt>
                     <dd class="text-muted-foreground">(&size)</dd>
                 </dl>
-                <pre class="max-h-96 overflow-y-auto rounded-md bg-muted/40 px-3 py-2 text-sm whitespace-pre-wrap break-words">(&message.text)</pre>
-                <details class="group/original rounded-md border border-border">
-                    <summary class="flex cursor-pointer items-center gap-2 px-3 py-2 text-xs font-medium select-none">
-                        icon(data: iconify_icon!("lucide:chevron-right"), size: 12, attrs: attributes! { class="shrink-0 transition-transform group-open/original:rotate-90" })
-                        "The message as it arrived"
-                    </summary>
-                    <pre class="max-h-96 overflow-auto border-t border-border bg-muted/40 px-3 py-2 font-mono text-xs">(&original)</pre>
-                </details>
             </div>
         </details>
     })

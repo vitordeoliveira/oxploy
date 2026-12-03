@@ -21,7 +21,6 @@ use hickory_resolver::TokioResolver;
 use hickory_resolver::proto::rr::{Name, RData};
 use jiff::Timestamp;
 use jiff::tz::TimeZone;
-use mail_parser::MessageParser;
 use toasty::Db;
 use tokio::net::{TcpSocket, TcpStream};
 use tokio::sync::{Notify, Semaphore};
@@ -75,8 +74,6 @@ pub struct Sent {
     pub from: String,
     /// The recipient of `RCPT TO`.
     pub to: String,
-    /// The Subject field.
-    pub subject: Option<String>,
     pub state: OutgoingState,
     /// How many times oxploy tried to deliver it.
     pub attempts: u32,
@@ -90,8 +87,6 @@ pub struct Sent {
     pub mx: String,
     /// The TLS it went over, as in `version=TLSv1.3 cipher=TLS_AES_256_GCM_SHA384`.
     pub tls: Option<String>,
-    /// The message as it went out.
-    pub message: Vec<u8>,
 }
 
 /// The part of the mail server that sends email, shared by every request.
@@ -210,15 +205,11 @@ impl Sender {
 
 /// Reads what the page shows of a message to send.
 fn read(id: u64, row: Outgoing) -> Sent {
-    let subject = MessageParser::default()
-        .parse_headers(&row.message)
-        .and_then(|message| message.subject().map(str::to_owned));
     Sent {
         id,
         queued_at: row.queued_at,
         from: row.mail_from,
         to: row.rcpt_to,
-        subject,
         state: row.state,
         attempts: row.attempts,
         next_attempt_at: row.next_attempt_at,
@@ -226,7 +217,6 @@ fn read(id: u64, row: Outgoing) -> Sent {
         reply: row.reply,
         mx: row.mx,
         tls: row.tls,
-        message: row.message,
     }
 }
 
@@ -698,7 +688,6 @@ mod tests {
         assert_eq!(delivered.reply, "250 OK, kept");
         assert_eq!(delivered.mx, "127.0.0.1");
         assert_eq!(delivered.attempts, 1);
-        assert_eq!(delivered.subject.as_deref(), Some("Test email from oxploy"));
         assert_eq!(refused.to, "nobody@example.com");
         assert_eq!(refused.state, OutgoingState::Failed);
         assert_eq!(

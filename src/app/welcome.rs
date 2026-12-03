@@ -13,6 +13,7 @@ use topcoat::{
 use super::onboarding::onboarding;
 use crate::components::button::{ButtonSize, ButtonVariant, button};
 use crate::db::db;
+use crate::features::inbox::inboxes_of;
 use crate::features::session::UserSession;
 
 #[page]
@@ -23,7 +24,8 @@ pub async fn page(cx: &Cx) -> Result<impl View> {
     if signed_in.user.has_temporary_password() {
         return Err(redirect(href!(super::password::page).resolve(cx)).into());
     }
-    if signed_in.user.reaches_workspace(&db(cx)).await? || signed_in.user.inbox(&db(cx)).await?.is_some() {
+    let reads_inbox = !inboxes_of(&db(cx), &signed_in.user).await?.is_empty();
+    if signed_in.user.reaches_workspace(&db(cx)).await? || reads_inbox {
         return Err(redirect(href!(super::dashboard::page).resolve(cx)).into());
     }
     let user = signed_in.user;

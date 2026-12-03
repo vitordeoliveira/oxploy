@@ -1,58 +1,124 @@
-//! The signed-in user's inbox: what the mailbox at their email received, the newest
-//! first. Anyone whose email is a mailbox of this server reads it here, members too,
-//! unless the super admin turned it off on the Users page.
+//! The signed-in user's inboxes: what each mailbox they read received, the newest
+//! first. Whose mailbox it is, or who was given it on the Users page, reads it here: see
+//! [`inbox`](crate::features::inbox). The super admin also reads the mail server's own,
+//! postmaster and abuse.
 
 use topcoat::{
     Result,
     context::Cx,
     icon::{icon, iconify::iconify_icon},
-    router::{error::RouterErrorExt, page},
+    router::{error::RouterErrorExt, href, page, query_params},
     view::{View, attributes, component, view},
 };
 
 use super::projects::created_at;
 use super::require_panel;
+use crate::db::db;
+use crate::features::inbox::{MailboxAccess, inboxes_of};
 use crate::features::mail_server::receiver::{INBOX, Received, Receiver};
 use crate::features::time_zone;
 
+/// The page's address, with the inbox it opens, by its key, such as `m12` or
+/// `postmaster`. The first inbox opens without one.
+#[query_params]
+struct InboxQuery {
+    mailbox: Option<String>,
+}
+
 #[page]
 pub async fn page(cx: &Cx) -> Result<impl View> {
-    let (_, inbox, _) = require_panel(cx).await?;
-    let mailbox = inbox.ok_or_not_found()?;
-    let (messages, error) = match Receiver::get(cx).received_at(&mailbox.address).await {
+    let (signed_in, _, _) = require_panel(cx).await?;
+    let inboxes = inboxes_of(&db(cx), &signed_in.user).await?;
+    let wanted = query_params::<InboxQuery>(cx)
+        .ok()
+        .and_then(|query| query.mailbox.clone());
+    let open = match wanted {
+        Some(key) => inboxes.iter().position(|inbox| inbox.key() == key).ok_or_not_found()?,
+        None => 0,
+    };
+    let inbox = inboxes.get(open).ok_or_not_found()?.clone();
+    let (messages, error) = match Receiver::get(cx).received_at(&inbox.address).await {
         Ok(messages) => (messages, String::new()),
         Err(error) => (Vec::new(), error),
     };
+    let here = href!(page).resolve(cx);
+    // Each inbox with its link, what kind it is, and what they may do with it.
+    let links: Vec<(String, String, &'static str, &'static str, bool)> = inboxes
+        .iter()
+        .enumerate()
+        .map(|(index, each)| {
+            let kind = if each.mailbox_id.is_none() { "Server" } else { "" };
+            (
+                each.address.clone(),
+                format!("{here}?mailbox={}", each.key()),
+                kind,
+                each.access.label(),
+                index == open,
+            )
+        })
+        .collect();
+    let sends = inbox.access >= MailboxAccess::Send;
 
     Ok(view! {
         <div class="flex flex-1 flex-col gap-6">
             <div class="flex flex-col gap-1">
                 <h1 class="text-2xl font-semibold tracking-tight">"Inbox"</h1>
                 <p class="max-w-2xl text-sm text-muted-foreground">
-                    "Email to " <span class="font-mono text-foreground">(&mailbox.address)</span>
-                    ", the newest first: the last " (INBOX.to_string()) ". Reload the page to see what came in since."
+                    "What each mailbox you read received, the newest first: the last " (INBOX.to_string()) ". Reload the page to see what came in since."
                 </p>
             </div>
-            if !error.is_empty() {
-                <p class="rounded-lg bg-muted px-4 py-3 text-sm text-destructive">"The messages cannot be read: " (&error)</p>
-            } else if messages.is_empty() {
-                <div class="flex flex-1 flex-col items-center justify-center gap-3 rounded-xl border border-dashed border-border p-10 text-center">
-                    <span class="flex size-12 items-center justify-center rounded-xl bg-primary/10 text-primary">
-                        icon(data: iconify_icon!("lucide:inbox"), size: 24)
-                    </span>
-                    <h2 class="font-medium">"Nothing yet"</h2>
-                    <p class="max-w-sm text-sm text-muted-foreground">
-                        "Email sent to " (&mailbox.address) " shows here."
-                    </p>
-                </div>
-            } else {
-                <ul class="divide-y divide-border rounded-xl border border-border bg-card">
-                    #[key(message.id)]
-                    for message in &messages {
-                        inbox_message(message: message)
+            <div class="grid flex-1 items-start gap-4 md:grid-cols-[18rem_minmax(0,1fr)]">
+                <nav aria-label="Mailboxes" class="flex flex-col gap-1 rounded-xl border border-border bg-card p-2">
+                    #[key(address.clone())]
+                    for (address, url, kind, access, active) in &links {
+                        <a
+                            href=(url)
+                            aria-current=(active.then_some("page"))
+                            class=(if *active { "flex flex-col gap-0.5 rounded-md bg-primary/10 px-3 py-2" } else { "flex flex-col gap-0.5 rounded-md px-3 py-2 hover:bg-foreground/5" })
+                        >
+                            <span class="font-mono text-sm break-all">(address)</span>
+                            <span class="text-xs text-muted-foreground">
+                                if !kind.is_empty() {
+                                    (*kind) " · "
+                                }
+                                (*access)
+                            </span>
+                        </a>
                     }
-                </ul>
-            }
+                </nav>
+                <section class="flex min-w-0 flex-col gap-3">
+                    <div class="flex flex-wrap items-baseline gap-x-2">
+                        <h2 class="truncate font-mono text-sm font-semibold">(&inbox.address)</h2>
+                        <span class="text-xs text-muted-foreground">
+                            if sends {
+                                "You read it, and will send as it once oxploy sends from the panel."
+                            } else {
+                                "You read it."
+                            }
+                        </span>
+                    </div>
+                    if !error.is_empty() {
+                        <p class="rounded-lg bg-muted px-4 py-3 text-sm text-destructive">"The messages cannot be read: " (&error)</p>
+                    } else if messages.is_empty() {
+                        <div class="flex flex-col items-center justify-center gap-3 rounded-xl border border-dashed border-border p-10 text-center">
+                            <span class="flex size-12 items-center justify-center rounded-xl bg-primary/10 text-primary">
+                                icon(data: iconify_icon!("lucide:inbox"), size: 24)
+                            </span>
+                            <h2 class="font-medium">"Nothing yet"</h2>
+                            <p class="max-w-sm text-sm text-muted-foreground">
+                                "Email sent to " (&inbox.address) " shows here."
+                            </p>
+                        </div>
+                    } else {
+                        <ul class="divide-y divide-border rounded-xl border border-border bg-card">
+                            #[key(message.id)]
+                            for message in &messages {
+                                inbox_message(message: message)
+                            }
+                        </ul>
+                    }
+                </section>
+            </div>
         </div>
     })
 }

@@ -22,6 +22,7 @@
 use toasty::Db;
 
 use super::domain::normalize_host;
+use super::inbox;
 use super::mail_server::MailServer;
 use super::mail_server::dkim::DkimKey;
 use super::mail_server::sender::{self, Sender};
@@ -126,15 +127,17 @@ pub struct ServerMailboxMember {
     pub created_at: i64,
 }
 
-/// What becomes of email to an address.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// What becomes of email to an address. When it comes in, it names the inbox it goes
+/// to: a mailbox's address, or one of the mail server's own at its hostname.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Delivery {
-    /// It comes in: a mailbox has the address, or it is the postmaster of a domain here.
-    Mailbox,
+    /// It comes in: a mailbox has the address, or it is the postmaster of a domain here,
+    /// which goes to the mail server's postmaster unless a mailbox has it.
+    Mailbox(String),
     /// It comes in for one of the mail server's own mailboxes, at its hostname.
-    Server,
+    Server(String),
     /// It comes in for the catch-all of its domain, since no mailbox has the address.
-    CatchAll,
+    CatchAll(String),
     /// The domain is received here, but no mailbox has the address.
     NoSuchMailbox,
     /// No organization receives the domain.
@@ -149,7 +152,7 @@ pub async fn delivery(db: &Db, host: &str, address: &str) -> toasty::Result<Deli
     };
     let at_host = domain == host;
     if at_host && SERVER_MAILBOXES.contains(&local.as_str()) {
-        return Ok(Delivery::Server);
+        return Ok(Delivery::Server(format!("{local}@{host}")));
     }
     let mut db = db.clone();
     let Some(found) = EmailDomain::filter_by_name(&domain)
@@ -163,19 +166,24 @@ pub async fn delivery(db: &Db, host: &str, address: &str) -> toasty::Result<Deli
             Delivery::OtherDomain
         });
     };
-    if local == POSTMASTER {
-        return Ok(Delivery::Mailbox);
-    }
-    let mailbox = Mailbox::filter_by_address(format!("{local}@{domain}"))
+    let address = format!("{local}@{domain}");
+    let mailbox = Mailbox::filter_by_address(&address)
         .first()
         .exec(&mut db)
         .await?;
-    Ok(if mailbox.is_some() {
-        Delivery::Mailbox
-    } else if found.catch_all_mailbox_id.is_some() {
-        Delivery::CatchAll
-    } else {
-        Delivery::NoSuchMailbox
+    if mailbox.is_some() {
+        return Ok(Delivery::Mailbox(address));
+    }
+    if local == POSTMASTER {
+        return Ok(Delivery::Mailbox(format!("{POSTMASTER}@{host}")));
+    }
+    let catch_all = match found.catch_all_mailbox_id {
+        Some(id) => Mailbox::filter_by_id(id).first().exec(&mut db).await?,
+        None => None,
+    };
+    Ok(match catch_all {
+        Some(catch_all) => Delivery::CatchAll(catch_all.address),
+        None => Delivery::NoSuchMailbox,
     })
 }
 
@@ -419,6 +427,7 @@ impl EmailDomain {
     /// then on; what it received and sent stays in `mail.db`.
     pub async fn remove(self, db: &Db) -> toasty::Result<()> {
         DkimKey::forget(db, &self.name).await?;
+        inbox::forget_domain(db, self.id).await?;
         let mut conn = db.clone();
         for mailbox in Mailbox::filter_by_domain_id(self.id)
             .exec(&mut conn)
@@ -523,6 +532,7 @@ impl Mailbox {
                 domain.set_catch_all(db, None).await?.ok();
             }
         }
+        inbox::forget_mailbox(db, &self).await?;
         let mut db = db.clone();
         MailboxMember::filter_by_mailbox_id(self.id)
             .delete()
@@ -654,6 +664,17 @@ mod tests {
     /// The mail server's hostname in these tests.
     const HOST: &str = "mail.example.org";
 
+    /// The kind of a delivery, without the inbox it names.
+    fn kind(delivery: Delivery) -> &'static str {
+        match delivery {
+            Delivery::Mailbox(_) => "mailbox",
+            Delivery::Server(_) => "server",
+            Delivery::CatchAll(_) => "catch-all",
+            Delivery::NoSuchMailbox => "no such mailbox",
+            Delivery::OtherDomain => "other domain",
+        }
+    }
+
     #[tokio::test]
     async fn email_comes_in_only_for_mailboxes_and_postmaster() {
         let test = TestDb::new().await;
@@ -669,32 +690,32 @@ mod tests {
             .unwrap();
 
         assert_eq!(
-            delivery(db, HOST, "sales@example.com").await.unwrap(),
-            Delivery::Mailbox
+            kind(delivery(db, HOST, "sales@example.com").await.unwrap()),
+            "mailbox"
         );
         assert_eq!(
-            delivery(db, HOST, "SALES@Example.COM.").await.unwrap(),
-            Delivery::Mailbox
+            kind(delivery(db, HOST, "SALES@Example.COM.").await.unwrap()),
+            "mailbox"
         );
         assert_eq!(
-            delivery(db, HOST, "postmaster@example.com").await.unwrap(),
-            Delivery::Mailbox
+            kind(delivery(db, HOST, "postmaster@example.com").await.unwrap()),
+            "mailbox"
         );
         assert_eq!(
-            delivery(db, HOST, "nobody@example.com").await.unwrap(),
-            Delivery::NoSuchMailbox
+            kind(delivery(db, HOST, "nobody@example.com").await.unwrap()),
+            "no such mailbox"
         );
         assert_eq!(
-            delivery(db, HOST, "sales@other.example").await.unwrap(),
-            Delivery::OtherDomain
+            kind(delivery(db, HOST, "sales@other.example").await.unwrap()),
+            "other domain"
         );
         assert_eq!(
-            delivery(db, HOST, "sales@[192.0.2.1]").await.unwrap(),
-            Delivery::OtherDomain
+            kind(delivery(db, HOST, "sales@[192.0.2.1]").await.unwrap()),
+            "other domain"
         );
         assert_eq!(
-            delivery(db, HOST, "no-at-sign").await.unwrap(),
-            Delivery::OtherDomain
+            kind(delivery(db, HOST, "no-at-sign").await.unwrap()),
+            "other domain"
         );
     }
 
@@ -704,18 +725,18 @@ mod tests {
         let db = &test.db;
         for address in ["postmaster@mail.example.org", "Abuse@MAIL.example.org."] {
             assert_eq!(
-                delivery(db, HOST, address).await.unwrap(),
-                Delivery::Server,
+                kind(delivery(db, HOST, address).await.unwrap()),
+                "server",
                 "{address}"
             );
         }
         assert_eq!(
-            delivery(db, HOST, "sales@mail.example.org").await.unwrap(),
-            Delivery::NoSuchMailbox
+            kind(delivery(db, HOST, "sales@mail.example.org").await.unwrap()),
+            "no such mailbox"
         );
         assert_eq!(
-            delivery(db, HOST, "abuse@example.org").await.unwrap(),
-            Delivery::OtherDomain,
+            kind(delivery(db, HOST, "abuse@example.org").await.unwrap()),
+            "other domain",
             "only at the hostname itself"
         );
 
@@ -862,13 +883,13 @@ mod tests {
             .unwrap();
         assert_eq!(find().await.catch_all_mailbox_id, Some(contact.id));
         for (address, expected) in [
-            ("nobody@example.com", Delivery::CatchAll),
-            ("sales@example.com", Delivery::Mailbox),
-            ("postmaster@example.com", Delivery::Mailbox),
-            ("nobody@other.example", Delivery::NoSuchMailbox),
+            ("nobody@example.com", "catch-all"),
+            ("sales@example.com", "mailbox"),
+            ("postmaster@example.com", "mailbox"),
+            ("nobody@other.example", "no such mailbox"),
         ] {
             assert_eq!(
-                delivery(db, HOST, address).await.unwrap(),
+                kind(delivery(db, HOST, address).await.unwrap()),
                 expected,
                 "{address}"
             );
@@ -878,8 +899,8 @@ mod tests {
         contact.remove(db).await.unwrap();
         assert_eq!(find().await.catch_all_mailbox_id, None);
         assert_eq!(
-            delivery(db, HOST, "nobody@example.com").await.unwrap(),
-            Delivery::NoSuchMailbox
+            kind(delivery(db, HOST, "nobody@example.com").await.unwrap()),
+            "no such mailbox"
         );
 
         find()
@@ -890,8 +911,8 @@ mod tests {
             .unwrap();
         find().await.set_catch_all(db, None).await.unwrap().unwrap();
         assert_eq!(
-            delivery(db, HOST, "nobody@example.com").await.unwrap(),
-            Delivery::NoSuchMailbox,
+            kind(delivery(db, HOST, "nobody@example.com").await.unwrap()),
+            "no such mailbox",
             "turned off"
         );
     }
@@ -986,8 +1007,8 @@ mod tests {
         EmailDomain::remove_all(db, 1).await.unwrap();
         assert!(Mail::of(db, 1).await.unwrap().mailboxes.is_empty());
         assert_eq!(
-            delivery(db, HOST, "sales@example.com").await.unwrap(),
-            Delivery::OtherDomain
+            kind(delivery(db, HOST, "sales@example.com").await.unwrap()),
+            "other domain"
         );
         assert!(
             MailboxMember::filter_by_id(ana.id)
@@ -1046,6 +1067,30 @@ mod tests {
         let again = Mailbox::ensure(db, &domain, "ana.silva").await.unwrap().unwrap();
         assert_eq!(again.id, made.id, "the mailbox there already");
         assert!(Mailbox::ensure(db, &domain, "ana silva").await.unwrap().is_err());
+    }
+
+    #[tokio::test]
+    async fn a_delivery_names_the_inbox_it_goes_to() {
+        let test = TestDb::new().await;
+        let db = &test.db;
+        let domain = EmailDomain::add(db, 1, "example.com").await.unwrap().unwrap();
+        let contact = Mailbox::add(db, 1, domain.id, "contact").await.unwrap().unwrap();
+        let catch_all = EmailDomain::find_of(db, 1, domain.id).await.unwrap().unwrap();
+        catch_all.set_catch_all(db, Some(&contact)).await.unwrap().unwrap();
+        for (address, expected) in [
+            ("Contact@example.com", Delivery::Mailbox("contact@example.com".to_owned())),
+            ("nobody@example.com", Delivery::CatchAll("contact@example.com".to_owned())),
+            // A domain's postmaster is the mail server's, unless a mailbox has it.
+            ("postmaster@example.com", Delivery::Mailbox(format!("postmaster@{HOST}"))),
+            ("abuse@mail.example.org", Delivery::Server(format!("abuse@{HOST}"))),
+        ] {
+            assert_eq!(delivery(db, HOST, address).await.unwrap(), expected, "{address}");
+        }
+        Mailbox::add(db, 1, domain.id, "postmaster").await.unwrap().unwrap();
+        assert_eq!(
+            delivery(db, HOST, "postmaster@example.com").await.unwrap(),
+            Delivery::Mailbox("postmaster@example.com".to_owned())
+        );
     }
 
     #[test]

@@ -39,6 +39,7 @@ use crate::components::select::select;
 use crate::components::switch::switch;
 use crate::db::db;
 use crate::features::email::{EmailDomain, MAX_LOCAL_PART, Mailbox, address_at};
+use crate::features::inbox::{self, MailboxAccess};
 use crate::features::mail_server::MailServer;
 use crate::features::organization::Organization;
 use crate::features::permission::{Access, Area, Grants, Membership};
@@ -127,6 +128,11 @@ async fn users_view(cx: &Cx, shown: Option<&Shown>) -> Result<impl View> {
             .await?;
         has_mailbox.push(found.is_some());
     }
+    // Who reads an inbox at all, theirs or one they were given.
+    let mut reads_inbox = Vec::new();
+    for user in &users {
+        reads_inbox.push(!inbox::inboxes_of(&db(cx), user).await?.is_empty());
+    }
     // What each member may do in each organization, every organization listed.
     let organizations = Organization::every(&db(cx)).await?;
     let mut permissions = Vec::new();
@@ -148,6 +154,37 @@ async fn users_view(cx: &Cx, shown: Option<&Shown>) -> Result<impl View> {
         .iter()
         .map(|user| signal(&cx.keyed(("permissions", user.id)), || false))
         .collect();
+    // Every domain with its mailboxes, and each user's grants to them.
+    let mut mail = Vec::new();
+    for domain in EmailDomain::all_in(&db(cx)).await? {
+        let organization = organizations
+            .iter()
+            .find(|organization| organization.id == domain.organization_id)
+            .map(|organization| organization.name.clone())
+            .unwrap_or_default();
+        let mut mailboxes: Vec<(u64, String)> = Mailbox::filter_by_domain_id(domain.id)
+            .exec(&mut db(cx))
+            .await?
+            .into_iter()
+            .map(|mailbox| (mailbox.id, mailbox.address))
+            .collect();
+        mailboxes.sort_by(|a, b| a.1.cmp(&b.1));
+        mail.push(MailDomain {
+            id: domain.id,
+            name: domain.name,
+            organization,
+            mailboxes,
+        });
+    }
+    let mut mail_grants = Vec::new();
+    for user in &users {
+        let grants: Vec<MailGrant> = inbox::grants_of(&db(cx), user.id)
+            .await?
+            .into_iter()
+            .map(|grant| (grant.domain_id, grant.mailbox_id, grant.access))
+            .collect();
+        mail_grants.push(grants);
+    }
     // A user turned down opens the dialog again, to be fixed.
     let adding = signal(cx, || refused.is_some());
     let open_adding = adding.clone();
@@ -185,7 +222,7 @@ async fn users_view(cx: &Cx, shown: Option<&Shown>) -> Result<impl View> {
                         user_row(
                             user: user,
                             you: user.id == signed_in.user.id,
-                            has_mailbox: has_mailbox[index],
+                            reads_inbox: reads_inbox[index],
                             permissions: &permissions[index],
                             editing_permissions: &editing_permissions[index],
                             resetting: &resetting[index],
@@ -198,13 +235,15 @@ async fn users_view(cx: &Cx, shown: Option<&Shown>) -> Result<impl View> {
         add_dialog(open: &adding, refused: refused, domains: &domains)
         #[key(user.id)]
         for (index, user) in users.iter().enumerate() {
+            permissions_dialog(
+                open: &editing_permissions[index],
+                user: user,
+                has_mailbox: has_mailbox[index],
+                organizations: &permissions[index],
+                mail: &mail,
+                mail_grants: &mail_grants[index]
+            )
             if user.role != Role::SuperAdmin {
-                permissions_dialog(
-                    open: &editing_permissions[index],
-                    user: user,
-                    has_mailbox: has_mailbox[index],
-                    organizations: &permissions[index]
-                )
                 reset_dialog(open: &resetting[index], user: user)
                 delete_dialog(open: &deleting[index], user: user)
             }
@@ -321,17 +360,42 @@ async fn reset(cx: &Cx, Form(form): Form<UserForm>) -> Result<SeeOther> {
     Ok(see_other(format!("{}?shown={id}", href!(page).resolve(cx))))
 }
 
-/// Sets what a member may do: whether they read their inbox, from `inbox` once
-/// `inbox_shown` says the switch was there, and their access to each area of each
-/// organization, from `<organization ID>.<area>`, such as `3.projects`, which names one
-/// of the area's levels. An organization or an area the form leaves out gets nothing.
+/// Sets what a user may do: whether they read their inbox, from `inbox` once
+/// `inbox_shown` says the switch was there; the mailboxes they read, from
+/// `domain.<ID>`, which names a level for every mailbox of the domain, and
+/// `mailbox.<ID>`, a level for one, or `default` for its domain's to count; and, for a
+/// member, their access to each area of each organization, from
+/// `<organization ID>.<area>`, such as `3.projects`. An organization or an area the
+/// form leaves out gets nothing; the super admin may do everything in each.
 #[route(POST "./permissions")]
 async fn set_permissions(cx: &Cx, Form(form): Form<HashMap<String, String>>) -> Result<SeeOther> {
     require_server_owner(cx).await?;
     let id = form.get("id").and_then(|id| id.parse().ok()).ok_or_not_found()?;
-    let mut user = find_member(cx, id).await?;
+    let mut user = User::find(cx, id).await?.ok_or_not_found()?;
     if form.contains_key("inbox_shown") {
         user.set_inbox(cx, form.get("inbox").is_some_and(|on| on == "on")).await?;
+    }
+    for domain in EmailDomain::all_in(&db(cx)).await? {
+        if let Some(access) = form
+            .get(&format!("domain.{}", domain.id))
+            .and_then(|level| MailboxAccess::from_key(level))
+        {
+            inbox::give_domain(&db(cx), user.id, &domain, access).await?;
+        }
+        for mailbox in Mailbox::filter_by_domain_id(domain.id).exec(&mut db(cx)).await? {
+            match form.get(&format!("mailbox.{}", mailbox.id)).map(String::as_str) {
+                Some("default") => inbox::give_mailbox(&db(cx), user.id, &mailbox, None).await?,
+                Some(level) => {
+                    if let Some(access) = MailboxAccess::from_key(level) {
+                        inbox::give_mailbox(&db(cx), user.id, &mailbox, Some(access)).await?;
+                    }
+                }
+                None => {}
+            }
+        }
+    }
+    if user.is_super_admin() {
+        return Ok(see_other(href!(page).resolve(cx)));
     }
     for organization in Organization::every(&db(cx)).await? {
         let mut grants = Grants::NONE;
@@ -414,7 +478,7 @@ async fn temporary_password(cx: &Cx, password: &TemporaryPassword) -> Result<imp
 async fn user_row(
     user: &User,
     you: bool,
-    has_mailbox: bool,
+    reads_inbox: bool,
     permissions: &[(u64, String, Grants)],
     editing_permissions: &Signal<bool>,
     resetting: &Signal<bool>,
@@ -432,7 +496,7 @@ async fn user_row(
     let open_permissions = editing_permissions.clone();
     // What a member reaches, in short: their inbox and the organizations they are in.
     let mut reaches: Vec<String> = Vec::new();
-    if has_mailbox && user.reads_inbox() {
+    if reads_inbox {
         reaches.push("Inbox".to_owned());
     }
     reaches.extend(
@@ -471,6 +535,19 @@ async fn user_row(
                     <span class="text-muted-foreground">"Added " created_at(seconds: added)</span>
                 }
             </div>
+            if is_super_admin {
+                button(
+                    variant: ButtonVariant::Outline,
+                    size: ButtonSize::Sm,
+                    attrs: attributes! {
+                        type="button"
+                        aria-label="The mailboxes you read"
+                        @click=$(|_e: Event| open_permissions.set(true))
+                    },
+                    icon(data: iconify_icon!("lucide:mail"))
+                    "Mailboxes"
+                )
+            }
             if !is_super_admin {
                 <div class="flex items-center gap-1">
                     button(
@@ -737,6 +814,23 @@ async fn add_dialog(
     })
 }
 
+/// A domain in the permissions dialog: its ID and name, its organization's name, and its
+/// mailboxes' IDs and addresses.
+struct MailDomain {
+    id: u64,
+    name: String,
+    organization: String,
+    mailboxes: Vec<(u64, String)>,
+}
+
+/// A domain as the permissions dialog shows it: its ID, name and organization's name, the
+/// level for all its mailboxes, and each mailbox's ID, address and level of its own.
+type MailSection = (u64, String, String, MailboxAccess, Vec<(u64, String, Option<MailboxAccess>)>);
+
+/// A grant as the permissions dialog shows it: the domain, the mailbox, or `None` for
+/// every mailbox of the domain, and the level.
+type MailGrant = (u64, Option<u64>, MailboxAccess);
+
 /// One area in the permissions dialog: the name its select sends, the area's name, its
 /// levels, and the one given now.
 type AreaField = (String, &'static str, &'static [(Access, &'static str)], Access);
@@ -750,9 +844,48 @@ async fn permissions_dialog(
     user: &User,
     has_mailbox: bool,
     organizations: &[(u64, String, Grants)],
+    mail: &[MailDomain],
+    mail_grants: &[MailGrant],
 ) -> Result<impl View> {
     let open = open.clone();
     let title_id = element_id(cx);
+    let is_super_admin = user.is_super_admin();
+    let organizations = if is_super_admin { &[][..] } else { organizations };
+    // Each domain with its level for all its mailboxes, and each of its mailboxes but
+    // theirs with its own level, `None` when the domain's counts.
+    let mail_sections: Vec<MailSection> = mail
+        .iter()
+        .map(|domain| {
+            let all = mail_grants
+                .iter()
+                .find(|(domain_id, mailbox, _)| *domain_id == domain.id && mailbox.is_none())
+                .map_or(MailboxAccess::Nothing, |(_, _, access)| *access);
+            let mailboxes = domain
+                .mailboxes
+                .iter()
+                .filter(|(_, address)| *address != user.email)
+                .map(|(id, address)| {
+                    let own = mail_grants
+                        .iter()
+                        .find(|(_, mailbox, _)| *mailbox == Some(*id))
+                        .map(|(_, _, access)| *access);
+                    (*id, address.clone(), own)
+                })
+                .collect();
+            (domain.id, domain.name.clone(), domain.organization.clone(), all, mailboxes)
+        })
+        .collect();
+    let (title, description) = if is_super_admin {
+        (
+            "The mailboxes you read".to_owned(),
+            "You read the mail server's postmaster and abuse, and your own mailbox, always. Give yourself any other here: the organizations' mailboxes are not read by anyone they are not given to.",
+        )
+    } else {
+        (
+            format!("Permissions of {} {}", user.first_name, user.last_name),
+            "What they may do in each organization, and the mailboxes they read. Each level allows what the ones before it do. The pages about the whole server stay yours.",
+        )
+    };
     // Each organization with each area's field name, choices and current level.
     let sections: Vec<(u64, String, Vec<AreaField>)> = organizations
         .iter()
@@ -772,10 +905,8 @@ async fn permissions_dialog(
             dialog_content(
                 attrs: attributes! { class="[&]:max-w-2xl" },
                 dialog_header(
-                    dialog_title(attrs: attributes! { id=(&title_id) }, "Permissions of " (&user.first_name) " " (&user.last_name))
-                    dialog_description(
-                        "What they may do in each organization. Each level allows what the ones before it do. The pages about the whole server stay yours."
-                    )
+                    dialog_title(attrs: attributes! { id=(&title_id) }, (&title))
+                    dialog_description((description))
                 )
                 <form method="post" action=(href!(set_permissions)) class="flex flex-col gap-5">
                     <input type="hidden" name="id" value=(user.id.to_string())>
@@ -809,8 +940,46 @@ async fn permissions_dialog(
                                 }
                             </fieldset>
                         }
-                        if sections.is_empty() {
+                        if sections.is_empty() && !is_super_admin {
                             <p class="text-sm text-muted-foreground">"There is no organization yet."</p>
+                        }
+                        if !mail_sections.is_empty() {
+                            <h3 class="pt-1 text-sm font-semibold">"Mailboxes"</h3>
+                        }
+                        #[key(*domain_id)]
+                        for (domain_id, domain_name, organization, all, mailboxes) in &mail_sections {
+                            <fieldset class="flex flex-col gap-2 rounded-lg border border-border p-3">
+                                <legend class="px-1 text-sm">
+                                    <span class="font-mono font-semibold">(domain_name)</span>
+                                    if !organization.is_empty() {
+                                        <span class="text-muted-foreground">" · " (organization)</span>
+                                    }
+                                </legend>
+                                <label class="grid grid-cols-1 items-center gap-1 sm:grid-cols-[14rem_minmax(0,1fr)] sm:gap-3">
+                                    <span class="text-sm font-medium">"All mailboxes"</span>
+                                    select(
+                                        attrs: attributes! { name=(format!("domain.{domain_id}")) aria-label=(format!("All mailboxes of {domain_name}")) },
+                                        #[key(level.key())]
+                                        for level in MailboxAccess::ALL {
+                                            <option value=(level.key()) selected=((level == *all).then_some(""))>(level.label())</option>
+                                        }
+                                    )
+                                </label>
+                                #[key(*mailbox_id)]
+                                for (mailbox_id, address, own) in mailboxes {
+                                    <label class="grid grid-cols-1 items-center gap-1 sm:grid-cols-[14rem_minmax(0,1fr)] sm:gap-3">
+                                        <span class="font-mono text-xs break-all">(address)</span>
+                                        select(
+                                            attrs: attributes! { name=(format!("mailbox.{mailbox_id}")) aria-label=(address) },
+                                            <option value="default" selected=(own.is_none().then_some(""))>"As all mailboxes"</option>
+                                            #[key(level.key())]
+                                            for level in MailboxAccess::ALL {
+                                                <option value=(level.key()) selected=((Some(level) == *own).then_some(""))>(level.label())</option>
+                                            }
+                                        )
+                                    </label>
+                                }
+                            </fieldset>
                         }
                     </div>
                     dialog_footer(

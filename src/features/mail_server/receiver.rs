@@ -309,7 +309,7 @@ impl smtp::Server for Session {
 
     async fn recipient(&self, address: &str) -> Recipient {
         match email::delivery(&self.shared.db, &self.host, address).await {
-            Ok(Delivery::Mailbox | Delivery::Server | Delivery::CatchAll) => Recipient::Here,
+            Ok(Delivery::Mailbox(_) | Delivery::Server(_) | Delivery::CatchAll(_)) => Recipient::Here,
             Ok(Delivery::NoSuchMailbox) => Recipient::NoSuchAddress,
             Ok(Delivery::OtherDomain) => Recipient::NotHere,
             Err(error) => {
@@ -330,6 +330,16 @@ impl smtp::Server for Session {
         let mut message =
             trace(&envelope, &self.host, received_at, authentication.as_ref()).into_bytes();
         message.extend_from_slice(&envelope.data);
+        // The inbox of each recipient, as when it was taken, each once.
+        let mut delivered_to: Vec<String> = Vec::new();
+        for address in &envelope.to {
+            if let Ok(Delivery::Mailbox(inbox) | Delivery::Server(inbox) | Delivery::CatchAll(inbox)) =
+                email::delivery(&self.shared.db, &self.host, address).await
+                && !delivered_to.contains(&inbox)
+            {
+                delivered_to.push(inbox);
+            }
+        }
         let email = Email {
             received_at,
             peer: envelope.peer.to_string(),
@@ -337,6 +347,7 @@ impl smtp::Server for Session {
             mail_from: envelope.from,
             rcpt_to: envelope.to,
             message,
+            delivered_to,
         };
         match self.shared.store.keep(email).await {
             Ok(_) => true,
@@ -726,6 +737,7 @@ mod tests {
                 helo: "mail-sor-f41.google.com".to_owned(),
                 mail_from: "ana@example.com".to_owned(),
                 rcpt_to: vec!["oi@test.example.com".to_owned()],
+                delivered_to: Vec::new(),
                 message: concat!(
                     "Return-Path: <ana@example.com>\r\n",
                     "From: =?UTF-8?Q?Ana_Concei=C3=A7=C3=A3o?= <ana@example.com>\r\n",

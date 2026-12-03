@@ -31,6 +31,7 @@ use crate::components::input::input;
 use crate::components::select::select;
 use crate::db::db;
 use crate::features::email::{self, EmailDomain, MAX_ADDRESS, MAX_LOCAL_PART, Mail, Mailbox, MailboxMember};
+use crate::features::inbox;
 use crate::features::mail_server::dkim::DkimKey;
 use crate::features::mail_server::receiver::Receiver;
 use crate::features::mail_server::records;
@@ -97,6 +98,16 @@ pub async fn page(cx: &Cx) -> Result<impl View> {
         1 => format!("Its mailbox goes with it, and {rest}"),
         count => format!("Its {count} mailboxes go with it, and {rest}"),
     };
+    // Who reads each mailbox in the panel, as given on the Users page.
+    let mut readers = Vec::new();
+    for (mailbox, _) in &mailboxes {
+        let names: Vec<String> = inbox::readers_of(&db(cx), mailbox)
+            .await?
+            .into_iter()
+            .map(|(user, access)| format!("{} {} ({})", user.first_name, user.last_name, access.label().to_lowercase()))
+            .collect();
+        readers.push(if names.is_empty() { "Nobody yet".to_owned() } else { names.join(", ") });
+    }
     // Keyed by mailbox, so each one gets a dialog of its own.
     let removing_mailboxes: Vec<Signal<bool>> = mailboxes
         .iter()
@@ -231,7 +242,8 @@ pub async fn page(cx: &Cx) -> Result<impl View> {
                                 remove_member_url: &remove_member_url,
                                 removing: &removing_mailboxes[index],
                                 manages: manages,
-                                operates: operates
+                                operates: operates,
+                                readers: &readers[index]
                             )
                         }
                     </ul>
@@ -263,7 +275,7 @@ pub async fn page(cx: &Cx) -> Result<impl View> {
             }
             settings_card(
                 title: "Received",
-                text: "What came in for the domain, the newest first, with whether each sender passed SPF, DKIM and DMARC.",
+                text: "What came in for the domain, the newest first, with whether each sender passed SPF, DKIM and DMARC. What each one says shows only in the Inbox of whoever reads its mailbox.",
                 received_list(
                     messages: &received,
                     error: &received_error,
@@ -272,7 +284,7 @@ pub async fn page(cx: &Cx) -> Result<impl View> {
             )
             settings_card(
                 title: "Sent",
-                text: "What the domain's mailboxes sent, the newest first, with what each receiving server said. Reload the page to follow one. When a server says to try later, or cannot be reached, oxploy tries again for up to 5 days.",
+                text: "What the domain's mailboxes sent, the newest first, with what each receiving server said, but not what it said. Reload the page to follow one. When a server says to try later, or cannot be reached, oxploy tries again for up to 5 days.",
                 sent_list(messages: &sent, error: &sent_error, empty: "Nothing yet. Send a test email above.")
             )
         </div>
@@ -436,6 +448,7 @@ async fn mailbox_row(
     removing: &Signal<bool>,
     manages: bool,
     operates: bool,
+    readers: &str,
 ) -> Result<impl View> {
     let removing = removing.clone();
     let mailbox_id = mailbox.id.to_string();
@@ -460,6 +473,10 @@ async fn mailbox_row(
                     )
                 }
             </div>
+            <p class="flex flex-wrap items-center gap-2 text-sm">
+                <span class="text-xs font-medium text-muted-foreground">"Read here by"</span>
+                <span class="text-xs">(readers)</span>
+            </p>
             mailbox_members(
                 address: &mailbox.address,
                 name: "mailbox_id",

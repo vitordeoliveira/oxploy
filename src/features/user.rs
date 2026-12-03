@@ -18,7 +18,7 @@ use toasty::Db;
 use tokio::sync::Mutex;
 use topcoat::{Result, context::Cx};
 
-use super::email::Mailbox;
+use super::inbox;
 use super::permission::Membership;
 use super::project::now;
 use super::session::UserSession;
@@ -280,18 +280,6 @@ impl User {
         self.inbox != Some(false)
     }
 
-    /// The mailbox at their email, whose email they read in the panel, or `None` when
-    /// this server has none or they do not read it.
-    pub async fn inbox(&self, db: &Db) -> toasty::Result<Option<Mailbox>> {
-        if !self.reads_inbox() {
-            return Ok(None);
-        }
-        Mailbox::filter_by_address(&self.email)
-            .first()
-            .exec(&mut db.clone())
-            .await
-    }
-
     /// Lets them read their inbox in the panel, or keeps them out of it.
     pub async fn set_inbox(&mut self, cx: &Cx, on: bool) -> Result<()> {
         self.update().inbox(Some(on)).exec(&mut db(cx)).await?;
@@ -338,6 +326,7 @@ impl User {
         let mut db = db(cx);
         UserSession::end_all_of(&mut db, self.id).await?;
         Membership::remove_all_of_user(&db, self.id).await?;
+        inbox::forget_user(&db, self.id).await?;
         User::filter_by_id(self.id).delete().exec(&mut db).await?;
         Ok(true)
     }
@@ -462,18 +451,26 @@ mod tests {
         let db = &test.db;
         let (mut ana, _) = User::add(&cx, &member("Ana", "Silva", "ana@example.com")).await.unwrap().unwrap();
         assert!(ana.reads_inbox());
-        assert!(ana.inbox(db).await.unwrap().is_none(), "no mailbox at ana@example.com yet");
+        let addresses = async |user: &User| {
+            inbox::inboxes_of(db, user)
+                .await
+                .unwrap()
+                .into_iter()
+                .map(|inbox| inbox.address)
+                .collect::<Vec<_>>()
+        };
+        assert!(addresses(&ana).await.is_empty(), "no mailbox at ana@example.com yet");
 
         let domain = crate::features::email::EmailDomain::add(db, 1, "example.com")
             .await
             .unwrap()
             .unwrap();
-        Mailbox::add(db, 1, domain.id, "ana").await.unwrap().unwrap();
-        assert_eq!(ana.inbox(db).await.unwrap().unwrap().address, "ana@example.com");
+        crate::features::email::Mailbox::add(db, 1, domain.id, "ana").await.unwrap().unwrap();
+        assert_eq!(addresses(&ana).await, ["ana@example.com"]);
 
         ana.set_inbox(&cx, false).await.unwrap();
         let ana = User::find(&cx, ana.id).await.unwrap().unwrap();
-        assert!(!ana.reads_inbox() && ana.inbox(db).await.unwrap().is_none());
+        assert!(!ana.reads_inbox() && addresses(&ana).await.is_empty());
 
         let bia = NewMember {
             inbox: false,
