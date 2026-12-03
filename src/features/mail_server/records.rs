@@ -18,8 +18,8 @@
 use std::collections::HashMap;
 use std::hash::Hash;
 use std::net::{IpAddr, Ipv4Addr};
-use std::sync::Arc;
-use std::time::Instant;
+use std::sync::{Arc, LazyLock, Mutex};
+use std::time::{Duration, Instant};
 
 use hickory_resolver::proto::rr::{Name, RData, RecordType};
 use mail_auth::dns::TxtRecordParser;
@@ -140,6 +140,32 @@ pub async fn dkim(key: &DkimKey) -> Dkim {
         Dkim::Other
     }
 }
+
+/// What the DKIM record of `key`'s domain held when it was last looked up, looking it up
+/// again once that is older than a few minutes for one that held the key, and than a few
+/// seconds for one that did not, so that a record just published shows soon. For the
+/// pages that show whether a mailbox may send; sending itself looks it up each time.
+pub async fn dkim_recent(key: &DkimKey) -> Dkim {
+    static SEEN: LazyLock<Mutex<HashMap<String, (Instant, Dkim)>>> = LazyLock::new(Mutex::default);
+    let id = format!("{} {}", key.name(), key.public_key);
+    let fresh = |(at, dkim): &(Instant, Dkim)| {
+        let lasts = if *dkim == Dkim::Matches { MATCHES_FOR } else { OTHERWISE_FOR };
+        at.elapsed() < lasts
+    };
+    let seen = SEEN.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).get(&id).cloned();
+    if let Some(seen) = seen.filter(fresh) {
+        return seen.1;
+    }
+    let dkim = dkim(key).await;
+    SEEN.lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .insert(id, (Instant::now(), dkim.clone()));
+    dkim
+}
+
+/// How long [`dkim_recent`] trusts a record that held the key, and one that did not.
+const MATCHES_FOR: Duration = Duration::from_secs(300);
+const OTHERWISE_FOR: Duration = Duration::from_secs(15);
 
 /// Looks up the DMARC record of `domain`.
 pub async fn dmarc(domain: &str) -> Dmarc {

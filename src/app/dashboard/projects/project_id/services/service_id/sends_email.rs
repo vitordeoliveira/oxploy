@@ -16,6 +16,7 @@ use topcoat::{
 
 use super::super::super::ProjectId;
 use super::{ServiceId, ServiceTab, current_service, settings_card};
+use crate::app::dashboard::mail_server::{Check, check_line};
 use crate::app::dashboard::{allows, require_access};
 use crate::components::button::{ButtonSize, ButtonVariant, button};
 use crate::components::copy_text::copy_text;
@@ -28,6 +29,8 @@ use crate::features::app_email::{AppEmail, DEFAULT_PER_HOUR, MAX_PER_HOUR};
 use crate::features::email::Mail;
 use crate::features::environment::{EMAIL_FROM_VARIABLE, EMAIL_TOKEN_VARIABLE, EMAIL_URL_VARIABLE};
 use crate::features::mail_server::MailServer;
+use crate::features::mail_server::dkim::DkimKey;
+use crate::features::mail_server::records::{self, Dkim};
 use crate::features::permission::{Access, Area};
 use crate::features::project::Project;
 use crate::features::service::Service;
@@ -57,6 +60,24 @@ pub async fn email_card(cx: &Cx, project: &Project, service: &Service) -> Result
         .and_then(|sending| mailboxes.iter().find(|(id, _)| *id == sending.mailbox_id))
         .map(|(_, address)| address.clone());
     let chosen = sending.as_ref().map(|sending| sending.mailbox_id);
+    // An app sends nothing until its mailbox's domain publishes its DKIM key.
+    let waiting = match &from {
+        Some(from) => {
+            let domain = from.rsplit_once('@').map_or("", |(_, domain)| domain);
+            let key = DkimKey::of(&db(cx), domain).await?;
+            match records::dkim_recent(&key).await {
+                Dkim::Matches => None,
+                Dkim::Unknown => Some(Check::Bad(format!(
+                    "The DNS did not say whether {domain} publishes its DKIM key. Reload the page to look again."
+                ))),
+                Dkim::Missing | Dkim::Other => Some(Check::Bad(format!(
+                    "{domain} does not publish its DKIM key yet, so the app gets 503 until it does: add the TXT record {} that the domain's page under Email shows.",
+                    key.name()
+                ))),
+            }
+        }
+        None => None,
+    };
     let per_hour = sending.as_ref().map_or(DEFAULT_PER_HOUR, |sending| sending.per_hour);
     let save_url = href!(save_email, ProjectId(project.id), ServiceId(service.id)).resolve(cx);
     let renew_url = href!(renew_email_token, ProjectId(project.id), ServiceId(service.id)).resolve(cx);
@@ -117,6 +138,9 @@ pub async fn email_card(cx: &Cx, project: &Project, service: &Service) -> Result
                         </div>
                     }
                 </form>
+            }
+            if let Some(waiting) = &waiting {
+                check_line(check: waiting)
             }
             if let Some(from) = &from {
                 <div class="flex flex-col gap-2 rounded-lg border border-border p-4 text-sm">

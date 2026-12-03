@@ -18,6 +18,7 @@ use topcoat::{
     view::{View, attributes, component, element_id, view},
 };
 
+use super::mail_server::{Check, check_line};
 use super::projects::created_at;
 use super::{once, require_panel};
 use crate::components::button::{ButtonSize, ButtonVariant, button, button_variants};
@@ -27,6 +28,8 @@ use crate::components::textarea::textarea;
 use crate::db::db;
 use crate::features::inbox::{self, MAX_TEXT, MailboxAccess, Written, inboxes_of};
 use crate::features::mail_server::compose;
+use crate::features::mail_server::dkim::DkimKey;
+use crate::features::mail_server::records::{self, Dkim};
 use crate::features::mail_server::receiver::{INBOX, Received, Receiver};
 use crate::features::mail_server::sender::{OutgoingState, Sender, Sent};
 use crate::features::time_zone;
@@ -77,12 +80,34 @@ pub async fn page(cx: &Cx) -> Result<impl View> {
     };
     let inbox = inboxes.get(open).ok_or_not_found()?.clone();
     let sends = inbox.access >= MailboxAccess::Send;
+    // Nothing leaves a mailbox until its domain publishes its DKIM key, so writing waits
+    // for that, and says why.
+    let domain = inbox.address.rsplit_once('@').map_or("", |(_, domain)| domain).to_owned();
+    let blocked = if sends {
+        let key = DkimKey::of(&db(cx), &domain).await?;
+        let page = if inbox.mailbox_id.is_some() { "the domain's page under Email" } else { "the Mail server page" };
+        match records::dkim_recent(&key).await {
+            Dkim::Matches => None,
+            Dkim::Unknown => Some(format!(
+                "Writing waits: the DNS did not say whether {domain} publishes its DKIM key, which it needs to send. Reload the page to look again."
+            )),
+            Dkim::Missing | Dkim::Other => Some(format!(
+                "Writing waits until {domain} publishes its DKIM key: add the TXT record {} that {page} shows, then reload the page.",
+                key.name()
+            )),
+        }
+    } else {
+        None
+    };
+    let writes = sends && blocked.is_none();
+    let waiting = blocked.map(Check::Bad);
     let sent_folder = param(|query| &query.folder).as_deref() == Some("sent");
     let here = href!(page).resolve(cx);
     let inbox_url = format!("{here}?mailbox={}", inbox.key());
 
     // The form, when asked for or when a message came back unsent.
     let unsent = param(|query| &query.shown).and_then(|id| once::take::<Unsent>(signed_in.user.id, &id));
+    // A message that came back keeps its form, to keep what was written.
     let writing = if !sends {
         None
     } else if let Some(unsent) = unsent {
@@ -95,7 +120,7 @@ pub async fn page(cx: &Cx) -> Result<impl View> {
             problem: Some(unsent.problem),
         })
     } else {
-        match param(|query| &query.write).as_deref() {
+        match param(|query| &query.write).as_deref().filter(|_| writes) {
             Some("new") => Some(Prefill::default()),
             Some(id) => {
                 let id: u64 = id.parse().ok().ok_or_not_found()?;
@@ -189,14 +214,24 @@ pub async fn page(cx: &Cx) -> Result<impl View> {
                                 <a href=(&received_url) class=(tab(!sent_folder)) aria-current=((!sent_folder).then_some("page"))>"Received"</a>
                                 <a href=(&sent_url) class=(tab(sent_folder)) aria-current=(sent_folder.then_some("page"))>"Sent"</a>
                             </nav>
-                            if sends && writing.is_none() {
+                            if writes && writing.is_none() {
                                 <a href=(&new_url) class=(button_variants(ButtonVariant::Primary, ButtonSize::Sm))>
                                     icon(data: iconify_icon!("lucide:pencil"))
                                     "New message"
                                 </a>
+                            } else if sends && writing.is_none() {
+                                button(
+                                    size: ButtonSize::Sm,
+                                    attrs: attributes! { type="button" disabled="" title="It sends once its domain publishes its DKIM key" },
+                                    icon(data: iconify_icon!("lucide:pencil"))
+                                    "New message"
+                                )
                             }
                         </div>
                     </div>
+                    if let Some(waiting) = &waiting {
+                        check_line(check: waiting)
+                    }
                     if let Some(prefill) = &writing {
                         <form method="post" action=(href!(send)) class="flex flex-col gap-3 rounded-xl border border-border bg-card p-4">
                             <input type="hidden" name="mailbox" value=(inbox.key())>
@@ -230,7 +265,7 @@ pub async fn page(cx: &Cx) -> Result<impl View> {
                             }
                             <div class="flex items-center justify-end gap-2">
                                 <a href=(&inbox_url) class=(button_variants(ButtonVariant::Ghost, ButtonSize::Md))>"Cancel"</a>
-                                button(attrs: attributes! { type="submit" }, icon(data: iconify_icon!("lucide:send")) "Send")
+                                button(attrs: attributes! { type="submit" disabled=((!writes).then_some("")) }, icon(data: iconify_icon!("lucide:send")) "Send")
                             </div>
                         </form>
                     }
@@ -263,7 +298,8 @@ pub async fn page(cx: &Cx) -> Result<impl View> {
                             for message in &messages {
                                 inbox_message(
                                     message: message,
-                                    reply_url: if sends { format!("{inbox_url}&write={}", message.id) } else { String::new() }
+                                    reply_url: if writes { format!("{inbox_url}&write={}", message.id) } else { String::new() },
+                                    waits: sends && !writes
                                 )
                             }
                         </ul>
@@ -406,9 +442,10 @@ async fn sent_message(group: &SentGroup) -> Result<impl View> {
 }
 
 /// A message, which opens to who sent it, when, and its text, with the message as it
-/// arrived under that, and the link that answers it when `reply_url` is one.
+/// arrived under that, and the link that answers it when `reply_url` is one, shown but
+/// off while the mailbox `waits` to send.
 #[component]
-async fn inbox_message(message: &Received, reply_url: String) -> Result<impl View> {
+async fn inbox_message(message: &Received, reply_url: String, waits: bool) -> Result<impl View> {
     let subject = message
         .subject
         .as_deref()
@@ -454,6 +491,14 @@ async fn inbox_message(message: &Received, reply_url: String) -> Result<impl Vie
                                 icon(data: iconify_icon!("lucide:reply"))
                                 "Reply"
                             </a>
+                        } else if waits {
+                            button(
+                                variant: ButtonVariant::Outline,
+                                size: ButtonSize::Sm,
+                                attrs: attributes! { type="button" disabled="" title="It sends once its domain publishes its DKIM key" },
+                                icon(data: iconify_icon!("lucide:reply"))
+                                "Reply"
+                            )
                         }
                     </div>
                     <pre class="max-h-[32rem] overflow-y-auto rounded-md bg-muted/40 px-3 py-2 font-sans text-sm whitespace-pre-wrap break-words">(&message.text)</pre>
