@@ -84,10 +84,14 @@ readable by its user alone, and renews it when a third of its life is left.
 The DKIM keys that sign the email it sends, one for each domain and one for the mail
 server's hostname, oxploy makes itself and keeps in its database. Only their public halves
 leave the server, in the TXT records the panel shows.
-A service without a domain the first time it goes live gets one at the server's public
+A service without a domain the first time it deploys gets one at the server's public
 IPv4 address through [sslip.io](https://sslip.io), such as
 `shop-api.203-0-113-7.sslip.io`, over HTTPS, so it opens without a DNS record. oxploy
-gives it only that once, so deleting it is for good. Let's Encrypt's limits for sslip.io
+gives it only that once, so deleting it is for good. The app gets the address of its
+default domain, the one its Open button opens, in `OXPLOY_PUBLIC_URL`, such as
+`https://shop.example.com/api`, and a line such as `PUBLIC_URL=${OXPLOY_PUBLIC_URL}` in
+its Environment tab passes it on under another name. A change of domain reaches the app
+when it restarts or deploys again. Let's Encrypt's limits for sslip.io
 are shared by everyone who uses it; if a certificate does not come, switch the domain to
 plain HTTP or add one of your own. The panel itself gets a domain under **Settings**,
 always over HTTPS; until then it answers only at `HOST` and `PORT`, `127.0.0.1:3000` by

@@ -17,7 +17,8 @@ use crate::components::textarea::textarea;
 use crate::features::app_files::AppFiles;
 use crate::features::databases::{self, ManagedDatabase};
 use crate::features::environment::{
-    self, MAX_LEN, MCP_TOKEN_VARIABLE, MCP_URL_VARIABLE, PORT_VARIABLE, STORAGE_VARIABLE,
+    self, MAX_LEN, MCP_TOKEN_VARIABLE, MCP_URL_VARIABLE, PORT_VARIABLE, PUBLIC_URL_VARIABLE,
+    STORAGE_VARIABLE,
 };
 use crate::db::db;
 use crate::features::docker::HOST_VARIABLE;
@@ -327,7 +328,8 @@ async fn available_card(
     let yours: Vec<Row> = resolved
         .iter()
         .filter(|(name, _)| {
-            name != MCP_TOKEN_VARIABLE && name != MCP_URL_VARIABLE && !databases.iter().any(|(set, _)| set == name)
+            ![MCP_TOKEN_VARIABLE, MCP_URL_VARIABLE, PUBLIC_URL_VARIABLE].contains(&name.as_str())
+                && !databases.iter().any(|(set, _)| set == name)
         })
         .map(|(name, value)| row(name, value, None, true))
         .collect();
@@ -360,6 +362,16 @@ async fn available_card(
             }),
             false,
         ),
+        Row {
+            name: PUBLIC_URL_VARIABLE.to_owned(),
+            value: oxploy.public_url.clone(),
+            note: Some(match oxploy.public_url {
+                Some(_) => "The address of the default domain, from the Domains tab. A change reaches the app when it restarts or deploys again.",
+                None => "The address of the default domain, from the Domains tab, once the app has one. Until then the app does not get it, and a line that uses it gets it empty.",
+            }.to_owned()),
+            secret: false,
+            copies: vec![format!("PUBLIC_URL=${{{PUBLIC_URL_VARIABLE}}}")],
+        },
     ];
     if in_docker {
         by_oxploy.insert(

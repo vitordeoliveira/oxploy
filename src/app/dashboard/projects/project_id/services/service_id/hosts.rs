@@ -67,7 +67,7 @@ pub async fn domains_tab(cx: &Cx, project: &Project, service: &Service) -> Resul
         <div class="flex flex-col gap-6">
             settings_card(
                 title: "Domains",
-                text: "The addresses that reach the app. Caddy takes their requests and passes them to it, over HTTPS with certificates it gets and renews. Open, beside the service's name, opens the default one.",
+                text: "The addresses that reach the app. Caddy takes their requests and passes them to it, over HTTPS with certificates it gets and renews. Open, beside the service's name, opens the default one, and the app gets its address in OXPLOY_PUBLIC_URL when it restarts or deploys.",
                 caddy_notice(status: &status, admin: &admin)
                 <div class="flex flex-wrap items-start justify-between gap-3">
                     <p class="flex max-w-2xl items-start gap-2 text-sm text-muted-foreground">

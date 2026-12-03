@@ -548,6 +548,12 @@ impl Deployer {
                 .map_err(saved)?
                 .ok_or("there is no free port left for apps")?,
         };
+        // Before the variables, so that the app gets its address in OXPLOY_PUBLIC_URL
+        // from its first deployment. The deployment goes on either way, so a domain that
+        // cannot be given only shows in the log.
+        if let Err(error) = self.offer_domain(service, log).await {
+            log.line(&format!("No domain was added: the database could not be updated: {error}"));
+        }
         let databases = ManagedDatabase::of_service_in(&self.db, service.id)
             .await
             .map_err(saved)?;
@@ -715,11 +721,6 @@ impl Deployer {
             .exec(&mut db)
             .await
             .map_err(saved)?;
-        // The release is live either way, so a domain that cannot be given only shows
-        // in the log.
-        if let Err(error) = self.offer_domain(&mut service, log).await {
-            log.line(&format!("No domain was added: the database could not be updated: {error}"));
-        }
         self.caddy.changed();
         prune(files, deployment.id);
         if service.runs_in_docker() {
@@ -734,9 +735,9 @@ impl Deployer {
     }
 
     /// Gives the service a domain at the server's address, if it has none the first
-    /// time it goes live with an address to give, so the app opens from the internet
+    /// time it deploys with an address to give, so the app opens from the internet
     /// without setting one up. See [`Service::domain_offered_at`].
-    async fn offer_domain(&self, service: &mut Service, log: &mut DeployLog) -> toasty::Result<()> {
+    async fn offer_domain(&self, service: &Service, log: &mut DeployLog) -> toasty::Result<()> {
         if service.domain_offered_at.is_some() {
             return Ok(());
         }
@@ -746,14 +747,17 @@ impl Deployer {
         };
         if !Domain::any_of_service(&self.db, service.id).await? {
             match Domain::add_generated(&self.db, service, address).await? {
-                Ok(domain) => log.line(&format!("Added the domain {}", domain.url())),
+                Ok(domain) => {
+                    log.line(&format!("Added the domain {}", domain.url()));
+                    self.caddy.changed();
+                }
                 Err(problem) => {
                     log.line(&format!("No domain was added: {problem}"));
                     return Ok(());
                 }
             }
         }
-        service
+        Service::filter_by_id(service.id)
             .update()
             .domain_offered_at(Some(now()))
             .exec(&mut self.db.clone())

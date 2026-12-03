@@ -119,9 +119,10 @@ pub struct Service {
     pub stopped_at: Option<i64>,
 
     /// When oxploy decided whether the app needed a domain at the server's address, in
-    /// seconds since the Unix epoch: the first time it went live while the server had
-    /// a public address. It gives one only if the service had no domain then, and only
-    /// that once, so a domain the user removes stays removed.
+    /// seconds since the Unix epoch: the first time it deployed while the server had a
+    /// public address, before the build, so that the app already gets the domain's
+    /// address. It gives one only if the service had no domain then, and only that once,
+    /// so a domain the user removes stays removed.
     pub domain_offered_at: Option<i64>,
 
     /// The domain the service's Open button opens. Without one, or once it is deleted, it
@@ -1101,6 +1102,60 @@ mod tests {
         let value = |name: &str| variables.iter().find(|(key, _)| key == name).map(|(_, value)| value.clone());
         assert_eq!(value("A").as_deref(), Some("1"));
         assert_eq!(value("TOKEN").as_deref(), Some(""));
+    }
+
+    #[tokio::test]
+    async fn an_app_gets_the_address_of_its_default_domain() {
+        use std::net::Ipv4Addr;
+
+        use crate::features::app_files::AppFiles;
+        use crate::features::domain::NewDomain;
+        use crate::features::runtime::variables_with_port;
+
+        let test = TestDb::new().await;
+        let cx = CxTestBuilder::new().app_context(test.db.clone()).build();
+        let project = Project::add(&cx, 7, &Details { name: "Shop", description: "" })
+            .await
+            .unwrap()
+            .unwrap();
+        let mut web = Service::add(&cx, &project, &Details { name: "Web", description: "" })
+            .await
+            .unwrap()
+            .unwrap();
+        web.set_environment(&cx, "PUBLIC_URL=${OXPLOY_PUBLIC_URL}").await.unwrap().unwrap();
+        let gets = async |web: &Service| {
+            let oxploy = FromOxploy::of(&test.db, web).await.unwrap();
+            let variables = variables_with_port(web, &AppFiles::of(&web.app_name), "4000", &[], &oxploy);
+            let value = |name: &str| variables.iter().find(|(key, _)| key == name).map(|(_, value)| value.clone());
+            (value("OXPLOY_PUBLIC_URL"), value("PUBLIC_URL"))
+        };
+
+        // Without a domain, the app does not get it, and a line that uses it gets it
+        // empty.
+        assert_eq!(gets(&web).await, (None, Some(String::new())));
+
+        let generated = Domain::add_generated(&test.db, &web, Ipv4Addr::new(203, 0, 113, 7))
+            .await
+            .unwrap()
+            .unwrap();
+        let generated_url = format!("https://{}.203-0-113-7.sslip.io", web.app_name);
+        assert_eq!(gets(&web).await, (Some(generated_url.clone()), Some(generated_url.clone())));
+
+        // The user's own domain comes before the generated one, as for the Open button.
+        let own = NewDomain {
+            host: "shop.example.com",
+            path: "/app",
+            strip_path: false,
+            https: true,
+            redirect_www: false,
+        };
+        Domain::add(&cx, &web, &own).await.unwrap().unwrap();
+        let own_url = "https://shop.example.com/app".to_owned();
+        assert_eq!(gets(&web).await, (Some(own_url.clone()), Some(own_url)));
+
+        // Unless the user chose another default.
+        web.set_default_domain(&cx, generated.id).await.unwrap();
+        assert_eq!(gets(&web).await, (Some(generated_url.clone()), Some(generated_url)));
     }
 
     #[tokio::test]

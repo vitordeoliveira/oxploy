@@ -29,7 +29,10 @@ use super::databases::{self, ManagedDatabase};
 use super::deployment::Deployment;
 use super::caddy::local_panel_address;
 use super::docker::{self, Container};
-use super::environment::{self, MCP_TOKEN_VARIABLE, MCP_URL_VARIABLE, PORT_VARIABLE, STORAGE_VARIABLE};
+use super::domain::Domain;
+use super::environment::{
+    self, MCP_TOKEN_VARIABLE, MCP_URL_VARIABLE, PORT_VARIABLE, PUBLIC_URL_VARIABLE, STORAGE_VARIABLE,
+};
 use super::mcp::McpToken;
 use super::project::Project;
 use super::service::Service;
@@ -609,10 +612,13 @@ impl Runtime {
 
 /// What oxploy tells an app about its organization's MCP: where this server's MCP
 /// answers, and the organization's tokens available to its apps, by variable, which the
-/// app's own variables can use.
+/// app's own variables can use. Also where the app answers from the internet.
 #[derive(Clone, Debug, Default)]
 pub struct FromOxploy {
     pub mcp_url: String,
+    /// The address of the service's default domain, the one its Open button opens, if
+    /// it has a domain.
+    pub public_url: Option<String>,
     pub tokens: Vec<(String, String)>,
     /// The project's other apps, oldest first.
     pub apps: Vec<ProjectApp>,
@@ -680,8 +686,11 @@ impl FromOxploy {
                 })
             })
             .collect();
+        let domains = Domain::of_service_in(db, service.id).await?;
+        let public_url = Domain::default_of(&domains, service.default_domain_id).map(Domain::url);
         Ok(FromOxploy {
             mcp_url: format!("http://{}/mcp", local_panel_address()),
+            public_url,
             tokens,
             apps,
         })
@@ -723,7 +732,8 @@ fn address(caller: &Service, app: &Service) -> Option<(String, u64, bool)> {
 /// The service's variables as its app and builds get them: those its databases set,
 /// then its own, with each `${NAME}` filled in from what oxploy sets for the app, its
 /// organization's MCP tokens in `oxploy`, or an earlier line, then where this server's
-/// MCP answers and the token of the app's MCP server while it serves one.
+/// MCP answers, the address of the service's default domain while it has one, and the
+/// token of the app's MCP server while it serves one.
 pub fn app_variables(
     service: &Service,
     files: &AppFiles,
@@ -756,6 +766,7 @@ pub fn variables_with_port(
         (STORAGE_VARIABLE, files.storage().display().to_string()),
         (MCP_TOKEN_VARIABLE, mcp_token.unwrap_or_default().to_owned()),
         (MCP_URL_VARIABLE, oxploy.mcp_url.clone()),
+        (PUBLIC_URL_VARIABLE, oxploy.public_url.clone().unwrap_or_default()),
     ];
     provided.extend(set_by_databases.iter().map(|(name, value)| (name.as_str(), value.clone())));
     // Only the app whose variables use one of them gets an organization's token, or
@@ -771,6 +782,9 @@ pub fn variables_with_port(
     let mut variables = set_by_databases.clone();
     variables.extend(environment::resolve(own, &provided));
     variables.push((MCP_URL_VARIABLE.to_owned(), oxploy.mcp_url.clone()));
+    if let Some(url) = &oxploy.public_url {
+        variables.push((PUBLIC_URL_VARIABLE.to_owned(), url.clone()));
+    }
     if let Some(token) = mcp_token {
         variables.push((MCP_TOKEN_VARIABLE.to_owned(), token.to_owned()));
     }

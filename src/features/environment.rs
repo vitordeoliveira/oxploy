@@ -4,7 +4,8 @@
 //!
 //! A value can use `${NAME}` for a variable oxploy sets, such as
 //! `DATABASE_URL=sqlite:${OXPLOY_STORAGE_DIR}/data.db`, or for one set on an earlier
-//! line.
+//! line, and `${OXPLOY_PUBLIC_URL}` for the address of the service's default domain,
+//! such as `PUBLIC_URL=${OXPLOY_PUBLIC_URL}`.
 //!
 //! It can also use one of its organization's MCP tokens that were made available to
 //! its apps, as `${OXPLOY_MCP_<TOKEN>}`, such as `MCP_TOKEN=${OXPLOY_MCP_TELEGRAM_BOT}`,
@@ -34,12 +35,23 @@ pub const MCP_TOKEN_VARIABLE: &str = "OXPLOY_MCP_TOKEN";
 /// that is an MCP client of its organization calls it.
 pub const MCP_URL_VARIABLE: &str = "OXPLOY_MCP_URL";
 
+/// The variable with the address of the service's default domain, the one its Open
+/// button opens, such as `https://shop.example.com/api`. An app without a domain does
+/// not get it, and values that use it get it empty.
+pub const PUBLIC_URL_VARIABLE: &str = "OXPLOY_PUBLIC_URL";
+
 /// What the variable of an organization's MCP token starts with, before the token's
 /// name.
 pub const TOKEN_PREFIX: &str = "OXPLOY_MCP_";
 
 /// The variables oxploy sets for every app, which values can use.
-const PROVIDED: [&str; 4] = [PORT_VARIABLE, STORAGE_VARIABLE, MCP_TOKEN_VARIABLE, MCP_URL_VARIABLE];
+const PROVIDED: [&str; 5] = [
+    PORT_VARIABLE,
+    STORAGE_VARIABLE,
+    MCP_TOKEN_VARIABLE,
+    MCP_URL_VARIABLE,
+    PUBLIC_URL_VARIABLE,
+];
 
 /// What the names of the variables oxploy sets start with.
 const OXPLOY_PREFIX: &str = "OXPLOY_";

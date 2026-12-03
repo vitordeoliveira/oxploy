@@ -81,10 +81,15 @@ const GENERATED_DOMAIN: &str = "sslip.io";
 impl Domain {
     /// Returns the service's domains, oldest first.
     pub async fn of_service(cx: &Cx, service_id: u64) -> Result<Vec<Domain>> {
-        Ok(Domain::filter_by_service_id(service_id)
+        Ok(Self::of_service_in(&db(cx), service_id).await?)
+    }
+
+    /// Returns the service's domains, oldest first, from `db`.
+    pub async fn of_service_in(db: &Db, service_id: u64) -> toasty::Result<Vec<Domain>> {
+        Domain::filter_by_service_id(service_id)
             .order_by(Domain::fields().id().asc())
-            .exec(&mut db(cx))
-            .await?)
+            .exec(&mut db.clone())
+            .await
     }
 
     /// Returns every domain on the server.
