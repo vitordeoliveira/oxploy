@@ -451,3 +451,11 @@ Melhorias, da mais barata para a mais cara:
    do registro de recusas acima. Bloquear no kernel custa menos que no oxploy.
 4. **Lista de IPs de spam** (DNSBL, como a Spamhaus) na conexão. A Spamhaus tem regras de
    uso e não responde a consultas feitas por resolvedores públicos, como 1.1.1.1 e 8.8.8.8.
+
+**Segunda assinatura DKIM com Ed25519:** o envio começa só com RSA 2048, a chave que todo
+provedor confere (a do próprio Gmail é RSA 2048). A Ed25519 (RFC 8463, de 2018) tem chave
+de 44 caracteres no DNS em vez de 392, assinatura de 64 bytes em vez de 256 e é mais rápida,
+mas muitos provedores grandes ainda não a conferem. Quem não conhece o algoritmo ignora a
+assinatura, então o caminho é assinar com as duas: um segundo seletor no DNS, e a mensagem
+leva dois `DKIM-Signature`. Basta uma passar. Fazer quando os grandes conferirem, ou se o
+RSA um dia deixar de bastar.
