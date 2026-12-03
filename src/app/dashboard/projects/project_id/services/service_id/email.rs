@@ -20,9 +20,10 @@ use topcoat::{
 use super::super::super::ProjectId;
 use super::{ServiceId, ServiceTab, current_service, settings_card};
 use crate::app::dashboard::require_organization;
-use crate::app::dashboard::settings::{
-    self, Check, check_line, dkim_check, dmarc_check, received_list, sending_records, sent_list, spf_check,
+use crate::app::dashboard::mail_server::{
+    Check, check_line, dkim_check, dmarc_check, received_list, sending_records, sent_list, spf_check,
 };
+use crate::app::dashboard::settings;
 use crate::components::alert_dialog::alert_dialog;
 use crate::components::button::{ButtonSize, ButtonVariant, button};
 use crate::components::copy_text::copy_text;

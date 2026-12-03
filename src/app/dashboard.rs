@@ -1,6 +1,7 @@
 //! The signed-in area: a sidebar beside the page.
 
 pub mod git;
+pub mod mail_server;
 pub mod mcp;
 pub mod monitoring;
 mod once;
@@ -29,11 +30,13 @@ use topcoat::{
 
 use crate::components::button::{ButtonSize, ButtonVariant, button};
 use crate::components::separator::{SeparatorOrientation, separator};
+use crate::db::db;
 use crate::components::sidebar::{
     SidebarCollapsible, SidebarVariant, sidebar, sidebar_content, sidebar_footer, sidebar_group,
     sidebar_group_label, sidebar_header, sidebar_inset, sidebar_menu, sidebar_menu_button,
     sidebar_menu_item, sidebar_provider, sidebar_rail, sidebar_trigger,
 };
+use crate::features::mail_server::MailServer;
 use crate::features::organization::Organization;
 use crate::features::session::{SignedIn, UserSession};
 use crate::features::time_zone;
@@ -139,8 +142,12 @@ async fn layout(cx: &Cx, slot: Slot<'_>) -> Result<impl View> {
     let oxploy_url = href!(monitoring::oxploy::page).resolve(cx);
     let settings_url = href!(settings::page).resolve(cx);
     let users_url = href!(users::page).resolve(cx);
+    let mail_server_url = href!(mail_server::page).resolve(cx);
     // Pages about the whole server are only for the user who owns it.
     let owns_server = signed_in.user.role == Role::SuperAdmin;
+    // The mail server's page opens once it is turned on in Settings. Until then its link
+    // shows, greyed out, so that the super admin knows there is one.
+    let mail_on = owns_server && MailServer::get_in(&db(cx)).await?.is_some();
     // The update dialog, open while an update installs, as after starting one.
     let updating = signal(cx, || owns_server && Updater::get(cx).is_installing());
     // How many times a page asked GitHub for the latest release, which renders the
@@ -157,7 +164,8 @@ async fn layout(cx: &Cx, slot: Slot<'_>) -> Result<impl View> {
     let in_monitoring = within(&monitoring_url);
     let in_settings = within(&settings_url);
     let in_users = within(&users_url);
-    let on_server_page = in_monitoring || in_settings || in_users;
+    let in_mail_server = within(&mail_server_url);
+    let on_server_page = in_monitoring || in_settings || in_users || in_mail_server;
     let in_projects = within(&projects_url);
     let in_git = within(&git_url);
     let in_mcp = within(&mcp_url);
@@ -167,6 +175,8 @@ async fn layout(cx: &Cx, slot: Slot<'_>) -> Result<impl View> {
         vec![("Settings".to_owned(), settings_url.clone())]
     } else if in_users {
         vec![("Users".to_owned(), users_url.clone())]
+    } else if in_mail_server {
+        vec![("Mail server".to_owned(), mail_server_url.clone())]
     } else if in_monitoring {
         let mut trail = vec![("Monitoring".to_owned(), monitoring_url.clone())];
         if within(&oxploy_url) {
@@ -258,6 +268,29 @@ async fn layout(cx: &Cx, slot: Slot<'_>) -> Result<impl View> {
                                         <span>"Monitoring"</span>
                                     )
                                 )
+                                if mail_on {
+                                    sidebar_menu_item(
+                                        sidebar_menu_button(
+                                            href: Some(&mail_server_url),
+                                            active: in_mail_server,
+                                            tooltip: Some("Mail server"),
+                                            attrs: attributes! { class=(CURRENT_PAGE) },
+                                            icon(data: iconify_icon!("lucide:mail"))
+                                            <span>"Mail server"</span>
+                                        )
+                                    )
+                                } else {
+                                    // A disabled button takes no pointer, so the item under it
+                                    // shows why.
+                                    sidebar_menu_item(
+                                        attrs: attributes! { title="Mail server: turn it on in Settings" },
+                                        sidebar_menu_button(
+                                            attrs: attributes! { disabled="" },
+                                            icon(data: iconify_icon!("lucide:mail"))
+                                            <span>"Mail server"</span>
+                                        )
+                                    )
+                                }
                                 sidebar_menu_item(
                                     sidebar_menu_button(
                                         href: Some(&users_url),
