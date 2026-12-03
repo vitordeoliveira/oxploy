@@ -451,7 +451,7 @@ fn hash(token: &str) -> Vec<u8> {
 
 /// The token in an `Authorization` header's value, if it uses the Bearer scheme, whose
 /// name is case-insensitive.
-fn bearer(value: &str) -> Option<&str> {
+pub(crate) fn bearer(value: &str) -> Option<&str> {
     let (scheme, token) = value.split_once(' ')?;
     scheme.eq_ignore_ascii_case("Bearer").then(|| token.trim())
 }

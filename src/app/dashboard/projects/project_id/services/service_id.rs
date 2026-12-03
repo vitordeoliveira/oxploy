@@ -8,6 +8,7 @@ mod hosts;
 mod mcp_server;
 mod output;
 mod process;
+mod sends_email;
 mod stored;
 pub mod tab;
 mod usage;

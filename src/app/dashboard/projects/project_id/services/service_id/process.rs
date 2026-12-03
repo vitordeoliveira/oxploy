@@ -1,4 +1,5 @@
-//! The Advanced tab: how oxploy runs the service, and what runs after each build.
+//! The Advanced tab: how oxploy runs the service, what runs after each build, and the
+//! email the app sends.
 
 use serde::Deserialize;
 use topcoat::{
@@ -14,6 +15,7 @@ use topcoat::{
 };
 
 use super::super::super::ProjectId;
+use super::sends_email::email_card;
 use super::{ServiceId, ServiceTab, current_service, settings_card};
 use crate::components::button::button;
 use crate::components::field::{field, field_description, field_label};
@@ -160,6 +162,7 @@ pub async fn advanced_tab(
                     </div>
                 </form>
             )
+            email_card(project: project, service: service)
         </div>
     })
 }

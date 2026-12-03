@@ -24,6 +24,7 @@ use std::time::{Duration, Instant, SystemTime};
 use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind};
 use toasty::Db;
 
+use super::app_email::AppEmail;
 use super::app_files::AppFiles;
 use super::databases::{self, ManagedDatabase};
 use super::deployment::Deployment;
@@ -31,7 +32,7 @@ use super::caddy::local_panel_address;
 use super::docker::{self, Container};
 use super::domain::Domain;
 use super::environment::{
-    self, MCP_TOKEN_VARIABLE, MCP_URL_VARIABLE, PORT_VARIABLE, PUBLIC_URL_VARIABLE, STORAGE_VARIABLE,
+    self, MCP_TOKEN_VARIABLE, MCP_URL_VARIABLE, PORT_VARIABLE, PUBLIC_URL_VARIABLE, STORAGE_VARIABLE, EMAIL_FROM_VARIABLE, EMAIL_TOKEN_VARIABLE, EMAIL_URL_VARIABLE,
 };
 use super::mcp::McpToken;
 use super::project::Project;
@@ -616,6 +617,9 @@ impl Runtime {
 #[derive(Clone, Debug, Default)]
 pub struct FromOxploy {
     pub mcp_url: String,
+    /// Where the app posts the email it sends, its token and the mailbox it sends as,
+    /// when it sends email.
+    pub email: Option<(String, String, String)>,
     /// The address of the service's default domain, the one its Open button opens, if
     /// it has a domain.
     pub public_url: Option<String>,
@@ -688,8 +692,15 @@ impl FromOxploy {
             .collect();
         let domains = Domain::of_service_in(db, service.id).await?;
         let public_url = Domain::default_of(&domains, service.default_domain_id).map(Domain::url);
+        let email = match AppEmail::of(db, service.id).await? {
+            Some(sending) => sending.mailbox(db).await?.map(|mailbox| {
+                (format!("http://{}/email/send", local_panel_address()), sending.token, mailbox.address)
+            }),
+            None => None,
+        };
         Ok(FromOxploy {
             mcp_url: format!("http://{}/mcp", local_panel_address()),
+            email,
             public_url,
             tokens,
             apps,
@@ -768,6 +779,12 @@ pub fn variables_with_port(
         (MCP_URL_VARIABLE, oxploy.mcp_url.clone()),
         (PUBLIC_URL_VARIABLE, oxploy.public_url.clone().unwrap_or_default()),
     ];
+    let (email_url, email_token, email_from) = oxploy.email.clone().unwrap_or_default();
+    provided.extend([
+        (EMAIL_URL_VARIABLE, email_url),
+        (EMAIL_TOKEN_VARIABLE, email_token),
+        (EMAIL_FROM_VARIABLE, email_from),
+    ]);
     provided.extend(set_by_databases.iter().map(|(name, value)| (name.as_str(), value.clone())));
     // Only the app whose variables use one of them gets an organization's token, or
     // where another app of its project answers.
@@ -787,6 +804,11 @@ pub fn variables_with_port(
     }
     if let Some(token) = mcp_token {
         variables.push((MCP_TOKEN_VARIABLE.to_owned(), token.to_owned()));
+    }
+    if let Some((url, token, from)) = &oxploy.email {
+        variables.push((EMAIL_URL_VARIABLE.to_owned(), url.clone()));
+        variables.push((EMAIL_TOKEN_VARIABLE.to_owned(), token.clone()));
+        variables.push((EMAIL_FROM_VARIABLE.to_owned(), from.clone()));
     }
     variables
 }

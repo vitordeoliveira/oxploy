@@ -1,4 +1,5 @@
 mod dashboard;
+mod email;
 mod login;
 mod logout;
 mod mcp;

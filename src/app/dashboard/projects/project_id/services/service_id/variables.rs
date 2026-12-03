@@ -17,7 +17,8 @@ use crate::components::textarea::textarea;
 use crate::features::app_files::AppFiles;
 use crate::features::databases::{self, ManagedDatabase};
 use crate::features::environment::{
-    self, MAX_LEN, MCP_TOKEN_VARIABLE, MCP_URL_VARIABLE, PORT_VARIABLE, PUBLIC_URL_VARIABLE,
+    self, EMAIL_FROM_VARIABLE, EMAIL_TOKEN_VARIABLE, EMAIL_URL_VARIABLE, MAX_LEN, MCP_TOKEN_VARIABLE, MCP_URL_VARIABLE,
+    PORT_VARIABLE, PUBLIC_URL_VARIABLE,
     STORAGE_VARIABLE,
 };
 use crate::db::db;
@@ -328,7 +329,8 @@ async fn available_card(
     let yours: Vec<Row> = resolved
         .iter()
         .filter(|(name, _)| {
-            ![MCP_TOKEN_VARIABLE, MCP_URL_VARIABLE, PUBLIC_URL_VARIABLE].contains(&name.as_str())
+            ![MCP_TOKEN_VARIABLE, MCP_URL_VARIABLE, PUBLIC_URL_VARIABLE, EMAIL_URL_VARIABLE, EMAIL_TOKEN_VARIABLE, EMAIL_FROM_VARIABLE]
+                .contains(&name.as_str())
                 && !databases.iter().any(|(set, _)| set == name)
         })
         .map(|(name, value)| row(name, value, None, true))
@@ -373,6 +375,26 @@ async fn available_card(
             copies: vec![format!("PUBLIC_URL=${{{PUBLIC_URL_VARIABLE}}}")],
         },
     ];
+    if let Some((url, token, from)) = &oxploy.email {
+        by_oxploy.push(row(
+            EMAIL_URL_VARIABLE,
+            url,
+            Some("Where the app posts the email it sends, on 127.0.0.1, from the Email card of the Advanced tab.".to_owned()),
+            false,
+        ));
+        by_oxploy.push(row(
+            EMAIL_TOKEN_VARIABLE,
+            token,
+            Some("What the app sends as Authorization: Bearer <token> with each message.".to_owned()),
+            true,
+        ));
+        by_oxploy.push(row(
+            EMAIL_FROM_VARIABLE,
+            from,
+            Some("The mailbox the app sends as, and where answers come back.".to_owned()),
+            false,
+        ));
+    }
     if in_docker {
         by_oxploy.insert(
             1,

@@ -40,17 +40,26 @@ pub const MCP_URL_VARIABLE: &str = "OXPLOY_MCP_URL";
 /// not get it, and values that use it get it empty.
 pub const PUBLIC_URL_VARIABLE: &str = "OXPLOY_PUBLIC_URL";
 
+/// The variables of an app that sends email, which the others get empty: where it
+/// posts each message, the token it sends with it, and the mailbox it sends as.
+pub const EMAIL_URL_VARIABLE: &str = "OXPLOY_EMAIL_URL";
+pub const EMAIL_TOKEN_VARIABLE: &str = "OXPLOY_EMAIL_TOKEN";
+pub const EMAIL_FROM_VARIABLE: &str = "OXPLOY_EMAIL_FROM";
+
 /// What the variable of an organization's MCP token starts with, before the token's
 /// name.
 pub const TOKEN_PREFIX: &str = "OXPLOY_MCP_";
 
 /// The variables oxploy sets for every app, which values can use.
-const PROVIDED: [&str; 5] = [
+const PROVIDED: [&str; 8] = [
     PORT_VARIABLE,
     STORAGE_VARIABLE,
     MCP_TOKEN_VARIABLE,
     MCP_URL_VARIABLE,
     PUBLIC_URL_VARIABLE,
+    EMAIL_URL_VARIABLE,
+    EMAIL_TOKEN_VARIABLE,
+    EMAIL_FROM_VARIABLE,
 ];
 
 /// What the names of the variables oxploy sets start with.

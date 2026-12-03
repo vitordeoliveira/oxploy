@@ -21,6 +21,7 @@
 
 use toasty::Db;
 
+use super::app_email::AppEmail;
 use super::domain::normalize_host;
 use super::inbox;
 use super::mail_server::MailServer;
@@ -533,6 +534,7 @@ impl Mailbox {
             }
         }
         inbox::forget_mailbox(db, &self).await?;
+        AppEmail::forget_mailbox(db, self.id).await?;
         let mut db = db.clone();
         MailboxMember::filter_by_mailbox_id(self.id)
             .delete()

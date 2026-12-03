@@ -7,6 +7,7 @@ use toasty::Db;
 use tokio::sync::Mutex;
 use topcoat::{Result, context::Cx};
 
+use super::app_email::AppEmail;
 use super::app_mcp::{self, McpTool};
 use super::archive;
 use super::caddy::Caddy;
@@ -718,6 +719,7 @@ impl Service {
         Domain::remove_all(&db(cx), self.id).await?;
         McpTool::remove_all(&db(cx), self.id).await?;
         McpTokenTool::remove_all(&db(cx), self.id).await?;
+        AppEmail::turn_off(&db(cx), self.id).await?;
         Caddy::get(cx).changed();
         Service::filter_by_id(self.id)
             .delete()

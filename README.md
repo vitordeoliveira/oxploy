@@ -84,6 +84,14 @@ readable by its user alone, and renews it when a third of its life is left.
 The DKIM keys that sign the email it sends, one for each domain and one for the mail
 server's hostname, oxploy makes itself and keeps in its database. Only their public halves
 leave the server, in the TXT records the panel shows.
+An app turned on to send email, in the Email card of its Advanced tab, sends as one of its
+organization's mailboxes: it posts each message as JSON to `OXPLOY_EMAIL_URL`, with
+`OXPLOY_EMAIL_TOKEN` as `Authorization: Bearer <token>`, and `OXPLOY_EMAIL_FROM` names
+the mailbox. A message has `to` and, if it wants, `cc`, each an address or a list of
+them, a `subject`, `text`, `html` or both, and may add `reply_to` and `from_name`.
+oxploy answers `202` once it is queued, `400` with why when it is wrong, `429` with
+`Retry-After` once the app has sent to as many people as its hourly limit allows, and
+`503` while its domain does not publish its DKIM key.
 A service without a domain the first time it deploys gets one at the server's public
 IPv4 address through [sslip.io](https://sslip.io), such as
 `shop-api.203-0-113-7.sslip.io`, over HTTPS, so it opens without a DNS record. oxploy
