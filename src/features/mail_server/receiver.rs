@@ -1,5 +1,5 @@
 //! Receiving email. While the mail server is on, oxploy listens on port 25 and keeps what
-//! arrives for the mailboxes of the projects' Email services, and for the server's own
+//! arrives for the mailboxes of the organizations' domains, and for the server's own
 //! postmaster and abuse, in `mail.db`: see
 //! [`email`](crate::features::email) and [`store`](super::store). Any other address is
 //! refused before the message is sent.
@@ -554,7 +554,7 @@ mod tests {
         ));
         assert!(kept.ends_with("\r\nSubject: Hello\r\n\r\nA message.\r\n"));
 
-        // Its Email service lists it by its domain, and another's does not.
+        // Its organization lists it by its domain, and another's does not.
         assert_eq!(
             again
                 .received_for(vec!["example.com".to_owned()])

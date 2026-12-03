@@ -1,0 +1,629 @@
+//! One of the organization's email domains: the DNS records it needs, with what its DNS
+//! holds, its mailboxes with their members, its catch-all, a test email, and what came
+//! in and went out.
+
+use serde::Deserialize;
+use topcoat::{
+    Result,
+    context::Cx,
+    icon::{icon, iconify::iconify_icon},
+    router::{
+        content::Form,
+        error::{RouterErrorExt, SeeOther, bad_request, not_found, see_other},
+        href, module_param, page, path_param, route,
+    },
+    runtime::{Event, Signal, connected, shard, signal},
+    view::{View, attributes, component, element_id, view},
+};
+
+use super::super::mail_server::{Check, check_line, dns_record, received_list, sending_records, sent_list};
+use super::super::projects::created_at;
+use super::super::projects::project_id::services::service_id::settings_card;
+use super::super::{require_organization, require_sign_in};
+use super::{DnsChecks, look_up, mail_server_off, mailbox_members};
+use crate::components::alert_dialog::alert_dialog;
+use crate::components::button::{ButtonSize, ButtonVariant, button};
+use crate::components::copy_text::copy_text;
+use crate::components::dialog::{dialog_content, dialog_description, dialog_footer, dialog_header, dialog_title};
+use crate::components::field::{field, field_description, field_label};
+use crate::components::input::input;
+use crate::components::select::select;
+use crate::db::db;
+use crate::features::email::{self, EmailDomain, MAX_ADDRESS, MAX_LOCAL_PART, Mail, Mailbox, MailboxMember};
+use crate::features::mail_server::dkim::DkimKey;
+use crate::features::mail_server::receiver::Receiver;
+use crate::features::mail_server::records;
+use crate::features::mail_server::sender::Sender;
+use crate::features::mail_server::MailServer;
+use crate::features::user::Role;
+
+module_param!(pub domain_id: u64, error = not_found);
+
+/// Returns the domain in the URL, or a not found error unless it belongs to the
+/// organization the browser is working in.
+pub async fn current_domain(cx: &Cx) -> Result<EmailDomain> {
+    let organization = require_organization(cx).await?;
+    let id = *path_param::<DomainId>(cx)?;
+    let domain = EmailDomain::find_of(&db(cx), organization.id, id)
+        .await?
+        .ok_or_not_found()?;
+    Ok(domain)
+}
+
+/// The domain's records, mailboxes and messages.
+#[page]
+pub async fn page(cx: &Cx) -> Result<impl View> {
+    let owns_server = require_sign_in(cx).await?.user.role == Role::SuperAdmin;
+    let domain = current_domain(cx).await?;
+    let mail = Mail::of(&db(cx), domain.organization_id).await?;
+    let server = MailServer::get_in(&db(cx)).await?;
+    let names = vec![domain.name.clone()];
+    let (received, received_error) = match Receiver::get(cx).received_for(names.clone()).await {
+        Ok(received) => (received, String::new()),
+        Err(error) => (Vec::new(), error),
+    };
+    let (sent, sent_error) = match Sender::get(cx).sent_from(names).await {
+        Ok(sent) => (sent, String::new()),
+        Err(error) => (Vec::new(), error),
+    };
+    let remove_url = href!(remove_domain, DomainId(domain.id)).resolve(cx);
+    let add_mailbox_url = href!(add_mailbox, DomainId(domain.id)).resolve(cx);
+    let remove_mailbox_url = href!(remove_mailbox, DomainId(domain.id)).resolve(cx);
+    let add_member_url = href!(add_member, DomainId(domain.id)).resolve(cx);
+    let remove_member_url = href!(remove_member, DomainId(domain.id)).resolve(cx);
+    let catch_all_url = href!(set_catch_all, DomainId(domain.id)).resolve(cx);
+    // The domain's mailboxes, and the organization's others.
+    let (mailboxes, others): (Vec<(Mailbox, Vec<MailboxMember>)>, Vec<_>) = mail
+        .mailboxes
+        .into_iter()
+        .partition(|(mailbox, _)| mailbox.domain_id == domain.id);
+    let address_of = |id: u64| {
+        mailboxes
+            .iter()
+            .chain(&others)
+            .find(|(mailbox, _)| mailbox.id == id)
+            .map(|(mailbox, _)| mailbox.address.clone())
+    };
+    let removing = signal(cx, || false);
+    let open_removing = removing.clone();
+    let remove_title = format!("Remove {}", domain.name);
+    let rest = "email to it is refused from then on. What it received stays, and its MX record stays as it is.";
+    let remove_text = match mailboxes.len() {
+        0 => format!("From then on, {rest}"),
+        1 => format!("Its mailbox goes with it, and {rest}"),
+        count => format!("Its {count} mailboxes go with it, and {rest}"),
+    };
+    // Keyed by mailbox, so each one gets a dialog of its own.
+    let removing_mailboxes: Vec<Signal<bool>> = mailboxes
+        .iter()
+        .map(|(mailbox, _)| signal(&cx.keyed(("mailbox", mailbox.id)), || false))
+        .collect();
+    let mailbox_dialogs: Vec<(String, String)> = mailboxes
+        .iter()
+        .map(|(mailbox, _)| {
+            // Where email to it goes once it is gone: to the catch-all, unless it is that.
+            let caught = domain
+                .catch_all_mailbox_id
+                .filter(|id| *id != mailbox.id)
+                .and_then(address_of);
+            let mut text = match caught {
+                Some(catch_all) => format!(
+                    "Email to it goes to {catch_all}, the domain's catch-all, from then on, and its members are forgotten."
+                ),
+                None => "Email to it is refused from then on, and its members are forgotten.".to_owned(),
+            };
+            let catching: Vec<&str> = mail
+                .domains
+                .iter()
+                .filter(|other| other.catch_all_mailbox_id == Some(mailbox.id))
+                .map(|other| other.name.as_str())
+                .collect();
+            match catching.as_slice() {
+                [] => {}
+                [name] => text.push_str(&format!(
+                    " It is the catch-all of {name}, which then refuses email to addresses without a mailbox."
+                )),
+                names => text.push_str(&format!(
+                    " It is the catch-all of {}, which then refuse email to addresses without a mailbox.",
+                    names.join(" and ")
+                )),
+            }
+            text.push_str(" What it received stays.");
+            (format!("Remove {}", mailbox.address), text)
+        })
+        .collect();
+    // The catch-all is one of the domain's mailboxes, or, set before domains had pages
+    // of their own, another of the organization's, which stays a choice while it is.
+    let mut catch_all_choices: Vec<(u64, String)> = mailboxes
+        .iter()
+        .map(|(mailbox, _)| (mailbox.id, mailbox.address.clone()))
+        .collect();
+    if let Some(id) = domain.catch_all_mailbox_id
+        && !catch_all_choices.iter().any(|(choice, _)| *choice == id)
+        && let Some(address) = address_of(id)
+    {
+        catch_all_choices.push((id, address));
+    }
+    let (local_id, catch_all_id) = (element_id(cx), element_id(cx));
+
+    Ok(view! {
+        <div class="flex flex-1 flex-col gap-6">
+            <div class="flex flex-wrap items-start justify-between gap-4">
+                <div class="flex min-w-0 items-start gap-3">
+                    <span class="flex size-11 shrink-0 items-center justify-center rounded-xl bg-primary/10 text-primary">
+                        icon(data: iconify_icon!("lucide:mail"), size: 22)
+                    </span>
+                    <div class="flex min-w-0 flex-col gap-1">
+                        <h1 class="truncate font-mono text-2xl font-semibold tracking-tight">(&domain.name)</h1>
+                        <p class="text-sm text-muted-foreground">"Added " created_at(seconds: domain.created_at)</p>
+                    </div>
+                </div>
+                button(
+                    variant: ButtonVariant::Ghost,
+                    size: ButtonSize::Icon,
+                    attrs: attributes! {
+                        type="button"
+                        class="hover:text-destructive"
+                        title="Remove domain"
+                        aria-label="Remove domain"
+                        @click=$(|_e: Event| open_removing.set(true))
+                    },
+                    icon(data: iconify_icon!("lucide:trash-2"))
+                )
+            </div>
+            if server.is_none() {
+                mail_server_off(owns_server: owns_server)
+            }
+            if server.is_some() {
+                settings_card(
+                    title: "DNS",
+                    text: "The records the domain needs, each with what its DNS says now. The MX record brings its email here, and the TXT records let it send.",
+                    domain_dns(domain_id: domain.id)
+                )
+            }
+            settings_card(
+                title: "Mailboxes",
+                text: "The addresses that receive email. Their members will get a copy of what each receives at their own address, such as a Gmail one, and reply from there, once oxploy forwards email. Until then, read it below.",
+                <form method="post" action=(&add_mailbox_url) class="flex flex-col gap-3 sm:flex-row sm:items-end">
+                    field(
+                        attrs: attributes! { class="flex-1" },
+                        field_label(attrs: attributes! { for=(&local_id) }, "Address")
+                        // The domain wraps under the name, rather than being cut, when they do not fit.
+                        <div class="flex flex-wrap items-center gap-2">
+                            input(
+                                attrs: attributes! {
+                                    id=(&local_id)
+                                    name="local_part"
+                                    placeholder="sales"
+                                    required=""
+                                    maxlength=(MAX_LOCAL_PART.to_string())
+                                    class="min-w-40 flex-1 font-mono"
+                                    spellcheck="false"
+                                    autocomplete="off"
+                                    autocapitalize="off"
+                                }
+                            )
+                            <span class="font-mono text-sm break-all text-muted-foreground">"@" (&domain.name)</span>
+                        </div>
+                    )
+                    button(attrs: attributes! { type="submit" }, icon(data: iconify_icon!("lucide:plus")) "Add mailbox")
+                </form>
+                if mailboxes.is_empty() {
+                    <p class="rounded-lg border border-dashed border-border p-4 text-sm text-muted-foreground">
+                        "No mailbox yet. Email to any address but postmaster is refused until there is one."
+                    </p>
+                } else {
+                    <ul class="divide-y divide-border rounded-lg border border-border">
+                        #[key(mailbox.id)]
+                        for (index, (mailbox, members)) in mailboxes.iter().enumerate() {
+                            mailbox_row(
+                                mailbox: mailbox,
+                                members: members,
+                                add_member_url: &add_member_url,
+                                remove_member_url: &remove_member_url,
+                                removing: &removing_mailboxes[index]
+                            )
+                        }
+                    </ul>
+                    <form method="post" action=(&catch_all_url) class="flex flex-col gap-2 sm:flex-row sm:items-center">
+                        <label for=(&catch_all_id) class="shrink-0 text-sm font-medium">"Catch-all"</label>
+                        select(
+                            attrs: attributes! { id=(&catch_all_id) name="mailbox_id" class="font-mono sm:max-w-xs" },
+                            <option value="" selected=(domain.catch_all_mailbox_id.is_none().then_some(""))>"Off: other addresses are refused"</option>
+                            #[key(*id)]
+                            for (id, address) in &catch_all_choices {
+                                <option value=(id.to_string()) selected=((domain.catch_all_mailbox_id == Some(*id)).then_some(""))>(address)</option>
+                            }
+                        )
+                        button(variant: ButtonVariant::Outline, size: ButtonSize::Sm, attrs: attributes! { type="submit" }, "Save")
+                    </form>
+                    field_description(
+                        "Email to an address of the domain that no mailbox has goes to the one picked, instead of being refused. It takes in the spam sent to made-up addresses too."
+                    )
+                }
+            )
+            settings_card(
+                title: "Send a test email",
+                text: "From one of the mailboxes, signed with the domain's DKIM key. It goes out once the domain's DKIM record holds the key.",
+                test_email_form(domain_id: domain.id)
+            )
+            settings_card(
+                title: "Received",
+                text: "What came in for the domain, the newest first, with whether each sender passed SPF, DKIM and DMARC.",
+                received_list(
+                    messages: &received,
+                    error: &received_error,
+                    empty: "Nothing yet. Reload the page after sending an email to one of the mailboxes."
+                )
+            )
+            settings_card(
+                title: "Sent",
+                text: "What the domain's mailboxes sent, the newest first, with what each receiving server said. Reload the page to follow one. When a server says to try later, or cannot be reached, oxploy tries again for up to 5 days.",
+                sent_list(messages: &sent, error: &sent_error, empty: "Nothing yet. Send a test email above.")
+            )
+        </div>
+        remove_dialog(
+            open: &removing,
+            title: &remove_title,
+            text: &remove_text,
+            action: &remove_url,
+            id: domain.id,
+            submit: "Remove domain"
+        )
+        #[key(mailbox.id)]
+        for (index, (mailbox, _)) in mailboxes.iter().enumerate() {
+            remove_dialog(
+                open: &removing_mailboxes[index],
+                title: &mailbox_dialogs[index].0,
+                text: &mailbox_dialogs[index].1,
+                action: &remove_mailbox_url,
+                id: mailbox.id,
+                submit: "Remove mailbox"
+            )
+        }
+    })
+}
+
+/// The records the domain of `domain_id` needs, with what its DNS holds, looked up once
+/// the page is connected, since a lookup can take seconds. A shard answers requests of
+/// its own, so it checks access itself.
+#[shard]
+async fn domain_dns(cx: &Cx, domain_id: u64) -> Result<impl View> {
+    let organization = require_organization(cx).await?;
+    let domain = EmailDomain::find_of(&db(cx), organization.id, domain_id)
+        .await?
+        .ok_or_not_found()?;
+    let host = MailServer::get_in(&db(cx)).await?.map(|server| server.host);
+    let key = DkimKey::of(&db(cx), &domain.name).await?;
+    let checks = match &host {
+        Some(host) if connected(cx) => look_up(cx, &domain.name, host, &key).await,
+        _ => DnsChecks::checking(),
+    };
+
+    Ok(view! {
+        if let Some(host) = &host {
+            <div class="flex flex-col divide-y divide-border rounded-lg border border-border">
+                dns_record(
+                    kind: "MX",
+                    name: &domain.name,
+                    value: host,
+                    check: &checks.mx,
+                    note: "With priority 10. Any other MX record of the domain takes its email too, so remove the old ones."
+                )
+                sending_records(
+                    domain: &domain.name,
+                    host: host,
+                    key: &key,
+                    spf: &checks.spf,
+                    dkim: &checks.dkim,
+                    dmarc: &checks.dmarc
+                )
+            </div>
+            field_description(
+                "oxploy asks the DNS servers in charge of each name, so a change shows here once they have it. Other mail servers may keep seeing the old value for a while."
+            )
+        }
+    })
+}
+
+/// The form that sends a test email from one of the domain's mailboxes, which may send
+/// once the domain's DKIM record holds its key, looked up once the page is connected. A
+/// shard answers requests of its own, so it checks access itself.
+#[shard]
+async fn test_email_form(cx: &Cx, domain_id: u64) -> Result<impl View> {
+    let organization = require_organization(cx).await?;
+    let domain = EmailDomain::find_of(&db(cx), organization.id, domain_id)
+        .await?
+        .ok_or_not_found()?;
+    let mail = Mail::of(&db(cx), organization.id).await?;
+    let choices: Vec<(u64, String)> = mail
+        .mailboxes
+        .iter()
+        .filter(|(mailbox, _)| mailbox.domain_id == domain.id)
+        .map(|(mailbox, _)| (mailbox.id, mailbox.address.clone()))
+        .collect();
+    // Why the button waits, if it does.
+    let waiting = if !connected(cx) {
+        Some(Check::Checking)
+    } else {
+        match records::dkim(&DkimKey::of(&db(cx), &domain.name).await?).await {
+            records::Dkim::Matches => None,
+            records::Dkim::Unknown => Some(Check::Bad(
+                "The DNS did not say what the DKIM record holds. Reload the page to look again.".to_owned(),
+            )),
+            records::Dkim::Missing | records::Dkim::Other => Some(Check::Bad(
+                "The mailboxes send once the domain's DKIM record above holds its key. Publish it, then reload the page."
+                    .to_owned(),
+            )),
+        }
+    };
+    let action = href!(send_test_email, DomainId(domain.id)).resolve(cx);
+    let (from_id, to_id) = (element_id(cx), element_id(cx));
+
+    Ok(view! {
+        if choices.is_empty() {
+            <p class="rounded-lg border border-dashed border-border p-4 text-sm text-muted-foreground">
+                "Add a mailbox first, for it to come from."
+            </p>
+        } else {
+            <form method="post" action=(&action) class="flex flex-col gap-3 sm:flex-row sm:items-end">
+                field(
+                    field_label(attrs: attributes! { for=(&from_id) }, "From")
+                    select(
+                        attrs: attributes! { id=(&from_id) name="mailbox_id" class="font-mono" },
+                        #[key(*id)]
+                        for (id, address) in &choices {
+                            <option value=(id.to_string())>(address)</option>
+                        }
+                    )
+                )
+                field(
+                    attrs: attributes! { class="flex-1" },
+                    field_label(attrs: attributes! { for=(&to_id) }, "To")
+                    input(
+                        attrs: attributes! {
+                            id=(&to_id)
+                            name="to"
+                            type="email"
+                            placeholder="ana@gmail.com"
+                            required=""
+                            maxlength=(MAX_ADDRESS.to_string())
+                            class="font-mono"
+                            spellcheck="false"
+                            autocomplete="off"
+                            autocapitalize="off"
+                        }
+                    )
+                )
+                button(
+                    attrs: attributes! { type="submit" disabled=(waiting.is_some().then_some("")) },
+                    icon(data: iconify_icon!("lucide:send"))
+                    "Send"
+                )
+            </form>
+            if let Some(waiting) = &waiting {
+                check_line(check: waiting)
+            }
+            field_description(
+                "Send it to a Gmail address, then open it there with Show original to see whether SPF, DKIM and DMARC passed. It shows under Sent below."
+            )
+        }
+    })
+}
+
+/// One mailbox: its address, its members with a button each, the form that adds one,
+/// and its button.
+#[component]
+async fn mailbox_row(
+    mailbox: &Mailbox,
+    members: &[MailboxMember],
+    add_member_url: &str,
+    remove_member_url: &str,
+    removing: &Signal<bool>,
+) -> Result<impl View> {
+    let removing = removing.clone();
+    let mailbox_id = mailbox.id.to_string();
+    let members: Vec<(u64, String)> = members.iter().map(|member| (member.id, member.address.clone())).collect();
+
+    Ok(view! {
+        <li class="flex flex-col gap-3 p-4">
+            <div class="flex items-center justify-between gap-2">
+                copy_text(text: &mailbox.address)
+                button(
+                    variant: ButtonVariant::Ghost,
+                    size: ButtonSize::Icon,
+                    attrs: attributes! {
+                        type="button"
+                        class="hover:text-destructive"
+                        title="Remove"
+                        aria-label=(format!("Remove {}", mailbox.address))
+                        @click=$(|_e: Event| removing.set(true))
+                    },
+                    icon(data: iconify_icon!("lucide:trash-2"))
+                )
+            </div>
+            mailbox_members(
+                address: &mailbox.address,
+                name: "mailbox_id",
+                value: &mailbox_id,
+                members: &members,
+                add_url: add_member_url,
+                remove_url: remove_member_url,
+                description: "An address elsewhere, such as a Gmail one, of someone who reads and answers this mailbox."
+            )
+        </li>
+    })
+}
+
+/// A dialog that confirms removing the domain or a mailbox, which sends `id` to
+/// `action`.
+#[component]
+async fn remove_dialog(
+    cx: &Cx,
+    open: &Signal<bool>,
+    title: &str,
+    text: &str,
+    action: &str,
+    id: u64,
+    submit: &str,
+) -> Result<impl View> {
+    let open = open.clone();
+    let title_id = element_id(cx);
+
+    Ok(view! {
+        alert_dialog(
+            open: $(open.get()),
+            attrs: attributes! { aria-labelledby=(&title_id) },
+            dialog_content(
+                dialog_header(
+                    dialog_title(attrs: attributes! { id=(&title_id) }, (title))
+                    dialog_description((text))
+                )
+                dialog_footer(
+                    button(
+                        variant: ButtonVariant::Ghost,
+                        attrs: attributes! { type="button" @click=$(|_e: Event| open.set(false)) },
+                        "Cancel"
+                    )
+                    <form method="post" action=(action)>
+                        <input type="hidden" name="id" value=(id.to_string())>
+                        button(variant: ButtonVariant::Destructive, attrs: attributes! { type="submit" }, (submit))
+                    </form>
+                )
+            )
+        )
+    })
+}
+
+/// The domain's page, where every form here goes back to.
+fn back(cx: &Cx, domain: &EmailDomain) -> SeeOther {
+    see_other(href!(page, DomainId(domain.id)).resolve(cx))
+}
+
+/// A form that names the domain or a mailbox.
+#[derive(Deserialize)]
+struct Chosen {
+    id: u64,
+}
+
+/// Removes the domain, with its mailboxes, and goes back to the organization's domains.
+#[route(POST "./remove")]
+async fn remove_domain(cx: &Cx, Form(form): Form<Chosen>) -> Result<SeeOther> {
+    let domain = current_domain(cx).await?;
+    if form.id != domain.id {
+        return Err(not_found().into());
+    }
+    domain.remove(&db(cx)).await?;
+    Ok(see_other(href!(super::page).resolve(cx)))
+}
+
+/// The catch-all form: a mailbox, or nothing to turn it off.
+#[derive(Deserialize)]
+struct CatchAllForm {
+    mailbox_id: String,
+}
+
+/// Sends the email to the domain's addresses that no mailbox has to one of the
+/// organization's mailboxes, or refuses it again.
+#[route(POST "./set-catch-all")]
+async fn set_catch_all(cx: &Cx, Form(form): Form<CatchAllForm>) -> Result<SeeOther> {
+    let domain = current_domain(cx).await?;
+    let mailbox = match form.mailbox_id.trim() {
+        "" => None,
+        id => {
+            let id = id.parse().map_err(|_| bad_request("Choose one of the domain's mailboxes"))?;
+            Some(Mailbox::find_of(&db(cx), domain.organization_id, id).await?.ok_or_not_found()?)
+        }
+    };
+    let back = back(cx, &domain);
+    if let Err(problem) = domain.set_catch_all(&db(cx), mailbox.as_ref()).await? {
+        return Err(bad_request(problem).into());
+    }
+    Ok(back)
+}
+
+/// The mailbox form.
+#[derive(Deserialize)]
+struct MailboxForm {
+    local_part: String,
+}
+
+/// Makes a mailbox at the domain.
+#[route(POST "./add-mailbox")]
+async fn add_mailbox(cx: &Cx, Form(form): Form<MailboxForm>) -> Result<SeeOther> {
+    let domain = current_domain(cx).await?;
+    if let Err(problem) = Mailbox::add(&db(cx), domain.organization_id, domain.id, &form.local_part).await? {
+        return Err(bad_request(problem).into());
+    }
+    Ok(back(cx, &domain))
+}
+
+/// The mailbox of `id`, if it is one of the domain's.
+async fn mailbox_of(cx: &Cx, domain: &EmailDomain, id: u64) -> Result<Mailbox> {
+    let mailbox = Mailbox::find_of(&db(cx), domain.organization_id, id)
+        .await?
+        .filter(|mailbox| mailbox.domain_id == domain.id)
+        .ok_or_not_found()?;
+    Ok(mailbox)
+}
+
+/// Removes one of the domain's mailboxes, with its members.
+#[route(POST "./remove-mailbox")]
+async fn remove_mailbox(cx: &Cx, Form(form): Form<Chosen>) -> Result<SeeOther> {
+    let domain = current_domain(cx).await?;
+    mailbox_of(cx, &domain, form.id).await?.remove(&db(cx)).await?;
+    Ok(back(cx, &domain))
+}
+
+/// The test email form: the mailbox it comes from, and who it goes to.
+#[derive(Deserialize)]
+struct TestEmailForm {
+    mailbox_id: u64,
+    to: String,
+}
+
+/// Sends a test email from one of the domain's mailboxes.
+#[route(POST "./send-test-email")]
+async fn send_test_email(cx: &Cx, Form(form): Form<TestEmailForm>) -> Result<SeeOther> {
+    let domain = current_domain(cx).await?;
+    let mailbox = mailbox_of(cx, &domain, form.mailbox_id).await?;
+    if let Err(problem) = email::send_test(&db(cx), Sender::get(cx), &mailbox.address, &form.to).await? {
+        return Err(bad_request(problem).into());
+    }
+    Ok(back(cx, &domain))
+}
+
+/// The member form.
+#[derive(Deserialize)]
+struct MemberForm {
+    mailbox_id: u64,
+    address: String,
+}
+
+/// Adds a member to one of the domain's mailboxes.
+#[route(POST "./add-member")]
+async fn add_member(cx: &Cx, Form(form): Form<MemberForm>) -> Result<SeeOther> {
+    let domain = current_domain(cx).await?;
+    let mailbox = mailbox_of(cx, &domain, form.mailbox_id).await?;
+    if let Err(problem) = MailboxMember::add(&db(cx), &mailbox, &form.address).await? {
+        return Err(bad_request(problem).into());
+    }
+    Ok(back(cx, &domain))
+}
+
+/// A form that names a member of a mailbox.
+#[derive(Deserialize)]
+struct ChosenMember {
+    mailbox_id: u64,
+    id: u64,
+}
+
+/// Removes a member of one of the domain's mailboxes.
+#[route(POST "./remove-member")]
+async fn remove_member(cx: &Cx, Form(form): Form<ChosenMember>) -> Result<SeeOther> {
+    let domain = current_domain(cx).await?;
+    let mailbox = mailbox_of(cx, &domain, form.mailbox_id).await?;
+    let member = MailboxMember::find_of(&db(cx), &mailbox, form.id).await?.ok_or_not_found()?;
+    member.remove(&db(cx)).await?;
+    Ok(back(cx, &domain))
+}

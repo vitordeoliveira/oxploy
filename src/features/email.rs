@@ -1,7 +1,7 @@
-//! Email services: the domains a project receives email for, on this server's mail
-//! server, and the mailboxes at each. The mail server itself, the hostname other mail
-//! servers know it by and its DNS records, is the server's: see
-//! [`mail_server`](super::mail_server).
+//! An organization's email: the domains it receives email for, on this server's mail
+//! server, and the mailboxes at each. Any of its projects may use them. The mail server
+//! itself, the hostname other mail servers know it by and its DNS records, is the
+//! server's: see [`mail_server`](super::mail_server).
 //!
 //! A mailbox is an address that receives email, such as `sales@example.com`. Its
 //! members are people's addresses elsewhere, such as their Gmail, which will get a copy
@@ -9,7 +9,7 @@
 //!
 //! Email comes in only for these mailboxes, and for `postmaster` at each domain, which
 //! RFC 5321 asks every mail server to take. A domain may also have a catch-all: one of
-//! the service's mailboxes, which receives the email to the domain's addresses that no
+//! the organization's mailboxes, which receives the email to the domain's addresses that no
 //! mailbox has. It is off at first, since it takes in the spam sent to made-up
 //! addresses too. The mail server itself has two mailboxes
 //! too, at its hostname, with members of their own: [`SERVER_MAILBOXES`]. Any other
@@ -44,7 +44,7 @@ const POSTMASTER: &str = "postmaster";
 /// record receives at its A record.
 pub const SERVER_MAILBOXES: [&str; 2] = [POSTMASTER, "abuse"];
 
-/// A domain whose email an Email service receives. Its MX record points to the mail
+/// A domain whose email an organization receives. Its MX record points to the mail
 /// server's hostname.
 #[derive(Debug, toasty::Model)]
 pub struct EmailDomain {
@@ -53,13 +53,13 @@ pub struct EmailDomain {
     pub id: u64,
 
     #[index]
-    pub service_id: u64,
+    pub organization_id: u64,
 
-    /// In lowercase, such as `example.com`. A domain belongs to one service at most.
+    /// In lowercase, such as `example.com`. A domain belongs to one organization at most.
     #[unique]
     pub name: String,
 
-    /// The service's mailbox that receives email to the domain's addresses that no
+    /// The organization's mailbox that receives email to the domain's addresses that no
     /// mailbox has, or `None` while they are refused.
     pub catch_all_mailbox_id: Option<u64>,
 
@@ -67,7 +67,7 @@ pub struct EmailDomain {
     pub created_at: i64,
 }
 
-/// An address that receives email, at one of a service's domains.
+/// An address that receives email, at one of an organization's domains.
 #[derive(Debug, toasty::Model)]
 pub struct Mailbox {
     #[key]
@@ -75,7 +75,7 @@ pub struct Mailbox {
     pub id: u64,
 
     #[index]
-    pub service_id: u64,
+    pub organization_id: u64,
 
     #[index]
     pub domain_id: u64,
@@ -137,7 +137,7 @@ pub enum Delivery {
     CatchAll,
     /// The domain is received here, but no mailbox has the address.
     NoSuchMailbox,
-    /// No Email service receives the domain.
+    /// No organization receives the domain.
     OtherDomain,
 }
 
@@ -287,23 +287,23 @@ pub async fn server_mailboxes(
     Ok(mailboxes)
 }
 
-/// What an Email service holds: its domains, and its mailboxes with their members, each
-/// in alphabetical order.
+/// An organization's email: its domains, and its mailboxes with their members, each in
+/// alphabetical order.
 pub struct Mail {
     pub domains: Vec<EmailDomain>,
     pub mailboxes: Vec<(Mailbox, Vec<MailboxMember>)>,
 }
 
 impl Mail {
-    /// What the service of `service_id` holds.
-    pub async fn of(db: &Db, service_id: u64) -> toasty::Result<Mail> {
+    /// The email of the organization of `organization_id`.
+    pub async fn of(db: &Db, organization_id: u64) -> toasty::Result<Mail> {
         let mut db = db.clone();
-        let mut domains = EmailDomain::filter_by_service_id(service_id)
+        let mut domains = EmailDomain::filter_by_organization_id(organization_id)
             .exec(&mut db)
             .await?;
         domains.sort_by(|a, b| a.name.cmp(&b.name));
         let mut mailboxes = Vec::new();
-        let mut found = Mailbox::filter_by_service_id(service_id)
+        let mut found = Mailbox::filter_by_organization_id(organization_id)
             .exec(&mut db)
             .await?;
         found.sort_by(|a, b| a.address.cmp(&b.address));
@@ -316,23 +316,15 @@ impl Mail {
         }
         Ok(Mail { domains, mailboxes })
     }
-
-    /// The names of the service's domains.
-    pub fn domain_names(&self) -> Vec<String> {
-        self.domains
-            .iter()
-            .map(|domain| domain.name.clone())
-            .collect()
-    }
 }
 
 impl EmailDomain {
-    /// Adds `name` to the service of `service_id`. Returns what is wrong instead, adding
-    /// nothing, when it is no domain, another service has it, or it is the mail server's
-    /// hostname, whose mailboxes are the server's.
+    /// Adds `name` to the organization of `organization_id`. Returns what is wrong
+    /// instead, adding nothing, when it is no domain, another organization has it, or it
+    /// is the mail server's hostname, whose mailboxes are the server's.
     pub async fn add(
         db: &Db,
-        service_id: u64,
+        organization_id: u64,
         name: &str,
     ) -> toasty::Result<Result<EmailDomain, String>> {
         let Some(name) = normalize_host(name.trim().trim_end_matches('.')) else {
@@ -346,7 +338,7 @@ impl EmailDomain {
             .is_some_and(|server| server.host == name)
         {
             return Ok(Err(format!(
-                "{name} is the mail server's own hostname. Its postmaster and abuse mailboxes are in Settings"
+                "{name} is the mail server's own hostname. Its postmaster and abuse mailboxes are on the Mail server page"
             )));
         }
         let mut db = db.clone();
@@ -355,16 +347,16 @@ impl EmailDomain {
             .exec(&mut db)
             .await?
         {
-            return Ok(Err(if taken.service_id == service_id {
+            return Ok(Err(if taken.organization_id == organization_id {
                 format!("{name} is here already")
             } else {
-                format!("{name} receives email in another Email service")
+                format!("{name} receives email in another organization")
             }));
         }
         // A domain added again gets a new key, whoever had it before.
         DkimKey::forget(&db, &name).await?;
         let domain = toasty::create!(EmailDomain {
-            service_id,
+            organization_id,
             name,
             catch_all_mailbox_id: None,
             created_at: now(),
@@ -374,25 +366,25 @@ impl EmailDomain {
         Ok(Ok(domain))
     }
 
-    /// The domain of `id`, if the service of `service_id` has it.
-    pub async fn find_of(db: &Db, service_id: u64, id: u64) -> toasty::Result<Option<EmailDomain>> {
+    /// The domain of `id`, if the organization of `organization_id` has it.
+    pub async fn find_of(db: &Db, organization_id: u64, id: u64) -> toasty::Result<Option<EmailDomain>> {
         let domain = EmailDomain::filter_by_id(id)
             .first()
             .exec(&mut db.clone())
             .await?;
-        Ok(domain.filter(|domain| domain.service_id == service_id))
+        Ok(domain.filter(|domain| domain.organization_id == organization_id))
     }
 
     /// Sends the email to the domain's addresses that no mailbox has to `mailbox`, which
-    /// must be the service's, or refuses it again with `None`. Returns what is wrong
+    /// must be the organization's, or refuses it again with `None`. Returns what is wrong
     /// instead, changing nothing.
     pub async fn set_catch_all(
         mut self,
         db: &Db,
         mailbox: Option<&Mailbox>,
     ) -> toasty::Result<Result<(), String>> {
-        if mailbox.is_some_and(|mailbox| mailbox.service_id != self.service_id) {
-            return Ok(Err("Choose one of this service's mailboxes".to_owned()));
+        if mailbox.is_some_and(|mailbox| mailbox.organization_id != self.organization_id) {
+            return Ok(Err("Choose one of this organization's mailboxes".to_owned()));
         }
         self.update()
             .catch_all_mailbox_id(mailbox.map(|mailbox| mailbox.id))
@@ -419,9 +411,10 @@ impl EmailDomain {
         Ok(())
     }
 
-    /// Deletes every domain of the service of `service_id`, with their mailboxes.
-    pub async fn remove_all(db: &Db, service_id: u64) -> toasty::Result<()> {
-        for domain in EmailDomain::filter_by_service_id(service_id)
+    /// Deletes every domain of the organization of `organization_id`, with their
+    /// mailboxes.
+    pub async fn remove_all(db: &Db, organization_id: u64) -> toasty::Result<()> {
+        for domain in EmailDomain::filter_by_organization_id(organization_id)
             .exec(&mut db.clone())
             .await?
         {
@@ -433,15 +426,15 @@ impl EmailDomain {
 
 impl Mailbox {
     /// Makes the mailbox `local_part@<domain>` at the domain of `domain_id`, which must be
-    /// the service's. Returns what is wrong instead, making nothing.
+    /// the organization's. Returns what is wrong instead, making nothing.
     pub async fn add(
         db: &Db,
-        service_id: u64,
+        organization_id: u64,
         domain_id: u64,
         local_part: &str,
     ) -> toasty::Result<Result<Mailbox, String>> {
-        let Some(domain) = EmailDomain::find_of(db, service_id, domain_id).await? else {
-            return Ok(Err("Choose one of this service's domains".to_owned()));
+        let Some(domain) = EmailDomain::find_of(db, organization_id, domain_id).await? else {
+            return Ok(Err("Choose one of this organization's domains".to_owned()));
         };
         let Some(local) = self::local_part(local_part) else {
             return Ok(Err(format!(
@@ -460,7 +453,7 @@ impl Mailbox {
             return Ok(Err(format!("{address} exists already")));
         }
         let mailbox = toasty::create!(Mailbox {
-            service_id,
+            organization_id,
             domain_id,
             address,
             created_at: now(),
@@ -470,19 +463,19 @@ impl Mailbox {
         Ok(Ok(mailbox))
     }
 
-    /// The mailbox of `id`, if the service of `service_id` has it.
-    pub async fn find_of(db: &Db, service_id: u64, id: u64) -> toasty::Result<Option<Mailbox>> {
+    /// The mailbox of `id`, if the organization of `organization_id` has it.
+    pub async fn find_of(db: &Db, organization_id: u64, id: u64) -> toasty::Result<Option<Mailbox>> {
         let mailbox = Mailbox::filter_by_id(id)
             .first()
             .exec(&mut db.clone())
             .await?;
-        Ok(mailbox.filter(|mailbox| mailbox.service_id == service_id))
+        Ok(mailbox.filter(|mailbox| mailbox.organization_id == organization_id))
     }
 
     /// Deletes the mailbox with its members, and turns off the catch-all of each domain
     /// it was the catch-all of. What it received stays in `mail.db`.
     pub async fn remove(self, db: &Db) -> toasty::Result<()> {
-        for domain in EmailDomain::filter_by_service_id(self.service_id)
+        for domain in EmailDomain::filter_by_organization_id(self.organization_id)
             .exec(&mut db.clone())
             .await?
         {
@@ -686,7 +679,7 @@ mod tests {
             "only at the hostname itself"
         );
 
-        // No Email service may take the hostname.
+        // No organization may take the hostname.
         toasty::create!(MailServer {
             host: HOST.to_owned(),
             created_at: now(),
@@ -756,7 +749,7 @@ mod tests {
                 .await
                 .unwrap()
                 .is_err(),
-            "a project's mailbox refuses the hostname too"
+            "an organization's mailbox refuses the hostname too"
         );
 
         let mailboxes = server_mailboxes(db).await.unwrap();
@@ -819,7 +812,7 @@ mod tests {
                 .await
                 .unwrap()
                 .is_err(),
-            "another service's mailbox"
+            "another organization's mailbox"
         );
         find()
             .await
@@ -864,7 +857,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_domain_and_an_address_belong_to_one_service() {
+    async fn a_domain_and_an_address_belong_to_one_organization() {
         let test = TestDb::new().await;
         let db = &test.db;
         let domain = EmailDomain::add(db, 1, "example.com")
@@ -908,7 +901,7 @@ mod tests {
                 .await
                 .unwrap()
                 .is_err(),
-            "not service 2's domain"
+            "not organization 2's domain"
         );
         for bad in ["", ".sales", "sales.", "sa..les", "sa les", "ação"] {
             assert!(
@@ -944,7 +937,8 @@ mod tests {
         );
 
         let mail = Mail::of(db, 1).await.unwrap();
-        assert_eq!(mail.domain_names(), ["example.com"]);
+        assert_eq!(mail.domains.len(), 1);
+        assert_eq!(mail.domains[0].name, "example.com");
         assert_eq!(mail.mailboxes.len(), 1);
         assert_eq!(mail.mailboxes[0].1.len(), 1);
 
@@ -981,7 +975,7 @@ mod tests {
                 .is_none()
         );
 
-        // Added again, by whichever service, it gets a new key.
+        // Added again, by whichever organization, it gets a new key.
         EmailDomain::add(db, 2, "example.com").await.unwrap().unwrap();
         assert_ne!(
             DkimKey::of(db, "example.com").await.unwrap().public_key,

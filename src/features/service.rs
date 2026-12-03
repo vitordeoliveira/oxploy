@@ -1,6 +1,5 @@
 //! Services, the Rust apps a project deploys, stored in the database. A project may also
-//! have external MCP servers, which oxploy only calls, and Email services, which receive
-//! email for the project's domains: see [`email`](super::email).
+//! have external MCP servers, which oxploy only calls.
 
 use std::collections::HashSet;
 
@@ -14,7 +13,6 @@ use super::caddy::Caddy;
 use super::databases::{self, ManagedDatabase};
 use super::deploy::Deployer;
 use super::domain::Domain;
-use super::email::EmailDomain;
 use super::environment::{self, EnvironmentError};
 use super::github::is_repository_name;
 use super::mcp::McpTokenTool;
@@ -168,8 +166,9 @@ pub enum ServiceKind {
     App,
     /// An MCP server that runs elsewhere, which oxploy only calls, at its URL.
     ExternalMcp,
-    /// The domains whose email the mail server receives for the project, with their
-    /// mailboxes. Nothing to build or run.
+    /// What an Email service was, before an organization's email had a page of its own.
+    /// None is left: the migration that gave their domains to the organizations deleted
+    /// them. It stays because a toasty enum cannot lose a variant.
     Email,
 }
 
@@ -352,17 +351,6 @@ impl Service {
             .map(Ok)
     }
 
-    /// Creates an Email service in `project`. Returns `None`, creating nothing, if the
-    /// details are invalid.
-    pub async fn add_email(cx: &Cx, project: &Project, details: &Details<'_>) -> Result<Option<Service>> {
-        let Some((name, description)) = details.normalize() else {
-            return Ok(None);
-        };
-        Self::insert(cx, project, name, description, ServiceKind::Email, None)
-            .await
-            .map(Some)
-    }
-
     /// Changes where an external MCP server answers and the token it takes, keeping the
     /// token when `token` is `None`. Returns why not instead, changing nothing, if the
     /// URL or the token are not valid.
@@ -398,11 +386,6 @@ impl Service {
     /// Whether it is an MCP server that runs elsewhere, rather than an app.
     pub fn is_external(&self) -> bool {
         self.kind == Some(ServiceKind::ExternalMcp)
-    }
-
-    /// Whether it is an Email service, rather than an app.
-    pub fn is_email(&self) -> bool {
-        self.kind == Some(ServiceKind::Email)
     }
 
     /// Whether it is an app that oxploy builds and runs.
@@ -733,7 +716,6 @@ impl Service {
     pub async fn remove(self, cx: &Cx) -> Result<()> {
         Deployer::get(cx).forget(&self).await?;
         Domain::remove_all(&db(cx), self.id).await?;
-        EmailDomain::remove_all(&db(cx), self.id).await?;
         McpTool::remove_all(&db(cx), self.id).await?;
         McpTokenTool::remove_all(&db(cx), self.id).await?;
         Caddy::get(cx).changed();

@@ -25,8 +25,8 @@ const DESCRIPTION: &str = "How the server is doing now. The machine: its name, \
     the deployments in progress, and what the panel, its builds and all the apps \
     together take. And how many apps are running, stopped, restarting after a crash, \
     crashing as they keep exiting soon after they start, \
-    deploying or never deployed, how many are external MCP servers that run \
-    elsewhere, and how many are Email services. CPU is the busy share of all CPUs together, from 0 to \
+    deploying or never deployed, and how many are external MCP servers that run \
+    elsewhere. CPU is the busy share of all CPUs together, from 0 to \
     100.";
 
 /// The tool's name, description and arguments, for `tools/list`.
@@ -62,13 +62,10 @@ pub async fn call(cx: &Cx, arguments: Value) -> topcoat::Result<Result<Value, St
         "deploying": 0,
         "not_deployed": 0,
         "external": 0,
-        "email": 0,
     });
     for service in &services {
         let code = if service.is_external() {
             "external"
-        } else if service.is_email() {
-            "email"
         } else {
             status_code(deployer.status(service))
         };

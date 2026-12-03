@@ -1,6 +1,5 @@
 //! The `list_services` tool: every app on the server, across organizations, with where
-//! it stands and what it takes now, every external MCP server, with its URL, and every
-//! Email service.
+//! it stands and what it takes now, and every external MCP server, with its URL.
 
 use std::collections::HashMap;
 
@@ -20,9 +19,9 @@ use crate::features::service::Service;
 /// The name agents call the tool by.
 pub const NAME: &str = "list_services";
 
-/// The statuses an app can be in, as the tools name them, and the ones of an external
-/// MCP server and of an Email service.
-const STATUSES: [&str; 8] = ["running", "stopped", "restarting", "crashing", "deploying", "not_deployed", "external", "email"];
+/// The statuses an app can be in, as the tools name them, and the one of an external
+/// MCP server.
+const STATUSES: [&str; 7] = ["running", "stopped", "restarting", "crashing", "deploying", "not_deployed", "external"];
 
 /// What the tool does, for the agent deciding whether to call it.
 const DESCRIPTION: &str = "Lists every app oxploy runs on this server, across all \
@@ -30,8 +29,7 @@ const DESCRIPTION: &str = "Lists every app oxploy runs on this server, across al
     which the other tools take; its status: running, stopped by a user, restarting \
     after it exited on its own, crashing when it keeps exiting soon after it starts, \
     deploying, or not_deployed yet, or external for an MCP \
-    server that runs elsewhere, which comes with its mcp_url and nothing oxploy runs, \
-    or email for an Email service, which receives email for the project's domains; \
+    server that runs elsewhere, which comes with its mcp_url and nothing oxploy runs; \
     the port it listens on \
     at 127.0.0.1 and the URLs of its domains; the release that runs, by deployment, \
     commit or GitHub release tag; the CPU and memory it takes now, with how many \
@@ -106,8 +104,6 @@ pub async fn call(cx: &Cx, arguments: Value) -> topcoat::Result<Result<Value, St
     for service in Service::all().exec(&mut db).await? {
         let status = if service.is_external() {
             "external"
-        } else if service.is_email() {
-            "email"
         } else {
             status_code(deployer.status(&service))
         };
@@ -150,13 +146,7 @@ pub async fn call(cx: &Cx, arguments: Value) -> topcoat::Result<Result<Value, St
                 "organization": organization,
                 "project": project.map(|project| &project.name),
                 "status": status,
-                "kind": if service.is_external() {
-                    "external_mcp"
-                } else if service.is_email() {
-                    "email"
-                } else {
-                    "app"
-                },
+                "kind": if service.is_external() { "external_mcp" } else { "app" },
                 "mcp_url": service.mcp_url.as_ref().filter(|_| service.is_external()),
                 "port": service.port,
                 "domains": domains.remove(&service.id).unwrap_or_default(),

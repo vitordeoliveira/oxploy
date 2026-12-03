@@ -1,5 +1,6 @@
 //! The signed-in area: a sidebar beside the page.
 
+pub mod email;
 pub mod git;
 pub mod mail_server;
 pub mod mcp;
@@ -138,6 +139,7 @@ async fn layout(cx: &Cx, slot: Slot<'_>) -> Result<impl View> {
     let projects_url = projects.resolve(cx);
     let git_url = href!(git::page).resolve(cx);
     let mcp_url = href!(mcp::page).resolve(cx);
+    let email_url = href!(email::page).resolve(cx);
     let monitoring_url = href!(monitoring::page).resolve(cx);
     let oxploy_url = href!(monitoring::oxploy::page).resolve(cx);
     let settings_url = href!(settings::page).resolve(cx);
@@ -145,9 +147,15 @@ async fn layout(cx: &Cx, slot: Slot<'_>) -> Result<impl View> {
     let mail_server_url = href!(mail_server::page).resolve(cx);
     // Pages about the whole server are only for the user who owns it.
     let owns_server = signed_in.user.role == Role::SuperAdmin;
-    // The mail server's page opens once it is turned on in Settings. Until then its link
-    // shows, greyed out, so that the super admin knows there is one.
-    let mail_on = owns_server && MailServer::get_in(&db(cx)).await?.is_some();
+    // The mail server's page and the organization's email open once the mail server is
+    // turned on in Settings. Until then their links show, greyed out, so that everyone
+    // knows there is email.
+    let mail_on = MailServer::get_in(&db(cx)).await?.is_some();
+    let email_off_title = if owns_server {
+        "Email: turn the mail server on in Settings"
+    } else {
+        "Email: the mail server is off"
+    };
     // The update dialog, open while an update installs, as after starting one.
     let updating = signal(cx, || owns_server && Updater::get(cx).is_installing());
     // How many times a page asked GitHub for the latest release, which renders the
@@ -169,6 +177,7 @@ async fn layout(cx: &Cx, slot: Slot<'_>) -> Result<impl View> {
     let in_projects = within(&projects_url);
     let in_git = within(&git_url);
     let in_mcp = within(&mcp_url);
+    let in_email = within(&email_url);
     // The breadcrumb names what the page is about: the whole server, or something of
     // the active organization, down to the open project and service.
     let trail = if in_settings {
@@ -187,6 +196,10 @@ async fn layout(cx: &Cx, slot: Slot<'_>) -> Result<impl View> {
         vec![("Git".to_owned(), git_url.clone())]
     } else if in_mcp {
         vec![("MCP".to_owned(), mcp_url.clone())]
+    } else if in_email {
+        let mut trail = vec![("Email".to_owned(), email_url.clone())];
+        trail.extend(email::trail(cx).await?);
+        trail
     } else {
         let mut trail = vec![("Projects".to_owned(), projects_url.clone())];
         trail.extend(projects::trail(cx).await?);
@@ -252,6 +265,29 @@ async fn layout(cx: &Cx, slot: Slot<'_>) -> Result<impl View> {
                                     <span>"MCP"</span>
                                 )
                             )
+                            if mail_on {
+                                sidebar_menu_item(
+                                    sidebar_menu_button(
+                                        href: Some(&email_url),
+                                        active: in_email,
+                                        tooltip: Some("Email"),
+                                        attrs: attributes! { class=(CURRENT_PAGE) },
+                                        icon(data: iconify_icon!("lucide:at-sign"))
+                                        <span>"Email"</span>
+                                    )
+                                )
+                            } else {
+                                // A disabled button takes no pointer, so the item under it
+                                // shows why.
+                                sidebar_menu_item(
+                                    attrs: attributes! { title=(email_off_title) },
+                                    sidebar_menu_button(
+                                        attrs: attributes! { disabled="" },
+                                        icon(data: iconify_icon!("lucide:at-sign"))
+                                        <span>"Email"</span>
+                                    )
+                                )
+                            }
                         )
                     )
                     if owns_server {

@@ -9,7 +9,7 @@
 //!   neither, and where it reports on them. It starts at `p=none`, which only reports.
 //!
 //! A domain sends only once its DKIM record holds its key: that proves the domain is
-//! whoever adds it to an Email service, since anyone could type it there. SPF and DMARC
+//! whoever adds it to an organization, since anyone could type it there. SPF and DMARC
 //! are up to the domain, and the page says what they lack.
 //!
 //! Each is looked up at the DNS servers in charge of the name, as the mail server's

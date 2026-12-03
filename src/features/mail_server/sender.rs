@@ -717,7 +717,7 @@ mod tests {
         );
         receiver.stop().await;
 
-        // Its Email service lists only its own.
+        // Its organization lists only its own.
         assert_eq!(
             sender
                 .sent_from(vec!["sender.example".to_owned()])

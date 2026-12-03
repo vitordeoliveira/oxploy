@@ -1,8 +1,7 @@
 //! One service, with a tab for each part of deploying it. The tabs that have nothing
-//! yet say what they will hold. An external MCP server and an Email service have
-//! nothing to deploy, so each has a page of its own instead.
+//! yet say what they will hold. An external MCP server has nothing to deploy, so it has
+//! a page of its own instead.
 
-pub(crate) mod email;
 mod general;
 mod history;
 mod hosts;
@@ -37,7 +36,6 @@ use topcoat::{
 };
 
 use super::super::{ProjectId, current_project};
-use email::email_page;
 use crate::app::dashboard::{back, require_organization};
 use crate::app::dashboard::projects::{
     DetailsForm, INVALID_DETAILS, created_at, delete_dialog, deploy_status, details_dialog,
@@ -245,13 +243,12 @@ pub async fn page() -> Result<impl View> {
 /// variables that could not be saved, to show again on the Environment tab.
 ///
 /// An external MCP server has nothing to build, run or route, so its page is its MCP
-/// tab alone, without the others, and an Email service's is its domains and mailboxes.
+/// tab alone, without the others.
 #[component]
 async fn service_view(cx: &Cx, tab: ServiceTab, #[default] draft: Option<&Draft>) -> Result<impl View> {
     let (project, service) = current_service(cx).await?;
     let external = service.is_external();
-    let email = service.is_email();
-    if external && !matches!(tab, ServiceTab::General | ServiceTab::Mcp) || email && tab != ServiceTab::General {
+    if external && !matches!(tab, ServiceTab::General | ServiceTab::Mcp) {
         return Err(not_found().into());
     }
     let editing = signal(cx, || false);
@@ -273,8 +270,6 @@ async fn service_view(cx: &Cx, tab: ServiceTab, #[default] draft: Option<&Draft>
                     <span class="flex size-11 shrink-0 items-center justify-center rounded-xl bg-primary/10 text-primary">
                         if external {
                             icon(data: iconify_icon!("lucide:plug"), size: 22)
-                        } else if email {
-                            icon(data: iconify_icon!("lucide:mail"), size: 22)
                         } else if service.runs_in_docker() {
                             icon(data: iconify_icon!("lucide:container"), size: 22)
                         } else {
@@ -286,8 +281,6 @@ async fn service_view(cx: &Cx, tab: ServiceTab, #[default] draft: Option<&Draft>
                             <h1 class="truncate text-2xl font-semibold tracking-tight">(&service.name)</h1>
                             if external {
                                 external_badge()
-                            } else if email {
-                                email_badge()
                             } else {
                                 service_status(project_id: project_id, service_id: service_id, local: local)
                             }
@@ -330,8 +323,6 @@ async fn service_view(cx: &Cx, tab: ServiceTab, #[default] draft: Option<&Draft>
             </div>
             if external {
                 mcp_tab(project: &project, service: &service)
-            } else if email {
-                email_page(project: &project, service: &service)
             } else {
             tabs(
                 attrs: attributes! { class="flex-1" },
@@ -407,13 +398,7 @@ async fn service_view(cx: &Cx, tab: ServiceTab, #[default] draft: Option<&Draft>
             open: &deleting,
             title: "Delete service",
             name: &service.name,
-            consequence: if external {
-                String::new()
-            } else if email {
-                " with its domains and mailboxes, whose email is refused from then on. What they received stays".to_owned()
-            } else {
-                " with the files in its storage".to_owned()
-            },
+            consequence: if external { String::new() } else { " with the files in its storage".to_owned() },
             action: href!(remove, ProjectId(project.id), ServiceId(service.id)).resolve(cx)
         )
     })
@@ -458,17 +443,6 @@ pub(crate) async fn external_badge() -> Result<impl View> {
         <span class="inline-flex items-center gap-1.5 rounded-full border border-border px-2.5 py-0.5 text-xs text-muted-foreground">
             icon(data: iconify_icon!("lucide:globe"), size: 12)
             "External MCP"
-        </span>
-    })
-}
-
-/// What an Email service's page shows in place of an app's status.
-#[component]
-pub(crate) async fn email_badge() -> Result<impl View> {
-    Ok(view! {
-        <span class="inline-flex items-center gap-1.5 rounded-full border border-border px-2.5 py-0.5 text-xs text-muted-foreground">
-            icon(data: iconify_icon!("lucide:mail"), size: 12)
-            "Email"
         </span>
     })
 }

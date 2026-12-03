@@ -194,7 +194,7 @@ pub async fn page(cx: &Cx) -> Result<impl View> {
             )
             settings_card(
                 title: "Mail server",
-                text: "Receives and sends email for the domains of the projects' Email services, which hold their mailboxes, and for its own postmaster and abuse. It needs a hostname of its own: the name other mail servers know this server by.",
+                text: "Receives and sends email for the organizations' domains, which each adds with its mailboxes on its Email page, and for its own postmaster and abuse. It needs a hostname of its own: the name other mail servers know this server by.",
                 if let Some(mail) = &mail {
                     <div class="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-border p-4">
                         <div class="flex min-w-0 flex-col gap-0.5">

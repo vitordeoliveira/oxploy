@@ -17,10 +17,10 @@ use topcoat::{
     view::{View, attributes, component, element_id, view},
 };
 
+use super::email::mailbox_members;
 use super::projects::created_at;
 use super::require_server_owner;
 use super::settings;
-use crate::app::dashboard::projects::project_id::services::service_id::email::mailbox_members;
 use crate::app::dashboard::projects::project_id::services::service_id::settings_card;
 use crate::components::button::button;
 use crate::components::copy_text::copy_text;
@@ -61,14 +61,14 @@ pub async fn page(cx: &Cx) -> Result<impl View> {
         "From postmaster@{host}, signed with the hostname's DKIM key. Send it to a Gmail address, then open it there with Show original to see whether SPF, DKIM and DMARC passed."
     );
     let received_text = format!(
-        "The last {}, for the server's mailboxes and every Email service, the newest first. oxploy keeps every message as it arrived, in mail.db in its data folder, with whether its sender passed SPF, DKIM and DMARC. None is refused for failing them yet.",
+        "The last {}, for the server's mailboxes and every organization's domains, the newest first. oxploy keeps every message as it arrived, in mail.db in its data folder, with whether its sender passed SPF, DKIM and DMARC. None is refused for failing them yet.",
         receiver::LISTED
     );
     let received_empty = format!(
-        "Nothing yet. Reload the page after sending an email to postmaster@{host}, or to a mailbox of a project's Email service."
+        "Nothing yet. Reload the page after sending an email to postmaster@{host}, or to a mailbox of an organization's domain."
     );
     let sent_text = format!(
-        "The last {}, from the server's postmaster and every Email service, with what each receiving server said. Reload the page to follow one. When a server says to try later, or cannot be reached, oxploy tries again for up to 5 days.",
+        "The last {}, from the server's postmaster and every organization's domains, with what each receiving server said. Reload the page to follow one. When a server says to try later, or cannot be reached, oxploy tries again for up to 5 days.",
         sender::LISTED
     );
 
@@ -79,7 +79,7 @@ pub async fn page(cx: &Cx) -> Result<impl View> {
                 if let Some(mail) = &mail {
                     <p class="max-w-2xl text-sm text-muted-foreground">
                         "Receives and sends email at " <span class="font-mono text-foreground">(&mail.host)</span>
-                        " for the domains of the projects' Email services, and for its own postmaster and abuse. Turned on "
+                        " for the organizations' domains, which each adds on its Email page, and for its own postmaster and abuse. Turned on "
                         created_at(seconds: mail.created_at)
                         " in " <a href=(&settings_url) class="font-medium text-foreground underline underline-offset-4">"Settings"</a>
                         ", where it is turned off too."
@@ -368,7 +368,7 @@ pub(crate) async fn sending_records(
 /// A DNS record to create, with buttons that copy its name and value, and what the DNS
 /// says now.
 #[component]
-async fn dns_record(kind: &str, name: &str, value: &str, check: &Check, #[default] note: &str) -> Result<impl View> {
+pub(crate) async fn dns_record(kind: &str, name: &str, value: &str, check: &Check, #[default] note: &str) -> Result<impl View> {
     Ok(view! {
         <div class="flex flex-col gap-2 p-4">
             <div class="flex flex-wrap items-center gap-2">
@@ -392,12 +392,12 @@ async fn mx_record(host: &str) -> Result<impl View> {
         <div class="flex flex-col gap-2 p-4">
             <div class="flex flex-wrap items-center gap-2">
                 <span class="rounded bg-muted px-1.5 py-0.5 font-mono text-xs font-medium">"MX"</span>
-                <span class="text-sm text-muted-foreground">"Each domain of an Email service"</span>
+                <span class="text-sm text-muted-foreground">"Each email domain"</span>
                 icon(data: iconify_icon!("lucide:arrow-right"), size: 14, attrs: attributes! { class="shrink-0 text-muted-foreground" })
                 copy_text(text: host)
             </div>
             <p class="text-xs text-muted-foreground">
-                "With priority 10. Add the domain to an Email service of a project, with its mailboxes: email comes in only for those and for postmaster, and any other address is refused, unless the domain has a catch-all. To try it, use a subdomain, such as test.example.com: the domain's own email stays where it is."
+                "With priority 10. Add the domain on the Email page of its organization, with its mailboxes: email comes in only for those and for postmaster, and any other address is refused, unless the domain has a catch-all. To try it, use a subdomain, such as test.example.com: the domain's own email stays where it is."
             </p>
         </div>
     })

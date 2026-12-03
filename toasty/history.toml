@@ -159,3 +159,8 @@ snapshot_name = "0030_snapshot.toml"
 id = 9074954972772394208
 name = "0031_add_service_position.sql"
 snapshot_name = "0031_snapshot.toml"
+
+[[migrations]]
+id = 3904801037870777060
+name = "0032_move_email_to_organizations.sql"
+snapshot_name = "0032_snapshot.toml"

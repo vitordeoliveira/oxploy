@@ -2,6 +2,7 @@
 
 use topcoat::{Result, context::Cx};
 
+use super::email::EmailDomain;
 use super::github::GithubApp;
 use super::mcp::McpToken;
 use super::project::Project;
@@ -136,7 +137,7 @@ impl Organization {
         Ok(true)
     }
 
-    /// Deletes the organization with its projects and GitHub Apps. Returns `false`, deleting nothing, if
+    /// Deletes the organization with its projects, GitHub Apps and email domains. Returns `false`, deleting nothing, if
     /// it is the owner's last one, since a user always has at least one.
     ///
     /// When it was the owner's default, their oldest remaining organization takes over.
@@ -155,6 +156,7 @@ impl Organization {
         }
         Project::remove_all_in(cx, self.id).await?;
         GithubApp::remove_all_in(cx, self.id).await?;
+        EmailDomain::remove_all(&db(cx), self.id).await?;
         McpToken::remove_all_in(cx, self.id).await?;
         Organization::filter_by_id(self.id)
             .delete()
