@@ -1,6 +1,7 @@
-//! An Email service's page: the domains whose email it receives, with the MX record each
-//! needs, their mailboxes with their members, and what came in. It has nothing to build
-//! or run, so it has no tabs. See [`email`](crate::features::email).
+//! An Email service's page: the domains whose email it receives and sends, with the DNS
+//! records each needs, their mailboxes with their members, a test email, and what came
+//! in and went out. It has nothing to build or run, so it has no tabs. See
+//! [`email`](crate::features::email).
 
 use serde::Deserialize;
 use topcoat::{
@@ -19,7 +20,9 @@ use topcoat::{
 use super::super::super::ProjectId;
 use super::{ServiceId, ServiceTab, current_service, settings_card};
 use crate::app::dashboard::require_organization;
-use crate::app::dashboard::settings::{self, Check, check_line, received_list};
+use crate::app::dashboard::settings::{
+    self, Check, check_line, dkim_check, dmarc_check, received_list, sending_records, sent_list, spf_check,
+};
 use crate::components::alert_dialog::alert_dialog;
 use crate::components::button::{ButtonSize, ButtonVariant, button};
 use crate::components::copy_text::copy_text;
@@ -28,9 +31,12 @@ use crate::components::field::{field, field_description, field_label};
 use crate::components::input::input;
 use crate::components::select::select;
 use crate::db::db;
-use crate::features::email::{EmailDomain, MAX_ADDRESS, MAX_LOCAL_PART, Mail, Mailbox, MailboxMember};
+use crate::features::caddy::Caddy;
+use crate::features::email::{self, EmailDomain, MAX_ADDRESS, MAX_LOCAL_PART, Mail, Mailbox, MailboxMember};
+use crate::features::mail_server::dkim::DkimKey;
 use crate::features::mail_server::receiver::Receiver;
-use crate::features::mail_server::{self, MailServer, Mx};
+use crate::features::mail_server::sender::Sender;
+use crate::features::mail_server::{self, MailServer, Mx, records};
 use crate::features::project::Project;
 use crate::features::service::Service;
 
@@ -41,6 +47,10 @@ pub async fn email_page(cx: &Cx, project: &Project, service: &Service) -> Result
     let server = MailServer::get_in(&db(cx)).await?;
     let (messages, error) = match Receiver::get(cx).received_for(mail.domain_names()).await {
         Ok(messages) => (messages, String::new()),
+        Err(error) => (Vec::new(), error),
+    };
+    let (sent, sent_error) = match Sender::get(cx).sent_from(mail.domain_names()).await {
+        Ok(sent) => (sent, String::new()),
         Err(error) => (Vec::new(), error),
     };
     let (project_id, service_id) = (project.id, service.id);
@@ -138,7 +148,7 @@ pub async fn email_page(cx: &Cx, project: &Project, service: &Service) -> Result
         <div class="flex flex-col gap-6">
             settings_card(
                 title: "Domains",
-                text: "The domains whose email this service receives. Each one's MX record points to the mail server, which takes email only for the mailboxes below and for postmaster, or for any address once the domain has a catch-all.",
+                text: "The domains whose email this service receives and sends. Each one's MX record points to the mail server, which takes email only for the mailboxes below and for postmaster, or for any address once the domain has a catch-all. Its TXT records let it send.",
                 if host.is_none() {
                     <p class="flex items-start gap-2 rounded-lg bg-muted px-4 py-3 text-sm">
                         icon(data: iconify_icon!("lucide:triangle-alert"), size: 16, attrs: attributes! { class="mt-0.5 shrink-0 text-amber-700 dark:text-amber-400" })
@@ -191,7 +201,7 @@ pub async fn email_page(cx: &Cx, project: &Project, service: &Service) -> Result
             )
             settings_card(
                 title: "Mailboxes",
-                text: "The addresses that receive email. Their members will get a copy of what each receives at their own address, such as a Gmail one, and reply from there, once oxploy sends email. Until then, read it below.",
+                text: "The addresses that receive email. Their members will get a copy of what each receives at their own address, such as a Gmail one, and reply from there, once oxploy forwards email. Until then, read it below.",
                 if mail.domains.is_empty() {
                     <p class="rounded-lg border border-dashed border-border p-4 text-sm text-muted-foreground">
                         "Add a domain first, for the mailboxes to be at."
@@ -254,6 +264,11 @@ pub async fn email_page(cx: &Cx, project: &Project, service: &Service) -> Result
                 }
             )
             settings_card(
+                title: "Send a test email",
+                text: "From one of the mailboxes, signed with the DKIM key of its domain. It goes out once the domain's DKIM record holds the key.",
+                test_email_form(project_id: project.id, service_id: service.id)
+            )
+            settings_card(
                 title: "Received",
                 text: "What came in for this service's domains, the newest first, with whether each sender passed SPF, DKIM and DMARC.",
                 received_list(
@@ -261,6 +276,11 @@ pub async fn email_page(cx: &Cx, project: &Project, service: &Service) -> Result
                     error: &error,
                     empty: "Nothing yet. Reload the page after sending an email to one of the mailboxes."
                 )
+            )
+            settings_card(
+                title: "Sent",
+                text: "What this service's mailboxes sent, the newest first, with what each receiving server said. Reload the page to follow one. When a server says to try later, or cannot be reached, oxploy tries again for up to 5 days.",
+                sent_list(messages: &sent, error: &sent_error, empty: "Nothing yet. Send a test email above.")
             )
         </div>
         #[key(domain.id)]
@@ -288,8 +308,8 @@ pub async fn email_page(cx: &Cx, project: &Project, service: &Service) -> Result
     })
 }
 
-/// One domain: the MX record it needs, where it points now, its catch-all among the
-/// service's `mailboxes`, and its button.
+/// One domain: the MX record it needs and where it points now, the TXT records it needs
+/// to send, its catch-all among the service's `mailboxes`, and its button.
 #[component]
 async fn domain_row(
     cx: &Cx,
@@ -330,6 +350,7 @@ async fn domain_row(
                     <span class="text-xs text-muted-foreground">"priority 10"</span>
                 </div>
                 mx_status(project_id: project_id, service_id: service_id, domain: domain.name.clone())
+                sending_status(project_id: project_id, service_id: service_id, domain: domain.name.clone())
             }
             if !mailboxes.is_empty() {
                 <form method="post" action=(catch_all_url) class="flex flex-col gap-2 pt-1 sm:flex-row sm:items-center">
@@ -376,6 +397,165 @@ async fn mx_status(cx: &Cx, project_id: u64, service_id: u64, domain: String) ->
     };
 
     Ok(view! { check_line(check: &check) })
+}
+
+/// The TXT records `domain` needs to send, with what its DNS holds, looked up once the
+/// page is connected. A shard answers requests of its own, so it checks access itself,
+/// and looks up only the service's own domains.
+#[shard]
+async fn sending_status(cx: &Cx, project_id: u64, service_id: u64, domain: String) -> Result<impl View> {
+    let organization = require_organization(cx).await?;
+    let project = Project::find_in(cx, organization.id, project_id)
+        .await?
+        .ok_or_not_found()?;
+    let service = Service::find_in(cx, project.id, service_id)
+        .await?
+        .ok_or_not_found()?;
+    let mail = Mail::of(&db(cx), service.id).await?;
+    if !mail.domains.iter().any(|known| known.name == domain) {
+        return Err(not_found().into());
+    }
+    let host = MailServer::get_in(&db(cx)).await?.map(|server| server.host);
+    let key = DkimKey::of(&db(cx), &domain).await?;
+    let address = mail_server::address(&Caddy::get(cx).ports().public_ips);
+    let (spf, dkim, dmarc) = match &host {
+        Some(host) if connected(cx) => {
+            let spf = async {
+                match address {
+                    Some(address) => Some(records::spf(&domain, address, host).await),
+                    None => None,
+                }
+            };
+            let (spf, dkim, dmarc) = tokio::join!(spf, records::dkim(&key), records::dmarc(&domain));
+            let spf = match spf {
+                Some(spf) => spf_check(Some(&spf), host),
+                None => Check::Bad("This machine has no public IPv4 address to check it with.".to_owned()),
+            };
+            (spf, dkim_check(Some(&dkim)), dmarc_check(Some(&dmarc)))
+        }
+        _ => (Check::Checking, Check::Checking, Check::Checking),
+    };
+
+    Ok(view! {
+        if let Some(host) = &host {
+            <div class="mt-1 flex flex-col divide-y divide-border rounded-lg border border-border">
+                sending_records(domain: &domain, host: host, key: &key, spf: &spf, dkim: &dkim, dmarc: &dmarc)
+            </div>
+        }
+    })
+}
+
+/// The form that sends a test email from one of the service's mailboxes. A mailbox may
+/// send once its domain's DKIM record holds the domain's key, looked up once the page is
+/// connected: until then, it shows but cannot be picked. A shard answers requests of its
+/// own, so it checks access itself.
+#[shard]
+async fn test_email_form(cx: &Cx, project_id: u64, service_id: u64) -> Result<impl View> {
+    let organization = require_organization(cx).await?;
+    let project = Project::find_in(cx, organization.id, project_id)
+        .await?
+        .ok_or_not_found()?;
+    let service = Service::find_in(cx, project.id, service_id)
+        .await?
+        .ok_or_not_found()?;
+    let mail = Mail::of(&db(cx), service.id).await?;
+    let checking = !connected(cx);
+    // The domains whose DKIM record holds their key, and whether the DNS failed to say.
+    let mut ready = Vec::new();
+    let mut unknown = false;
+    if !checking {
+        for domain in &mail.domains {
+            match records::dkim(&DkimKey::of(&db(cx), &domain.name).await?).await {
+                records::Dkim::Matches => ready.push(domain.id),
+                records::Dkim::Unknown => unknown = true,
+                records::Dkim::Missing | records::Dkim::Other => {}
+            }
+        }
+    }
+    let choices: Vec<(u64, String, bool)> = mail
+        .mailboxes
+        .iter()
+        .map(|(mailbox, _)| {
+            let can = ready.contains(&mailbox.domain_id);
+            let label = if can || checking {
+                mailbox.address.clone()
+            } else {
+                format!("{}: no DKIM record yet", mailbox.address)
+            };
+            (mailbox.id, label, can)
+        })
+        .collect();
+    let first_ready = choices.iter().find(|(_, _, can)| *can).map(|(id, _, _)| *id);
+    // Why the button waits, if it does.
+    let waiting = if checking {
+        Some(Check::Checking)
+    } else if first_ready.is_some() {
+        None
+    } else if unknown {
+        Some(Check::Bad("The DNS did not say what the DKIM records hold. Reload the page to look again.".to_owned()))
+    } else {
+        Some(Check::Bad(
+            "A mailbox sends once its domain's DKIM record above holds its key. Publish it, then reload the page.".to_owned(),
+        ))
+    };
+    let action = href!(send_test_email, ProjectId(project.id), ServiceId(service.id)).resolve(cx);
+    let (from_id, to_id) = (element_id(cx), element_id(cx));
+
+    Ok(view! {
+        if mail.mailboxes.is_empty() {
+            <p class="rounded-lg border border-dashed border-border p-4 text-sm text-muted-foreground">
+                "Add a mailbox first, for it to come from."
+            </p>
+        } else {
+            <form method="post" action=(&action) class="flex flex-col gap-3 sm:flex-row sm:items-end">
+                field(
+                    field_label(attrs: attributes! { for=(&from_id) }, "From")
+                    select(
+                        attrs: attributes! { id=(&from_id) name="mailbox_id" class="font-mono" },
+                        #[key(*id)]
+                        for (id, label, can) in &choices {
+                            <option
+                                value=(id.to_string())
+                                disabled=((!can && !checking).then_some(""))
+                                selected=((first_ready == Some(*id)).then_some(""))
+                            >
+                                (label)
+                            </option>
+                        }
+                    )
+                )
+                field(
+                    attrs: attributes! { class="flex-1" },
+                    field_label(attrs: attributes! { for=(&to_id) }, "To")
+                    input(
+                        attrs: attributes! {
+                            id=(&to_id)
+                            name="to"
+                            type="email"
+                            placeholder="ana@gmail.com"
+                            required=""
+                            maxlength=(MAX_ADDRESS.to_string())
+                            class="font-mono"
+                            spellcheck="false"
+                            autocomplete="off"
+                            autocapitalize="off"
+                        }
+                    )
+                )
+                button(
+                    attrs: attributes! { type="submit" disabled=(waiting.is_some().then_some("")) },
+                    icon(data: iconify_icon!("lucide:send"))
+                    "Send"
+                )
+            </form>
+            if let Some(waiting) = &waiting {
+                check_line(check: waiting)
+            }
+            field_description(
+                "Send it to a Gmail address, then open it there with Show original to see whether SPF, DKIM and DMARC passed. It shows under Sent below."
+            )
+        }
+    })
 }
 
 /// What the MX records found say.
@@ -630,6 +810,24 @@ async fn remove_mailbox(cx: &Cx, Form(form): Form<Chosen>) -> Result<SeeOther> {
     let (project, service) = current_email_service(cx).await?;
     let mailbox = Mailbox::find_of(&db(cx), service.id, form.id).await?.ok_or_not_found()?;
     mailbox.remove(&db(cx)).await?;
+    Ok(back(cx, &project, &service))
+}
+
+/// The test email form: the mailbox it comes from, and who it goes to.
+#[derive(Deserialize)]
+struct TestEmailForm {
+    mailbox_id: u64,
+    to: String,
+}
+
+/// Sends a test email from one of the service's mailboxes.
+#[route(POST "./send-test-email")]
+async fn send_test_email(cx: &Cx, Form(form): Form<TestEmailForm>) -> Result<SeeOther> {
+    let (project, service) = current_email_service(cx).await?;
+    let mailbox = Mailbox::find_of(&db(cx), service.id, form.mailbox_id).await?.ok_or_not_found()?;
+    if let Err(problem) = email::send_test(&db(cx), Sender::get(cx), &mailbox.address, &form.to).await? {
+        return Err(bad_request(problem).into());
+    }
     Ok(back(cx, &project, &service))
 }
 
