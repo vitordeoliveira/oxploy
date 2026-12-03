@@ -20,7 +20,8 @@ use topcoat::{
     view::{View, attributes, component, element_id, view},
 };
 
-use super::{panel_url, require_organization};
+use super::{allows, panel_url, require_access};
+use crate::features::permission::{Access, Area};
 use crate::components::alert_dialog::alert_dialog;
 use crate::components::button::{ButtonSize, ButtonVariant, button, button_variants};
 use crate::components::dialog::{
@@ -33,7 +34,8 @@ use crate::features::github::{GithubApp, Owner, RegistrationError};
 /// The organization's GitHub accounts.
 #[page]
 pub async fn page(cx: &Cx) -> Result<impl View> {
-    let organization = require_organization(cx).await?;
+    let organization = require_access(cx, Area::Git, Access::View).await?;
+    let manages = allows(cx, Area::Git, Access::Manage).await?;
     let mut apps = GithubApp::in_organization(cx, organization.id).await?;
     // An app installed without coming back to oxploy, such as from GitHub's own pages,
     // shows up as installed here.
@@ -61,7 +63,7 @@ pub async fn page(cx: &Cx) -> Result<impl View> {
                         "The accounts oxploy reads your code from."
                     </p>
                 </div>
-                if !apps.is_empty() {
+                if manages && !apps.is_empty() {
                     button(
                         attrs: attributes! { type="button" @click=$(|_e: Event| open_connecting.set(true)) },
                         icon(data: iconify_icon!("lucide:plus"))
@@ -86,17 +88,19 @@ pub async fn page(cx: &Cx) -> Result<impl View> {
                         <p class="max-w-md text-sm text-muted-foreground">
                             "Connect a personal account or an organization. GitHub asks you to confirm the app and pick its repositories, then sends you back here."
                         </p>
-                        button(
-                            attrs: attributes! { type="button" @click=$(|_e: Event| connecting.set(true)) },
-                            icon(data: iconify_icon!("lucide:github"))
-                            "Connect GitHub"
-                        )
+                        if manages {
+                            button(
+                                attrs: attributes! { type="button" @click=$(|_e: Event| connecting.set(true)) },
+                                icon(data: iconify_icon!("lucide:github"))
+                                "Connect GitHub"
+                            )
+                        }
                     </div>
                 } else {
                     <ul class="divide-y divide-border">
                         #[key(app.id)]
                         for (index, app) in apps.iter().enumerate() {
-                            app_row(app: app, problem: problems[index].as_deref(), removing: &removing[index])
+                            app_row(app: app, problem: problems[index].as_deref(), removing: &removing[index], manages: manages)
                         }
                     </ul>
                 }
@@ -112,7 +116,7 @@ pub async fn page(cx: &Cx) -> Result<impl View> {
 
 /// One GitHub App: the account it reads from, or a button to install it.
 #[component]
-async fn app_row(app: &GithubApp, problem: Option<&str>, removing: &Signal<bool>) -> Result<impl View> {
+async fn app_row(app: &GithubApp, problem: Option<&str>, removing: &Signal<bool>, manages: bool) -> Result<impl View> {
     let removing = removing.clone();
 
     Ok(view! {
@@ -141,23 +145,25 @@ async fn app_row(app: &GithubApp, problem: Option<&str>, removing: &Signal<bool>
                     icon(data: iconify_icon!("lucide:circle-check"), size: 12, attrs: attributes! { class="text-primary" })
                     "Installed"
                 </span>
-            } else {
+            } else if manages {
                 <a href=(app.install_url()) class=(button_variants(ButtonVariant::Primary, ButtonSize::Sm))>
                     "Install on GitHub"
                 </a>
             }
-            button(
-                variant: ButtonVariant::Ghost,
-                size: ButtonSize::Icon,
-                attrs: attributes! {
-                    type="button"
-                    class="hover:text-destructive"
-                    title="Remove"
-                    aria-label="Remove"
-                    @click=$(|_e: Event| removing.set(true))
-                },
-                icon(data: iconify_icon!("lucide:trash-2"))
-            )
+            if manages {
+                button(
+                    variant: ButtonVariant::Ghost,
+                    size: ButtonSize::Icon,
+                    attrs: attributes! {
+                        type="button"
+                        class="hover:text-destructive"
+                        title="Remove"
+                        aria-label="Remove"
+                        @click=$(|_e: Event| removing.set(true))
+                    },
+                    icon(data: iconify_icon!("lucide:trash-2"))
+                )
+            }
         </li>
     })
 }
@@ -268,7 +274,7 @@ struct ConnectForm {
 /// manifest there.
 #[page(POST "./github")]
 async fn connect(cx: &Cx, Form(form): Form<ConnectForm>) -> Result<impl View> {
-    let organization = require_organization(cx).await?;
+    let organization = require_access(cx, Area::Git, Access::Manage).await?;
     let login = form.organization.trim();
     let owner = match login {
         "" => Owner::Personal,
@@ -325,7 +331,7 @@ struct Created {
 /// Saves the app GitHub registered, then sends the browser to install it.
 #[page("./github/created")]
 async fn created(cx: &Cx) -> Result<impl View> {
-    let organization = require_organization(cx).await?;
+    let organization = require_access(cx, Area::Git, Access::Manage).await?;
     let query = query_params::<Created>(cx)?;
     let (Some(code), Some(state)) = (&query.code, &query.state) else {
         return Err(bad_request("GitHub did not send the app back").into());
@@ -360,7 +366,7 @@ async fn created(cx: &Cx) -> Result<impl View> {
 /// looks the installation up.
 #[page("./github/installed")]
 async fn installed(cx: &Cx) -> Result<()> {
-    require_organization(cx).await?;
+    require_access(cx, Area::Git, Access::Manage).await?;
     Err(see_other(href!(page).resolve(cx)).into())
 }
 
@@ -373,7 +379,7 @@ struct AppForm {
 /// Removes a GitHub App from the organization.
 #[route(POST "./github/remove")]
 async fn remove(cx: &Cx, Form(form): Form<AppForm>) -> Result<SeeOther> {
-    let organization = require_organization(cx).await?;
+    let organization = require_access(cx, Area::Git, Access::Manage).await?;
     let app = GithubApp::find_in(cx, organization.id, form.id)
         .await?
         .ok_or_not_found()?;

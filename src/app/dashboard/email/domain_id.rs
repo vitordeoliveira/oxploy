@@ -19,7 +19,8 @@ use topcoat::{
 use super::super::mail_server::{Check, check_line, dns_record, received_list, sending_records, sent_list};
 use super::super::projects::created_at;
 use super::super::projects::project_id::services::service_id::settings_card;
-use super::super::{require_organization, require_sign_in};
+use super::super::{allows, require_access, require_sign_in};
+use crate::features::permission::{Access, Area};
 use super::{DnsChecks, look_up, mail_server_off, mailbox_members};
 use crate::components::alert_dialog::alert_dialog;
 use crate::components::button::{ButtonSize, ButtonVariant, button};
@@ -39,10 +40,11 @@ use crate::features::user::Role;
 
 module_param!(pub domain_id: u64, error = not_found);
 
-/// Returns the domain in the URL, or a not found error unless it belongs to the
-/// organization the browser is working in.
-pub async fn current_domain(cx: &Cx) -> Result<EmailDomain> {
-    let organization = require_organization(cx).await?;
+/// Returns the domain in the URL, once the signed-in user may do `access` in the Email
+/// area of the organization the browser is working in, or a not found error unless it
+/// belongs to that organization.
+pub async fn current_domain(cx: &Cx, access: Access) -> Result<EmailDomain> {
+    let organization = require_access(cx, Area::Email, access).await?;
     let id = *path_param::<DomainId>(cx)?;
     let domain = EmailDomain::find_of(&db(cx), organization.id, id)
         .await?
@@ -54,7 +56,9 @@ pub async fn current_domain(cx: &Cx) -> Result<EmailDomain> {
 #[page]
 pub async fn page(cx: &Cx) -> Result<impl View> {
     let owns_server = require_sign_in(cx).await?.user.role == Role::SuperAdmin;
-    let domain = current_domain(cx).await?;
+    let domain = current_domain(cx, Access::View).await?;
+    let manages = allows(cx, Area::Email, Access::Manage).await?;
+    let operates = allows(cx, Area::Email, Access::Operate).await?;
     let mail = Mail::of(&db(cx), domain.organization_id).await?;
     let server = MailServer::get_in(&db(cx)).await?;
     let names = vec![domain.name.clone()];
@@ -158,18 +162,20 @@ pub async fn page(cx: &Cx) -> Result<impl View> {
                         <p class="text-sm text-muted-foreground">"Added " created_at(seconds: domain.created_at)</p>
                     </div>
                 </div>
-                button(
-                    variant: ButtonVariant::Ghost,
-                    size: ButtonSize::Icon,
-                    attrs: attributes! {
-                        type="button"
-                        class="hover:text-destructive"
-                        title="Remove domain"
-                        aria-label="Remove domain"
-                        @click=$(|_e: Event| open_removing.set(true))
-                    },
-                    icon(data: iconify_icon!("lucide:trash-2"))
-                )
+                if manages {
+                    button(
+                        variant: ButtonVariant::Ghost,
+                        size: ButtonSize::Icon,
+                        attrs: attributes! {
+                            type="button"
+                            class="hover:text-destructive"
+                            title="Remove domain"
+                            aria-label="Remove domain"
+                            @click=$(|_e: Event| open_removing.set(true))
+                        },
+                        icon(data: iconify_icon!("lucide:trash-2"))
+                    )
+                }
             </div>
             if server.is_none() {
                 mail_server_off(owns_server: owns_server)
@@ -184,6 +190,7 @@ pub async fn page(cx: &Cx) -> Result<impl View> {
             settings_card(
                 title: "Mailboxes",
                 text: "The addresses that receive email. Their members will get a copy of what each receives at their own address, such as a Gmail one, and reply from there, once oxploy forwards email. Until then, read it below.",
+                if manages {
                 <form method="post" action=(&add_mailbox_url) class="flex flex-col gap-3 sm:flex-row sm:items-end">
                     field(
                         attrs: attributes! { class="flex-1" },
@@ -208,6 +215,7 @@ pub async fn page(cx: &Cx) -> Result<impl View> {
                     )
                     button(attrs: attributes! { type="submit" }, icon(data: iconify_icon!("lucide:plus")) "Add mailbox")
                 </form>
+                }
                 if mailboxes.is_empty() {
                     <p class="rounded-lg border border-dashed border-border p-4 text-sm text-muted-foreground">
                         "No mailbox yet. Email to any address but postmaster is refused until there is one."
@@ -221,32 +229,38 @@ pub async fn page(cx: &Cx) -> Result<impl View> {
                                 members: members,
                                 add_member_url: &add_member_url,
                                 remove_member_url: &remove_member_url,
-                                removing: &removing_mailboxes[index]
+                                removing: &removing_mailboxes[index],
+                                manages: manages,
+                                operates: operates
                             )
                         }
                     </ul>
                     <form method="post" action=(&catch_all_url) class="flex flex-col gap-2 sm:flex-row sm:items-center">
                         <label for=(&catch_all_id) class="shrink-0 text-sm font-medium">"Catch-all"</label>
                         select(
-                            attrs: attributes! { id=(&catch_all_id) name="mailbox_id" class="font-mono sm:max-w-xs" },
+                            attrs: attributes! { id=(&catch_all_id) name="mailbox_id" class="font-mono sm:max-w-xs" disabled=((!manages).then_some("")) },
                             <option value="" selected=(domain.catch_all_mailbox_id.is_none().then_some(""))>"Off: other addresses are refused"</option>
                             #[key(*id)]
                             for (id, address) in &catch_all_choices {
                                 <option value=(id.to_string()) selected=((domain.catch_all_mailbox_id == Some(*id)).then_some(""))>(address)</option>
                             }
                         )
-                        button(variant: ButtonVariant::Outline, size: ButtonSize::Sm, attrs: attributes! { type="submit" }, "Save")
+                        if manages {
+                            button(variant: ButtonVariant::Outline, size: ButtonSize::Sm, attrs: attributes! { type="submit" }, "Save")
+                        }
                     </form>
                     field_description(
                         "Email to an address of the domain that no mailbox has goes to the one picked, instead of being refused. It takes in the spam sent to made-up addresses too."
                     )
                 }
             )
-            settings_card(
-                title: "Send a test email",
-                text: "From one of the mailboxes, signed with the domain's DKIM key. It goes out once the domain's DKIM record holds the key.",
-                test_email_form(domain_id: domain.id)
-            )
+            if operates {
+                settings_card(
+                    title: "Send a test email",
+                    text: "From one of the mailboxes, signed with the domain's DKIM key. It goes out once the domain's DKIM record holds the key.",
+                    test_email_form(domain_id: domain.id)
+                )
+            }
             settings_card(
                 title: "Received",
                 text: "What came in for the domain, the newest first, with whether each sender passed SPF, DKIM and DMARC.",
@@ -289,7 +303,7 @@ pub async fn page(cx: &Cx) -> Result<impl View> {
 /// its own, so it checks access itself.
 #[shard]
 async fn domain_dns(cx: &Cx, domain_id: u64) -> Result<impl View> {
-    let organization = require_organization(cx).await?;
+    let organization = require_access(cx, Area::Email, Access::View).await?;
     let domain = EmailDomain::find_of(&db(cx), organization.id, domain_id)
         .await?
         .ok_or_not_found()?;
@@ -331,7 +345,7 @@ async fn domain_dns(cx: &Cx, domain_id: u64) -> Result<impl View> {
 /// shard answers requests of its own, so it checks access itself.
 #[shard]
 async fn test_email_form(cx: &Cx, domain_id: u64) -> Result<impl View> {
-    let organization = require_organization(cx).await?;
+    let organization = require_access(cx, Area::Email, Access::Operate).await?;
     let domain = EmailDomain::find_of(&db(cx), organization.id, domain_id)
         .await?
         .ok_or_not_found()?;
@@ -411,8 +425,8 @@ async fn test_email_form(cx: &Cx, domain_id: u64) -> Result<impl View> {
     })
 }
 
-/// One mailbox: its address, its members with a button each, the form that adds one,
-/// and its button.
+/// One mailbox: its address, its members with a button each and the form that adds one
+/// for whoever `operates`, and its button for whoever `manages`.
 #[component]
 async fn mailbox_row(
     mailbox: &Mailbox,
@@ -420,6 +434,8 @@ async fn mailbox_row(
     add_member_url: &str,
     remove_member_url: &str,
     removing: &Signal<bool>,
+    manages: bool,
+    operates: bool,
 ) -> Result<impl View> {
     let removing = removing.clone();
     let mailbox_id = mailbox.id.to_string();
@@ -429,18 +445,20 @@ async fn mailbox_row(
         <li class="flex flex-col gap-3 p-4">
             <div class="flex items-center justify-between gap-2">
                 copy_text(text: &mailbox.address)
-                button(
-                    variant: ButtonVariant::Ghost,
-                    size: ButtonSize::Icon,
-                    attrs: attributes! {
-                        type="button"
-                        class="hover:text-destructive"
-                        title="Remove"
-                        aria-label=(format!("Remove {}", mailbox.address))
-                        @click=$(|_e: Event| removing.set(true))
-                    },
-                    icon(data: iconify_icon!("lucide:trash-2"))
-                )
+                if manages {
+                    button(
+                        variant: ButtonVariant::Ghost,
+                        size: ButtonSize::Icon,
+                        attrs: attributes! {
+                            type="button"
+                            class="hover:text-destructive"
+                            title="Remove"
+                            aria-label=(format!("Remove {}", mailbox.address))
+                            @click=$(|_e: Event| removing.set(true))
+                        },
+                        icon(data: iconify_icon!("lucide:trash-2"))
+                    )
+                }
             </div>
             mailbox_members(
                 address: &mailbox.address,
@@ -449,7 +467,8 @@ async fn mailbox_row(
                 members: &members,
                 add_url: add_member_url,
                 remove_url: remove_member_url,
-                description: "An address elsewhere, such as a Gmail one, of someone who reads and answers this mailbox."
+                description: "An address elsewhere, such as a Gmail one, of someone who reads and answers this mailbox.",
+                read_only: !operates
             )
         </li>
     })
@@ -509,7 +528,7 @@ struct Chosen {
 /// Removes the domain, with its mailboxes, and goes back to the organization's domains.
 #[route(POST "./remove")]
 async fn remove_domain(cx: &Cx, Form(form): Form<Chosen>) -> Result<SeeOther> {
-    let domain = current_domain(cx).await?;
+    let domain = current_domain(cx, Access::Manage).await?;
     if form.id != domain.id {
         return Err(not_found().into());
     }
@@ -527,7 +546,7 @@ struct CatchAllForm {
 /// organization's mailboxes, or refuses it again.
 #[route(POST "./set-catch-all")]
 async fn set_catch_all(cx: &Cx, Form(form): Form<CatchAllForm>) -> Result<SeeOther> {
-    let domain = current_domain(cx).await?;
+    let domain = current_domain(cx, Access::Manage).await?;
     let mailbox = match form.mailbox_id.trim() {
         "" => None,
         id => {
@@ -551,7 +570,7 @@ struct MailboxForm {
 /// Makes a mailbox at the domain.
 #[route(POST "./add-mailbox")]
 async fn add_mailbox(cx: &Cx, Form(form): Form<MailboxForm>) -> Result<SeeOther> {
-    let domain = current_domain(cx).await?;
+    let domain = current_domain(cx, Access::Manage).await?;
     if let Err(problem) = Mailbox::add(&db(cx), domain.organization_id, domain.id, &form.local_part).await? {
         return Err(bad_request(problem).into());
     }
@@ -570,7 +589,7 @@ async fn mailbox_of(cx: &Cx, domain: &EmailDomain, id: u64) -> Result<Mailbox> {
 /// Removes one of the domain's mailboxes, with its members.
 #[route(POST "./remove-mailbox")]
 async fn remove_mailbox(cx: &Cx, Form(form): Form<Chosen>) -> Result<SeeOther> {
-    let domain = current_domain(cx).await?;
+    let domain = current_domain(cx, Access::Manage).await?;
     mailbox_of(cx, &domain, form.id).await?.remove(&db(cx)).await?;
     Ok(back(cx, &domain))
 }
@@ -585,7 +604,7 @@ struct TestEmailForm {
 /// Sends a test email from one of the domain's mailboxes.
 #[route(POST "./send-test-email")]
 async fn send_test_email(cx: &Cx, Form(form): Form<TestEmailForm>) -> Result<SeeOther> {
-    let domain = current_domain(cx).await?;
+    let domain = current_domain(cx, Access::Operate).await?;
     let mailbox = mailbox_of(cx, &domain, form.mailbox_id).await?;
     if let Err(problem) = email::send_test(&db(cx), Sender::get(cx), &mailbox.address, &form.to).await? {
         return Err(bad_request(problem).into());
@@ -603,7 +622,7 @@ struct MemberForm {
 /// Adds a member to one of the domain's mailboxes.
 #[route(POST "./add-member")]
 async fn add_member(cx: &Cx, Form(form): Form<MemberForm>) -> Result<SeeOther> {
-    let domain = current_domain(cx).await?;
+    let domain = current_domain(cx, Access::Operate).await?;
     let mailbox = mailbox_of(cx, &domain, form.mailbox_id).await?;
     if let Err(problem) = MailboxMember::add(&db(cx), &mailbox, &form.address).await? {
         return Err(bad_request(problem).into());
@@ -621,7 +640,7 @@ struct ChosenMember {
 /// Removes a member of one of the domain's mailboxes.
 #[route(POST "./remove-member")]
 async fn remove_member(cx: &Cx, Form(form): Form<ChosenMember>) -> Result<SeeOther> {
-    let domain = current_domain(cx).await?;
+    let domain = current_domain(cx, Access::Operate).await?;
     let mailbox = mailbox_of(cx, &domain, form.mailbox_id).await?;
     let member = MailboxMember::find_of(&db(cx), &mailbox, form.id).await?.ok_or_not_found()?;
     member.remove(&db(cx)).await?;

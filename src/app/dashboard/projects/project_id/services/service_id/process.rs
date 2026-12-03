@@ -22,6 +22,7 @@ use crate::components::textarea::textarea;
 use crate::features::app_files::AppFiles;
 use crate::features::deployment::Deployment;
 use crate::features::docker;
+use crate::features::permission::Access;
 use crate::features::project::Project;
 use crate::features::service::{MAX_SCRIPT_LEN, Service};
 
@@ -173,7 +174,7 @@ struct AfterBuildForm {
 /// Saves the script that runs after each build.
 #[route(POST "./after-build")]
 async fn save_after_build(cx: &Cx, Form(form): Form<AfterBuildForm>) -> Result<SeeOther> {
-    let (project, mut service) = current_service(cx).await?;
+    let (project, mut service) = current_service(cx, Access::Manage).await?;
     if !service.set_after_build(cx, &form.script).await? {
         return Err(bad_request("The script is too long").into());
     }

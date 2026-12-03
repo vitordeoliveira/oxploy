@@ -25,7 +25,7 @@ use topcoat::{
     router::{
         Uri,
         content::Form,
-        error::{RouterErrorExt, SeeOther, bad_request, not_found, see_other},
+        error::{RouterErrorExt, SeeOther, bad_request, forbidden, not_found, see_other},
         header::HOST,
         href, module_param, page, path_param,
         request::{headers, uri},
@@ -36,7 +36,8 @@ use topcoat::{
 };
 
 use super::super::{ProjectId, current_project};
-use crate::app::dashboard::{back, require_organization};
+use crate::app::dashboard::{allows, back, require_access};
+use crate::features::permission::{Access, Area};
 use crate::app::dashboard::projects::{
     DetailsForm, INVALID_DETAILS, created_at, delete_dialog, deploy_status, details_dialog,
     empty_state,
@@ -67,8 +68,8 @@ module_param!(pub service_id: u64, error = not_found);
 
 /// Returns the service in the URL with its project, or a not found error unless both
 /// belong to the organization the browser is working in.
-pub async fn current_service(cx: &Cx) -> Result<(Project, Service)> {
-    let project = current_project(cx).await?;
+pub async fn current_service(cx: &Cx, access: Access) -> Result<(Project, Service)> {
+    let project = current_project(cx, access).await?;
     let id = *path_param::<ServiceId>(cx)?;
     let service = Service::find_in(cx, project.id, id)
         .await?
@@ -246,10 +247,18 @@ pub async fn page() -> Result<impl View> {
 /// tab alone, without the others.
 #[component]
 async fn service_view(cx: &Cx, tab: ServiceTab, #[default] draft: Option<&Draft>) -> Result<impl View> {
-    let (project, service) = current_service(cx).await?;
+    let (project, service) = current_service(cx, Access::View).await?;
     let external = service.is_external();
     if external && !matches!(tab, ServiceTab::General | ServiceTab::Mcp) {
         return Err(not_found().into());
+    }
+    let manages = allows(cx, Area::Projects, Access::Manage).await?;
+    // Whoever may not operate the service sees its settings, without their controls.
+    let read_only = (!allows(cx, Area::Projects, Access::Operate).await?).then_some("");
+    // The variables hold the app's secrets, which are an area of their own.
+    let sees_environment = allows(cx, Area::Environment, Access::Manage).await?;
+    if tab == ServiceTab::Environment && !sees_environment {
+        return Err(forbidden().into());
     }
     let editing = signal(cx, || false);
     let deleting = signal(cx, || false);
@@ -260,6 +269,7 @@ async fn service_view(cx: &Cx, tab: ServiceTab, #[default] draft: Option<&Draft>
     let (project_id, service_id) = (project.id, service.id);
     let links: Vec<_> = ServiceTab::ALL
         .into_iter()
+        .filter(|other| sees_environment || *other != ServiceTab::Environment)
         .map(|other| (other, other.url(cx, &project, &service)))
         .collect();
 
@@ -295,7 +305,7 @@ async fn service_view(cx: &Cx, tab: ServiceTab, #[default] draft: Option<&Draft>
                         }
                     </div>
                 </div>
-                <div class="flex items-center gap-2">
+                <div class="flex items-center gap-2" hidden=((!manages).then_some(""))>
                     button(
                         variant: ButtonVariant::Ghost,
                         size: ButtonSize::Icon,
@@ -322,7 +332,9 @@ async fn service_view(cx: &Cx, tab: ServiceTab, #[default] draft: Option<&Draft>
                 </div>
             </div>
             if external {
-                mcp_tab(project: &project, service: &service)
+                <fieldset disabled=(read_only) class="contents">
+                    mcp_tab(project: &project, service: &service)
+                </fieldset>
             } else {
             tabs(
                 attrs: attributes! { class="flex-1" },
@@ -343,16 +355,22 @@ async fn service_view(cx: &Cx, tab: ServiceTab, #[default] draft: Option<&Draft>
                     attrs: attributes! { class="flex flex-1 flex-col" },
                     match tab {
                         ServiceTab::General => {
-                            general_tab(project: &project, service: &service, here: &return_to)
+                            <fieldset disabled=(read_only) class="contents">
+                                general_tab(project: &project, service: &service, here: &return_to)
+                            </fieldset>
                         }
                         ServiceTab::Environment => {
                             environment_tab(project: &project, service: &service, here: &return_to, draft: draft)
                         }
                         ServiceTab::Storage => {
-                            storage_tab(project: &project, service: &service)
+                            <fieldset disabled=(read_only) class="contents">
+                                storage_tab(project: &project, service: &service)
+                            </fieldset>
                         }
                         ServiceTab::Domains => {
-                            domains_tab(project: &project, service: &service)
+                            <fieldset disabled=(read_only) class="contents">
+                                domains_tab(project: &project, service: &service)
+                            </fieldset>
                         }
                         ServiceTab::Deployments => {
                             deployments_tab(project: &project, service: &service, here: &return_to)
@@ -364,10 +382,14 @@ async fn service_view(cx: &Cx, tab: ServiceTab, #[default] draft: Option<&Draft>
                             monitoring_tab(service: &service)
                         }
                         ServiceTab::Mcp => {
-                            mcp_tab(project: &project, service: &service)
+                            <fieldset disabled=(read_only) class="contents">
+                                mcp_tab(project: &project, service: &service)
+                            </fieldset>
                         }
                         ServiceTab::Advanced => {
-                            advanced_tab(project: &project, service: &service, here: &return_to)
+                            <fieldset disabled=(read_only) class="contents">
+                                advanced_tab(project: &project, service: &service, here: &return_to)
+                            </fieldset>
                         }
                         _ => {
                             empty_state(
@@ -455,7 +477,7 @@ pub(crate) async fn external_badge() -> Result<impl View> {
 /// own, so it checks access itself.
 #[shard]
 async fn service_status(cx: &Cx, project_id: u64, service_id: u64, local: bool) -> Result<impl View> {
-    let organization = require_organization(cx).await?;
+    let organization = require_access(cx, Area::Projects, Access::View).await?;
     let project = Project::find_in(cx, organization.id, project_id)
         .await?
         .ok_or_not_found()?;
@@ -589,7 +611,7 @@ pub(crate) async fn settings_card(title: &str, text: &str, #[default] child: Chi
 /// Changes the name and description of the service.
 #[route(POST "./edit")]
 async fn edit(cx: &Cx, Form(form): Form<DetailsForm>) -> Result<SeeOther> {
-    let (_, mut service) = current_service(cx).await?;
+    let (_, mut service) = current_service(cx, Access::Manage).await?;
     if !service.edit(cx, &form.details()).await? {
         return Err(bad_request(INVALID_DETAILS).into());
     }
@@ -599,7 +621,7 @@ async fn edit(cx: &Cx, Form(form): Form<DetailsForm>) -> Result<SeeOther> {
 /// Deletes the service, then shows the rest of its project.
 #[route(POST "./delete")]
 async fn remove(cx: &Cx) -> Result<SeeOther> {
-    let (project, service) = current_service(cx).await?;
+    let (project, service) = current_service(cx, Access::Manage).await?;
     service.remove(cx).await?;
     Ok(see_other(
         href!(super::super::page, ProjectId(project.id)).resolve(cx),

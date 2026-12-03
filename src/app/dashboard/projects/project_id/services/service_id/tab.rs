@@ -17,6 +17,8 @@ use super::variables::{Draft, FILL_INTENT};
 use crate::features::databases::{self, ManagedDatabase};
 use crate::features::oxploy_toml::{self, Found};
 use super::{ServiceTab, current_service, service_view};
+use crate::app::dashboard::require_access;
+use crate::features::permission::{Access, Area};
 
 module_param!(pub tab: ServiceTab, error = not_found);
 
@@ -46,7 +48,9 @@ async fn save(cx: &Cx, Form(form): Form<VariablesForm>) -> Result<impl View> {
     if tab != ServiceTab::Environment {
         return Err(not_found().into());
     }
-    let (project, mut service) = current_service(cx).await?;
+    // The variables hold the app's secrets, which are an area of their own.
+    require_access(cx, Area::Environment, Access::Manage).await?;
+    let (project, mut service) = current_service(cx, Access::View).await?;
     let (status, draft) = if form.intent == FILL_INTENT {
         let text = form.variables.replace("\r\n", "\n");
         let text = match oxploy_toml::of_branch(cx, &service, project.organization_id).await? {

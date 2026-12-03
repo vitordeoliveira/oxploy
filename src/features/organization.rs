@@ -5,6 +5,7 @@ use topcoat::{Result, context::Cx};
 use super::email::EmailDomain;
 use super::github::GithubApp;
 use super::mcp::McpToken;
+use super::permission::Membership;
 use super::project::Project;
 use super::user::User;
 use crate::db::db;
@@ -67,6 +68,43 @@ impl Organization {
         Ok(organizations)
     }
 
+    /// Returns the organizations `user` works in, oldest first: the ones they own, as
+    /// the super admin does, or the ones they are a member of.
+    pub async fn reachable_by(cx: &Cx, user: &User) -> Result<Vec<Organization>> {
+        if user.is_super_admin() {
+            return Self::owned_by(cx, user).await;
+        }
+        let mut organizations = Vec::new();
+        for membership in Membership::of_user(&db(cx), user.id).await? {
+            if !membership.grants().any() {
+                continue;
+            }
+            if let Some(organization) = Organization::filter_by_id(membership.organization_id)
+                .first()
+                .exec(&mut db(cx))
+                .await?
+            {
+                organizations.push(organization);
+            }
+        }
+        organizations.sort_by_key(|organization| organization.id);
+        Ok(organizations)
+    }
+
+    /// Returns the organization with this ID if `user` works in it.
+    pub async fn find_reachable(cx: &Cx, user: &User, id: u64) -> Result<Option<Organization>> {
+        let organizations = Self::reachable_by(cx, user).await?;
+        Ok(organizations.into_iter().find(|organization| organization.id == id))
+    }
+
+    /// Every organization on the server, oldest first.
+    pub async fn every(db: &toasty::Db) -> toasty::Result<Vec<Organization>> {
+        Organization::all()
+            .order_by(Organization::fields().id().asc())
+            .exec(&mut db.clone())
+            .await
+    }
+
     /// Returns the organization with this ID if `owner` owns it.
     pub async fn find_owned(cx: &Cx, owner: &User, id: u64) -> Result<Option<Organization>> {
         let organization = Organization::filter_by_id(id)
@@ -76,14 +114,14 @@ impl Organization {
         Ok(organization.filter(|organization| organization.owner_id == owner.id))
     }
 
-    /// Returns the organization `user` opens after signing in, or `None` for a user who
-    /// reaches none, as a member does. A user who reaches the panel without organizations
-    /// gets one, which becomes their default.
+    /// Returns the organization `user` opens after signing in, or `None` for a member
+    /// given nothing to do in any. The super admin, when they have no organization, gets
+    /// one, which becomes their default.
     pub async fn default_for(cx: &Cx, user: &mut User) -> Result<Option<Organization>> {
-        if !user.reaches_panel() {
+        let mut organizations = Self::reachable_by(cx, user).await?;
+        if !user.is_super_admin() && organizations.is_empty() {
             return Ok(None);
         }
-        let mut organizations = Self::owned_by(cx, user).await?;
         if organizations.is_empty() {
             let details = OrganizationDetails {
                 name: FIRST_ORGANIZATION_NAME,
@@ -157,6 +195,7 @@ impl Organization {
         Project::remove_all_in(cx, self.id).await?;
         GithubApp::remove_all_in(cx, self.id).await?;
         EmailDomain::remove_all(&db(cx), self.id).await?;
+        Membership::remove_all_in(&db(cx), self.id).await?;
         McpToken::remove_all_in(cx, self.id).await?;
         Organization::filter_by_id(self.id)
             .delete()

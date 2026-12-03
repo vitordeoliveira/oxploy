@@ -21,7 +21,7 @@ use topcoat::{
     icon::{icon, iconify::iconify_icon},
     router::{
         Slot,
-        error::{SeeOther, not_found, redirect, see_other},
+        error::{SeeOther, forbidden, not_found, redirect, see_other},
         href, layout, page,
         header::HOST,
         request::{headers, uri},
@@ -41,6 +41,7 @@ use crate::components::sidebar::{
 use crate::features::email::Mailbox;
 use crate::features::mail_server::MailServer;
 use crate::features::organization::Organization;
+use crate::features::permission::{Access, Area, Grants};
 use crate::features::session::{SignedIn, UserSession};
 use crate::features::time_zone;
 use crate::features::update::{Updater, VERSION};
@@ -49,11 +50,12 @@ use organizations::{OrganizationMenu, organization_dialogs, organization_switche
 use update::{update_button, update_dialog};
 
 /// Returns who is signed in, or sends the browser to sign in. A user who still has a
-/// temporary password goes to choose their own first, and one who reaches nothing of
-/// the panel, as a member, to the page that says so.
+/// temporary password goes to choose their own first, and one who reaches no
+/// organization, as a member given nothing, to the page that says so, which sends them
+/// on to their inbox when they have one.
 ///
 /// The layout below guards the pages, but routes skip layouts, so each route calls this
-/// too.
+/// too, or [`require_access`], which says what it needs.
 pub async fn require_sign_in(cx: &Cx) -> Result<SignedIn> {
     let Some(signed_in) = UserSession::current(cx).await? else {
         return Err(see_other(href!(super::login::page).resolve(cx)).into());
@@ -61,17 +63,17 @@ pub async fn require_sign_in(cx: &Cx) -> Result<SignedIn> {
     if signed_in.user.has_temporary_password() {
         return Err(see_other(href!(super::password::page).resolve(cx)).into());
     }
-    if !signed_in.user.reaches_panel() {
+    if !signed_in.user.reaches_workspace(&db(cx)).await? {
         return Err(see_other(href!(super::welcome::page).resolve(cx)).into());
     }
     Ok(signed_in)
 }
 
-/// Returns who is signed in and reaches the panel at all, with their inbox: the super
-/// admin, or a member whose email is a mailbox here and who reads it. Anyone else goes
-/// where [`require_sign_in`] sends them. Pages other than the inbox still call
-/// [`require_sign_in`], which a member does not pass.
-pub async fn require_panel(cx: &Cx) -> Result<(SignedIn, Option<Mailbox>)> {
+/// Returns who is signed in and reaches the panel at all, with their inbox and whether
+/// they reach an organization: the super admin, a member given something to do in one,
+/// or a member whose email is a mailbox here and who reads it. Anyone else goes where
+/// [`require_sign_in`] sends them.
+pub async fn require_panel(cx: &Cx) -> Result<(SignedIn, Option<Mailbox>, bool)> {
     let Some(signed_in) = UserSession::current(cx).await? else {
         return Err(see_other(href!(super::login::page).resolve(cx)).into());
     };
@@ -79,18 +81,39 @@ pub async fn require_panel(cx: &Cx) -> Result<(SignedIn, Option<Mailbox>)> {
         return Err(see_other(href!(super::password::page).resolve(cx)).into());
     }
     let inbox = signed_in.user.inbox(&db(cx)).await?;
-    if !signed_in.user.reaches_panel() && inbox.is_none() {
+    let reaches = signed_in.user.reaches_workspace(&db(cx)).await?;
+    if !reaches && inbox.is_none() {
         return Err(see_other(href!(super::welcome::page).resolve(cx)).into());
     }
-    Ok((signed_in, inbox))
+    Ok((signed_in, inbox, reaches))
 }
 
-/// Returns the organization this browser is working in, or sends the browser to sign
-/// in.
-pub async fn require_organization(cx: &Cx) -> Result<Organization> {
+/// Returns the organization this browser is working in, with what the signed-in user
+/// may do there, or sends the browser to sign in.
+pub async fn require_working(cx: &Cx) -> Result<(Organization, Grants)> {
     let mut signed_in = require_sign_in(cx).await?;
     let mut organizations = signed_in.organizations(cx).await?;
-    Ok(organizations.all.swap_remove(organizations.active))
+    let organization = organizations.all.swap_remove(organizations.active);
+    let grants = Grants::of_user(&db(cx), &signed_in.user, &organization).await?;
+    Ok((organization, grants))
+}
+
+/// Returns the organization this browser is working in, once the signed-in user may do
+/// `access` in its `area`, or a forbidden error. Every page and action of an
+/// organization calls it, saying what it needs.
+pub async fn require_access(cx: &Cx, area: Area, access: Access) -> Result<Organization> {
+    let (organization, grants) = require_working(cx).await?;
+    if !grants.allows(area, access) {
+        return Err(forbidden().into());
+    }
+    Ok(organization)
+}
+
+/// Whether the signed-in user may do `access` in `area` of the organization this
+/// browser is working in, for a page to show only what they may use.
+pub async fn allows(cx: &Cx, area: Area, access: Access) -> Result<bool> {
+    let (_, grants) = require_working(cx).await?;
+    Ok(grants.allows(area, access))
 }
 
 /// Returns the super admin, or a not found error for anyone else: the pages about the
@@ -136,13 +159,21 @@ pub(crate) fn panel_url(cx: &Cx) -> Option<String> {
     valid_host.then(|| format!("{scheme}://{host}"))
 }
 
-/// `/dashboard` has no page of its own yet, so it opens the projects, or the inbox of a
-/// member, who reaches nothing else.
+/// `/dashboard` has no page of its own yet, so it opens the first part of the
+/// organization the user may see, in the sidebar's order, or their inbox when they may
+/// see none.
 #[page]
 pub async fn page(cx: &Cx) -> Result<()> {
-    let (signed_in, _) = require_panel(cx).await?;
-    let to = if signed_in.user.reaches_panel() {
+    let (_, _, reaches) = require_panel(cx).await?;
+    let grants = if reaches { require_working(cx).await?.1 } else { Grants::NONE };
+    let to = if grants.allows(Area::Projects, Access::View) {
         href!(projects::page).resolve(cx)
+    } else if grants.allows(Area::Git, Access::View) {
+        href!(git::page).resolve(cx)
+    } else if grants.allows(Area::Mcp, Access::View) {
+        href!(mcp::page).resolve(cx)
+    } else if grants.allows(Area::Email, Access::View) {
+        href!(email::page).resolve(cx)
     } else {
         href!(inbox::page).resolve(cx)
     };
@@ -154,16 +185,26 @@ const CURRENT_PAGE: &str = "relative before:absolute before:inset-y-2 before:lef
 
 #[layout]
 async fn layout(cx: &Cx, slot: Slot<'_>) -> Result<impl View> {
-    let (mut signed_in, inbox) = require_panel(cx).await?;
-    // A member reaches only their inbox, and no organization.
-    let reaches = signed_in.user.reaches_panel();
-    let (organization, menu) = if reaches {
+    let (mut signed_in, inbox, reaches) = require_panel(cx).await?;
+    // A member given nothing in any organization reaches only their inbox.
+    let (organization, menu, grants) = if reaches {
         let organizations = signed_in.organizations(cx).await?;
-        let name = organizations.all[organizations.active].name.clone();
-        (name, Some(OrganizationMenu::new(cx, organizations, uri(cx).path().to_owned())))
+        let active = &organizations.all[organizations.active];
+        let name = active.name.clone();
+        let grants = Grants::of_user(&db(cx), &signed_in.user, active).await?;
+        let mut editable = Vec::new();
+        for organization in &organizations.all {
+            let grants = Grants::of_user(&db(cx), &signed_in.user, organization).await?;
+            editable.push(grants.allows(Area::Organization, Access::Manage));
+        }
+        let menu = OrganizationMenu::new(cx, organizations, editable, signed_in.user.is_super_admin(), uri(cx).path().to_owned());
+        (name, Some(menu), grants)
     } else {
-        (String::new(), None)
+        (String::new(), None, Grants::NONE)
     };
+    let sees = |area: Area| grants.allows(area, Access::View);
+    let (sees_projects, sees_git, sees_mcp, sees_email) =
+        (sees(Area::Projects), sees(Area::Git), sees(Area::Mcp), sees(Area::Email));
     let inbox_address = inbox.as_ref().map(|mailbox| mailbox.address.clone()).unwrap_or_default();
 
     // Whether the sidebar is expanded on desktop, and whether it is shown on mobile.
@@ -299,58 +340,66 @@ async fn layout(cx: &Cx, slot: Slot<'_>) -> Result<impl View> {
                         sidebar_group(
                             sidebar_group_label("Workspace")
                             sidebar_menu(
-                                sidebar_menu_item(
-                                    sidebar_menu_button(
-                                        href: Some(&projects_url),
-                                        active: in_projects,
-                                        tooltip: Some("Projects"),
-                                        attrs: attributes! { class=(CURRENT_PAGE) },
-                                        icon(data: iconify_icon!("lucide:layers"))
-                                        <span>"Projects"</span>
-                                    )
-                                )
-                                sidebar_menu_item(
-                                    sidebar_menu_button(
-                                        href: Some(&git_url),
-                                        active: in_git,
-                                        tooltip: Some("Git"),
-                                        attrs: attributes! { class=(CURRENT_PAGE) },
-                                        icon(data: iconify_icon!("lucide:git-merge"))
-                                        <span>"Git"</span>
-                                    )
-                                )
-                                sidebar_menu_item(
-                                    sidebar_menu_button(
-                                        href: Some(&mcp_url),
-                                        active: in_mcp,
-                                        tooltip: Some("MCP"),
-                                        attrs: attributes! { class=(CURRENT_PAGE) },
-                                        icon(data: iconify_icon!("lucide:plug"))
-                                        <span>"MCP"</span>
-                                    )
-                                )
-                                if mail_on {
+                                if sees_projects {
                                     sidebar_menu_item(
                                         sidebar_menu_button(
-                                            href: Some(&email_url),
-                                            active: in_email,
-                                            tooltip: Some("Email"),
+                                            href: Some(&projects_url),
+                                            active: in_projects,
+                                            tooltip: Some("Projects"),
                                             attrs: attributes! { class=(CURRENT_PAGE) },
-                                            icon(data: iconify_icon!("lucide:at-sign"))
-                                            <span>"Email"</span>
+                                            icon(data: iconify_icon!("lucide:layers"))
+                                            <span>"Projects"</span>
                                         )
                                     )
-                                } else {
-                                    // A disabled button takes no pointer, so the item under it
-                                    // shows why.
+                                }
+                                if sees_git {
                                     sidebar_menu_item(
-                                        attrs: attributes! { title=(email_off_title) },
                                         sidebar_menu_button(
-                                            attrs: attributes! { disabled="" },
-                                            icon(data: iconify_icon!("lucide:at-sign"))
-                                            <span>"Email"</span>
+                                            href: Some(&git_url),
+                                            active: in_git,
+                                            tooltip: Some("Git"),
+                                            attrs: attributes! { class=(CURRENT_PAGE) },
+                                            icon(data: iconify_icon!("lucide:git-merge"))
+                                            <span>"Git"</span>
                                         )
                                     )
+                                }
+                                if sees_mcp {
+                                    sidebar_menu_item(
+                                        sidebar_menu_button(
+                                            href: Some(&mcp_url),
+                                            active: in_mcp,
+                                            tooltip: Some("MCP"),
+                                            attrs: attributes! { class=(CURRENT_PAGE) },
+                                            icon(data: iconify_icon!("lucide:plug"))
+                                            <span>"MCP"</span>
+                                        )
+                                    )
+                                }
+                                if sees_email {
+                                    if mail_on {
+                                        sidebar_menu_item(
+                                            sidebar_menu_button(
+                                                href: Some(&email_url),
+                                                active: in_email,
+                                                tooltip: Some("Email"),
+                                                attrs: attributes! { class=(CURRENT_PAGE) },
+                                                icon(data: iconify_icon!("lucide:at-sign"))
+                                                <span>"Email"</span>
+                                            )
+                                        )
+                                    } else {
+                                        // A disabled button takes no pointer, so the item under it
+                                        // shows why.
+                                        sidebar_menu_item(
+                                            attrs: attributes! { title=(email_off_title) },
+                                            sidebar_menu_button(
+                                                attrs: attributes! { disabled="" },
+                                                icon(data: iconify_icon!("lucide:at-sign"))
+                                                <span>"Email"</span>
+                                            )
+                                        )
+                                    }
                                 }
                             )
                         )

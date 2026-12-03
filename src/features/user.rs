@@ -19,6 +19,7 @@ use tokio::sync::Mutex;
 use topcoat::{Result, context::Cx};
 
 use super::email::Mailbox;
+use super::permission::Membership;
 use super::project::now;
 use super::session::UserSession;
 use crate::db::db;
@@ -257,10 +258,21 @@ impl User {
             .is_some_and(|expires_at| expires_at <= now())
     }
 
-    /// Whether the user reaches the panel's pages. A member reaches nothing yet, but
-    /// their inbox.
-    pub fn reaches_panel(&self) -> bool {
+    /// Whether the user owns the server, and so every organization and the pages about
+    /// the whole server.
+    pub fn is_super_admin(&self) -> bool {
         self.role == Role::SuperAdmin
+    }
+
+    /// Whether the user reaches an organization's pages: the super admin always, and a
+    /// member once given something to do in one. Anyone else reaches at most their
+    /// inbox.
+    pub async fn reaches_workspace(&self, db: &Db) -> toasty::Result<bool> {
+        if self.is_super_admin() {
+            return Ok(true);
+        }
+        let memberships = Membership::of_user(db, self.id).await?;
+        Ok(memberships.iter().any(|membership| membership.grants().any()))
     }
 
     /// Whether they read their inbox in the panel, once their email is a mailbox here.
@@ -325,6 +337,7 @@ impl User {
         }
         let mut db = db(cx);
         UserSession::end_all_of(&mut db, self.id).await?;
+        Membership::remove_all_of_user(&db, self.id).await?;
         User::filter_by_id(self.id).delete().exec(&mut db).await?;
         Ok(true)
     }
@@ -488,7 +501,7 @@ mod tests {
             .unwrap();
         assert_eq!((user.first_name.as_str(), user.email.as_str()), ("Ana", "ana@example.com"));
         assert_eq!(user.role, Role::Member);
-        assert!(user.has_temporary_password() && !user.reaches_panel());
+        assert!(user.has_temporary_password() && !user.is_super_admin());
         assert_eq!(password.len(), 19);
         assert!(password.split('-').all(|group| group.len() == 4
             && group.bytes().all(|byte| TEMPORARY_ALPHABET.contains(&byte))));

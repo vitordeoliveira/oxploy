@@ -32,6 +32,7 @@ use crate::features::app_files::{AppFiles, size_of};
 use crate::features::databases::{ManagedDatabase, NewDatabase, ValueFormat};
 use crate::features::deploy::Deployer;
 use crate::features::environment::{self, STORAGE_VARIABLE};
+use crate::features::permission::Access;
 use crate::features::project::Project;
 use crate::features::service::Service;
 use crate::features::storage::{self, Backup, Database, StoredFile};
@@ -760,7 +761,7 @@ struct BackupForm {
 /// Backs up a database, then shows the tab again.
 #[route(POST "./back-up")]
 async fn back_up(cx: &Cx, Form(form): Form<DatabaseForm>) -> Result<SeeOther> {
-    let (project, service) = current_service(cx).await?;
+    let (project, service) = current_service(cx, Access::Operate).await?;
     let files = AppFiles::of(&service.app_name);
     let backed_up = tokio::task::spawn_blocking(move || storage::back_up(&files, &form.database, ""))
         .await?;
@@ -773,7 +774,7 @@ async fn back_up(cx: &Cx, Form(form): Form<DatabaseForm>) -> Result<SeeOther> {
 /// Puts a backup in place of its database, then shows the tab again.
 #[route(POST "./restore")]
 async fn restore(cx: &Cx, Form(form): Form<BackupForm>) -> Result<SeeOther> {
-    let (project, service) = current_service(cx).await?;
+    let (project, service) = current_service(cx, Access::Manage).await?;
     if let Err(problem) = Deployer::get(cx)
         .restore(&service, &form.database, &form.backup)
         .await?
@@ -786,7 +787,7 @@ async fn restore(cx: &Cx, Form(form): Form<BackupForm>) -> Result<SeeOther> {
 /// Deletes a backup, then shows the tab again.
 #[route(POST "./delete-backup")]
 async fn delete_backup(cx: &Cx, Form(form): Form<BackupForm>) -> Result<SeeOther> {
-    let (project, service) = current_service(cx).await?;
+    let (project, service) = current_service(cx, Access::Manage).await?;
     let files = AppFiles::of(&service.app_name);
     storage::delete_backup(&files, &form.database, &form.backup)
         .map_err(|error| bad_request(error.to_string()))?;
@@ -803,7 +804,7 @@ struct DownloadQuery {
 /// Sends a database, as a consistent copy, or one of its backups.
 #[route(GET "./download")]
 async fn download(cx: &Cx) -> Result<([(HeaderName, String); 2], Vec<u8>)> {
-    let (_, service) = current_service(cx).await?;
+    let (_, service) = current_service(cx, Access::Manage).await?;
     let query = query_params::<DownloadQuery>(cx)?;
     let files = AppFiles::of(&service.app_name);
     let database_name = query.database.rsplit('/').next().unwrap_or("database").to_owned();
@@ -844,7 +845,7 @@ struct AddDatabaseForm {
 /// Adds a database, or starts managing one in the storage folder.
 #[route(POST "./databases")]
 async fn add_database(cx: &Cx, Form(form): Form<AddDatabaseForm>) -> Result<SeeOther> {
-    let (project, service) = current_service(cx).await?;
+    let (project, service) = current_service(cx, Access::Manage).await?;
     let format = match form.format.as_str() {
         "plain_path" => ValueFormat::PlainPath,
         _ => ValueFormat::SqliteUrl,
@@ -870,7 +871,7 @@ struct ManagedForm {
 /// Stops managing a database, keeping its file.
 #[route(POST "./databases/disconnect")]
 async fn disconnect_database(cx: &Cx, Form(form): Form<ManagedForm>) -> Result<SeeOther> {
-    let (project, service) = current_service(cx).await?;
+    let (project, service) = current_service(cx, Access::Manage).await?;
     let database = ManagedDatabase::find_of(cx, service.id, form.id)
         .await?
         .ok_or_not_found()?;
@@ -883,7 +884,7 @@ async fn disconnect_database(cx: &Cx, Form(form): Form<ManagedForm>) -> Result<S
 /// Deletes a managed database after backing it up.
 #[route(POST "./databases/delete")]
 async fn delete_database(cx: &Cx, Form(form): Form<ManagedForm>) -> Result<SeeOther> {
-    let (project, service) = current_service(cx).await?;
+    let (project, service) = current_service(cx, Access::Manage).await?;
     let database = ManagedDatabase::find_of(cx, service.id, form.id)
         .await?
         .ok_or_not_found()?;

@@ -17,7 +17,7 @@ use crate::features::time_zone;
 
 #[page]
 pub async fn page(cx: &Cx) -> Result<impl View> {
-    let (_, inbox) = require_panel(cx).await?;
+    let (_, inbox, _) = require_panel(cx).await?;
     let mailbox = inbox.ok_or_not_found()?;
     let (messages, error) = match Receiver::get(cx).received_at(&mailbox.address).await {
         Ok(messages) => (messages, String::new()),

@@ -1,7 +1,8 @@
 //! The organization switcher at the top of the sidebar, and the routes behind it.
 //!
 //! Each change is a form posted to a route here, which then sends the browser back to
-//! the page it was on.
+//! the page it was on. Only the super admin adds and deletes organizations; a member
+//! switches between theirs, and edits one they were given its Organization area in.
 
 use serde::Deserialize;
 use topcoat::{
@@ -10,14 +11,16 @@ use topcoat::{
     icon::{icon, iconify::iconify_icon},
     router::{
         content::Form,
-        error::{RouterErrorExt, SeeOther, bad_request, see_other},
+        error::{RouterErrorExt, SeeOther, bad_request, forbidden, see_other},
         href, route,
     },
     runtime::{Event, Signal, signal},
     view::{View, attributes, class, component, element_id, view},
 };
 
-use super::{back, require_sign_in};
+use super::{back, require_server_owner, require_sign_in};
+use crate::db::db;
+use crate::features::permission::{Access, Area, Grants};
 use crate::components::alert_dialog::alert_dialog;
 use crate::components::button::{ButtonSize, ButtonVariant, button};
 use crate::components::dialog::{
@@ -46,6 +49,10 @@ pub struct OrganizationMenu {
     deleting: Vec<Signal<bool>>,
     /// Whether the dialog that adds an organization is open.
     adding: Signal<bool>,
+    /// Whether the user may edit each organization, in the same order.
+    editable: Vec<bool>,
+    /// Whether the user owns the server, and so adds and deletes organizations.
+    owns_server: bool,
     /// The ID of the switcher's popover, which its buttons close.
     popover: String,
     /// The page the forms send the browser back to.
@@ -53,7 +60,7 @@ pub struct OrganizationMenu {
 }
 
 impl OrganizationMenu {
-    pub fn new(cx: &Cx, organizations: Organizations, return_to: String) -> Self {
+    pub fn new(cx: &Cx, organizations: Organizations, editable: Vec<bool>, owns_server: bool, return_to: String) -> Self {
         // Keyed by organization, so each one gets signals of its own.
         let editing = organizations
             .all
@@ -70,6 +77,8 @@ impl OrganizationMenu {
             deleting,
             organizations,
             adding: signal(cx, || false),
+            editable,
+            owns_server,
             popover: element_id(cx),
             return_to,
         }
@@ -86,8 +95,8 @@ pub async fn organization_switcher(menu: &OrganizationMenu) -> Result<impl View>
         default,
     } = &menu.organizations;
     let current = &all[*active];
-    // A user always keeps at least one organization.
-    let can_delete = all.len() > 1;
+    // A user always keeps at least one organization, and only the super admin deletes one.
+    let can_delete = menu.owns_server && all.len() > 1;
     let adding = menu.adding.clone();
     let count = match all.len() {
         1 => "1 organization".to_owned(),
@@ -135,6 +144,7 @@ pub async fn organization_switcher(menu: &OrganizationMenu) -> Result<impl View>
                             let deleting = menu.deleting[index].clone();
                             let is_active = index == *active;
                             let is_default = index == *default;
+                            let can_edit = menu.editable[index];
                             <div class="group/organization flex items-center gap-0.5 rounded-md pr-1 hover:bg-foreground/5">
                                 <form method="post" action=(href!(activate)) class="min-w-0 flex-1">
                                     hidden_fields(id: organization.id, return_to: &menu.return_to)
@@ -186,20 +196,22 @@ pub async fn organization_switcher(menu: &OrganizationMenu) -> Result<impl View>
                                             )
                                         </form>
                                     }
-                                    button(
-                                        variant: ButtonVariant::Ghost,
-                                        size: ButtonSize::Icon,
-                                        attrs: attributes! {
-                                            type="button"
-                                            class="size-7 text-muted-foreground hover:text-foreground"
-                                            title="Edit organization"
-                                            aria-label="Edit organization"
-                                            popovertarget=(&menu.popover)
-                                            popovertargetaction="hide"
-                                            @click=$(|_e: Event| editing.set(true))
-                                        },
-                                        icon(data: iconify_icon!("lucide:pencil"), size: 14)
-                                    )
+                                    if can_edit {
+                                        button(
+                                            variant: ButtonVariant::Ghost,
+                                            size: ButtonSize::Icon,
+                                            attrs: attributes! {
+                                                type="button"
+                                                class="size-7 text-muted-foreground hover:text-foreground"
+                                                title="Edit organization"
+                                                aria-label="Edit organization"
+                                                popovertarget=(&menu.popover)
+                                                popovertargetaction="hide"
+                                                @click=$(|_e: Event| editing.set(true))
+                                            },
+                                            icon(data: iconify_icon!("lucide:pencil"), size: 14)
+                                        )
+                                    }
                                     if can_delete {
                                         button(
                                             variant: ButtonVariant::Ghost,
@@ -219,19 +231,21 @@ pub async fn organization_switcher(menu: &OrganizationMenu) -> Result<impl View>
                                 </div>
                             </div>
                         }
-                        <div class="-mx-1.5 my-1.5 h-px bg-border"></div>
-                        <button
-                            type="button"
-                            class="flex w-full cursor-pointer items-center gap-2 rounded-md p-1.5 text-sm text-muted-foreground hover:bg-foreground/5 hover:text-foreground"
-                            popovertarget=(&menu.popover)
-                            popovertargetaction="hide"
-                            @click=$(|_e: Event| adding.set(true))
-                        >
-                            <span class="flex size-6 items-center justify-center rounded-md border border-dashed border-border">
-                                icon(data: iconify_icon!("lucide:plus"), size: 14)
-                            </span>
-                            "New organization"
-                        </button>
+                        if menu.owns_server {
+                            <div class="-mx-1.5 my-1.5 h-px bg-border"></div>
+                            <button
+                                type="button"
+                                class="flex w-full cursor-pointer items-center gap-2 rounded-md p-1.5 text-sm text-muted-foreground hover:bg-foreground/5 hover:text-foreground"
+                                popovertarget=(&menu.popover)
+                                popovertargetaction="hide"
+                                @click=$(|_e: Event| adding.set(true))
+                            >
+                                <span class="flex size-6 items-center justify-center rounded-md border border-dashed border-border">
+                                    icon(data: iconify_icon!("lucide:plus"), size: 14)
+                                </span>
+                                "New organization"
+                            </button>
+                        }
                     )
                 )
             )
@@ -475,10 +489,10 @@ struct OrganizationForm {
 /// The response to details the form's own validation would have rejected.
 const INVALID_DETAILS: &str = "The name is required, and the logo must be an http or https URL";
 
-/// Adds an organization for the signed-in user.
+/// Adds an organization for the super admin.
 #[route(POST)]
 async fn create(cx: &Cx, Form(form): Form<NewOrganizationForm>) -> Result<SeeOther> {
-    let signed_in = require_sign_in(cx).await?;
+    let signed_in = require_server_owner(cx).await?;
     let details = OrganizationDetails {
         name: &form.name,
         logo_url: &form.logo_url,
@@ -492,11 +506,16 @@ async fn create(cx: &Cx, Form(form): Form<NewOrganizationForm>) -> Result<SeeOth
     Ok(back(cx, &form.return_to))
 }
 
-/// Changes the name and logo of one of the user's organizations.
+/// Changes the name and logo of one of the user's organizations, which a member may in
+/// one they were given its Organization area in.
 #[route(POST "./edit")]
 async fn edit(cx: &Cx, Form(form): Form<EditOrganizationForm>) -> Result<SeeOther> {
     let signed_in = require_sign_in(cx).await?;
-    let mut organization = owned(cx, &signed_in, form.id).await?;
+    let mut organization = reachable(cx, &signed_in, form.id).await?;
+    let grants = Grants::of_user(&db(cx), &signed_in.user, &organization).await?;
+    if !grants.allows(Area::Organization, Access::Manage) {
+        return Err(forbidden().into());
+    }
     let details = OrganizationDetails {
         name: &form.name,
         logo_url: &form.logo_url,
@@ -507,10 +526,10 @@ async fn edit(cx: &Cx, Form(form): Form<EditOrganizationForm>) -> Result<SeeOthe
     Ok(back(cx, &form.return_to))
 }
 
-/// Deletes one of the user's organizations, unless it is their last.
+/// Deletes one of the super admin's organizations, unless it is their last.
 #[route(POST "./delete")]
 async fn remove(cx: &Cx, Form(form): Form<OrganizationForm>) -> Result<SeeOther> {
-    let mut signed_in = require_sign_in(cx).await?;
+    let mut signed_in = require_server_owner(cx).await?;
     let organization = owned(cx, &signed_in, form.id).await?;
     if !organization.remove(cx, &mut signed_in.user).await? {
         return Err(bad_request("The last organization cannot be deleted").into());
@@ -522,7 +541,7 @@ async fn remove(cx: &Cx, Form(form): Form<OrganizationForm>) -> Result<SeeOther>
 #[route(POST "./default")]
 async fn make_default(cx: &Cx, Form(form): Form<OrganizationForm>) -> Result<SeeOther> {
     let mut signed_in = require_sign_in(cx).await?;
-    let organization = owned(cx, &signed_in, form.id).await?;
+    let organization = reachable(cx, &signed_in, form.id).await?;
     signed_in
         .user
         .set_default_organization(cx, organization.id)
@@ -534,9 +553,18 @@ async fn make_default(cx: &Cx, Form(form): Form<OrganizationForm>) -> Result<See
 #[route(POST "./activate")]
 async fn activate(cx: &Cx, Form(form): Form<OrganizationForm>) -> Result<SeeOther> {
     let mut signed_in = require_sign_in(cx).await?;
-    let organization = owned(cx, &signed_in, form.id).await?;
+    let organization = reachable(cx, &signed_in, form.id).await?;
     signed_in.activate(cx, &organization).await?;
     Ok(back_outside_projects(cx, &form.return_to))
+}
+
+/// Returns the organization with this ID, or a not found error unless the signed-in
+/// user works in it.
+async fn reachable(cx: &Cx, signed_in: &SignedIn, id: u64) -> Result<Organization> {
+    let organization = Organization::find_reachable(cx, &signed_in.user, id)
+        .await?
+        .ok_or_not_found()?;
+    Ok(organization)
 }
 
 /// Returns the organization with this ID, or a not found error unless the signed-in

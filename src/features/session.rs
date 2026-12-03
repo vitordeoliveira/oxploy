@@ -120,12 +120,13 @@ impl UserSession {
 impl SignedIn {
     /// Returns the organizations the user can switch between, marking the one this
     /// browser is working in. When that one is gone, the user's default takes its place.
-    /// A user who reaches no organization, as a member does, gets a not found error.
+    /// A user who reaches no organization, as a member given nothing, gets a not found
+    /// error.
     pub async fn organizations(&mut self, cx: &Cx) -> Result<Organizations> {
         let default = Organization::default_for(cx, &mut self.user)
             .await?
             .ok_or_not_found()?;
-        let all = Organization::owned_by(cx, &self.user).await?;
+        let all = Organization::reachable_by(cx, &self.user).await?;
         let position = |id| all.iter().position(|organization| organization.id == id);
         let default = position(default.id).unwrap_or(0);
         let active = self

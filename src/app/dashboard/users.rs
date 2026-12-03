@@ -3,8 +3,9 @@
 //!
 //! The super admin adds someone with a temporary password, which the page shows once to
 //! hand over, and gives a new one to someone who forgot theirs or let it expire. They
-//! choose their own password when they sign in. A member reaches nothing of the panel
-//! yet.
+//! choose their own password when they sign in. A member reaches what their permissions
+//! give them in each organization, also set here: see
+//! [`permission`](crate::features::permission).
 //!
 //! While the mail server is on, someone added can get an address at one of its domains,
 //! such as `ana.silva@example.com`, and oxploy makes its mailbox too, which they read in
@@ -39,7 +40,10 @@ use crate::components::switch::switch;
 use crate::db::db;
 use crate::features::email::{EmailDomain, MAX_LOCAL_PART, Mailbox, address_at};
 use crate::features::mail_server::MailServer;
+use crate::features::organization::Organization;
+use crate::features::permission::{Access, Area, Grants, Membership};
 use crate::features::project::now;
+use std::collections::HashMap;
 use crate::features::user::{AddError, NewMember, Role, TEMPORARY_PASSWORD_DAYS, User};
 
 /// What a form left for the page to show once, after it sent the browser back.
@@ -123,6 +127,27 @@ async fn users_view(cx: &Cx, shown: Option<&Shown>) -> Result<impl View> {
             .await?;
         has_mailbox.push(found.is_some());
     }
+    // What each member may do in each organization, every organization listed.
+    let organizations = Organization::every(&db(cx)).await?;
+    let mut permissions = Vec::new();
+    for user in &users {
+        let memberships = Membership::of_user(&db(cx), user.id).await?;
+        let of_user: Vec<(u64, String, Grants)> = organizations
+            .iter()
+            .map(|organization| {
+                let grants = memberships
+                    .iter()
+                    .find(|membership| membership.organization_id == organization.id)
+                    .map_or(Grants::NONE, Membership::grants);
+                (organization.id, organization.name.clone(), grants)
+            })
+            .collect();
+        permissions.push(of_user);
+    }
+    let editing_permissions: Vec<_> = users
+        .iter()
+        .map(|user| signal(&cx.keyed(("permissions", user.id)), || false))
+        .collect();
     // A user turned down opens the dialog again, to be fixed.
     let adding = signal(cx, || refused.is_some());
     let open_adding = adding.clone();
@@ -141,7 +166,7 @@ async fn users_view(cx: &Cx, shown: Option<&Shown>) -> Result<impl View> {
                 <div class="flex min-w-64 flex-1 flex-col gap-1">
                     <h1 class="text-2xl font-semibold tracking-tight">"Users"</h1>
                     <p class="text-sm text-muted-foreground">
-                        "The people who can sign in to this server. Someone you add gets a temporary password to choose their own with, and reaches nothing else for now."
+                        "The people who can sign in to this server. Someone you add gets a temporary password to choose their own with, and reaches what you give them with Permissions, besides their inbox."
                     </p>
                 </div>
                 button(
@@ -161,6 +186,8 @@ async fn users_view(cx: &Cx, shown: Option<&Shown>) -> Result<impl View> {
                             user: user,
                             you: user.id == signed_in.user.id,
                             has_mailbox: has_mailbox[index],
+                            permissions: &permissions[index],
+                            editing_permissions: &editing_permissions[index],
                             resetting: &resetting[index],
                             deleting: &deleting[index]
                         )
@@ -172,6 +199,12 @@ async fn users_view(cx: &Cx, shown: Option<&Shown>) -> Result<impl View> {
         #[key(user.id)]
         for (index, user) in users.iter().enumerate() {
             if user.role != Role::SuperAdmin {
+                permissions_dialog(
+                    open: &editing_permissions[index],
+                    user: user,
+                    has_mailbox: has_mailbox[index],
+                    organizations: &permissions[index]
+                )
                 reset_dialog(open: &resetting[index], user: user)
                 delete_dialog(open: &deleting[index], user: user)
             }
@@ -288,21 +321,28 @@ async fn reset(cx: &Cx, Form(form): Form<UserForm>) -> Result<SeeOther> {
     Ok(see_other(format!("{}?shown={id}", href!(page).resolve(cx))))
 }
 
-/// The inbox switch of a member.
-#[derive(Deserialize)]
-struct InboxForm {
-    id: u64,
-    /// `on` while it is on.
-    #[serde(default)]
-    inbox: String,
-}
-
-/// Lets a member read their inbox in the panel, or keeps them out of it.
-#[route(POST "./inbox")]
-async fn set_inbox(cx: &Cx, Form(form): Form<InboxForm>) -> Result<SeeOther> {
+/// Sets what a member may do: whether they read their inbox, from `inbox` once
+/// `inbox_shown` says the switch was there, and their access to each area of each
+/// organization, from `<organization ID>.<area>`, such as `3.projects`, which names one
+/// of the area's levels. An organization or an area the form leaves out gets nothing.
+#[route(POST "./permissions")]
+async fn set_permissions(cx: &Cx, Form(form): Form<HashMap<String, String>>) -> Result<SeeOther> {
     require_server_owner(cx).await?;
-    let mut user = find_member(cx, form.id).await?;
-    user.set_inbox(cx, form.inbox == "on").await?;
+    let id = form.get("id").and_then(|id| id.parse().ok()).ok_or_not_found()?;
+    let mut user = find_member(cx, id).await?;
+    if form.contains_key("inbox_shown") {
+        user.set_inbox(cx, form.get("inbox").is_some_and(|on| on == "on")).await?;
+    }
+    for organization in Organization::every(&db(cx)).await? {
+        let mut grants = Grants::NONE;
+        for area in Area::ALL {
+            let key = format!("{}.{}", organization.id, area.key());
+            if let Some(access) = form.get(&key).and_then(|level| Access::from_key(level)) {
+                grants.set(area, access);
+            }
+        }
+        Membership::set(&db(cx), user.id, organization.id, grants).await?;
+    }
     Ok(see_other(href!(page).resolve(cx)))
 }
 
@@ -375,6 +415,8 @@ async fn user_row(
     user: &User,
     you: bool,
     has_mailbox: bool,
+    permissions: &[(u64, String, Grants)],
+    editing_permissions: &Signal<bool>,
     resetting: &Signal<bool>,
     deleting: &Signal<bool>,
 ) -> Result<impl View> {
@@ -387,6 +429,19 @@ async fn user_row(
     let status = status(user);
     let open_resetting = resetting.clone();
     let open_deleting = deleting.clone();
+    let open_permissions = editing_permissions.clone();
+    // What a member reaches, in short: their inbox and the organizations they are in.
+    let mut reaches: Vec<String> = Vec::new();
+    if has_mailbox && user.reads_inbox() {
+        reaches.push("Inbox".to_owned());
+    }
+    reaches.extend(
+        permissions
+            .iter()
+            .filter(|(_, _, grants)| grants.any())
+            .map(|(_, name, _)| name.clone()),
+    );
+    let reaches = if reaches.is_empty() { "Reaches nothing yet".to_owned() } else { format!("Reaches: {}", reaches.join(" · ")) };
 
     Ok(view! {
         <li class="flex flex-wrap items-center gap-x-4 gap-y-2 p-4">
@@ -406,6 +461,9 @@ async fn user_row(
                     }
                 </span>
                 <span class="truncate text-xs text-muted-foreground">(&user.email)</span>
+                if !is_super_admin {
+                    <span class="truncate text-xs text-muted-foreground">(&reaches)</span>
+                }
             </div>
             <div class="flex flex-col items-start gap-0.5 text-xs sm:items-end">
                 <span class=(status.class)>(status.label)</span>
@@ -413,24 +471,19 @@ async fn user_row(
                     <span class="text-muted-foreground">"Added " created_at(seconds: added)</span>
                 }
             </div>
-            if !is_super_admin && has_mailbox {
-                <form method="post" action=(href!(set_inbox)) class="flex items-center">
-                    <input type="hidden" name="id" value=(user.id.to_string())>
-                    <label class="flex cursor-pointer items-center gap-2 text-xs text-muted-foreground" title="Whether they read their mailbox here">
-                        switch(
-                            attrs: attributes! {
-                                name="inbox"
-                                value="on"
-                                checked=(user.reads_inbox().then_some(""))
-                                onchange="this.form.requestSubmit()"
-                            }
-                        )
-                        "Inbox"
-                    </label>
-                </form>
-            }
             if !is_super_admin {
                 <div class="flex items-center gap-1">
+                    button(
+                        variant: ButtonVariant::Outline,
+                        size: ButtonSize::Sm,
+                        attrs: attributes! {
+                            type="button"
+                            aria-label=(format!("Permissions of {} {}", user.first_name, user.last_name))
+                            @click=$(|_e: Event| open_permissions.set(true))
+                        },
+                        icon(data: iconify_icon!("lucide:shield"))
+                        "Permissions"
+                    )
                     button(
                         variant: ButtonVariant::Ghost,
                         size: ButtonSize::Icon,
@@ -677,6 +730,96 @@ async fn add_dialog(
                             "Cancel"
                         )
                         button(attrs: attributes! { type="submit" }, "Add user")
+                    )
+                </form>
+            )
+        )
+    })
+}
+
+/// One area in the permissions dialog: the name its select sends, the area's name, its
+/// levels, and the one given now.
+type AreaField = (String, &'static str, &'static [(Access, &'static str)], Access);
+
+/// The dialog that sets what `user`, a member, may do: whether they read their inbox,
+/// when they have one, and their access to each area of each of the `organizations`.
+#[component]
+async fn permissions_dialog(
+    cx: &Cx,
+    open: &Signal<bool>,
+    user: &User,
+    has_mailbox: bool,
+    organizations: &[(u64, String, Grants)],
+) -> Result<impl View> {
+    let open = open.clone();
+    let title_id = element_id(cx);
+    // Each organization with each area's field name, choices and current level.
+    let sections: Vec<(u64, String, Vec<AreaField>)> = organizations
+        .iter()
+        .map(|(id, name, grants)| {
+            let areas = Area::ALL
+                .into_iter()
+                .map(|area| (format!("{id}.{}", area.key()), area.name(), area.levels(), grants.of(area)))
+                .collect();
+            (*id, name.clone(), areas)
+        })
+        .collect();
+
+    Ok(view! {
+        dialog(
+            open: $(open.get()),
+            attrs: attributes! { aria-labelledby=(&title_id) },
+            dialog_content(
+                attrs: attributes! { class="[&]:max-w-2xl" },
+                dialog_header(
+                    dialog_title(attrs: attributes! { id=(&title_id) }, "Permissions of " (&user.first_name) " " (&user.last_name))
+                    dialog_description(
+                        "What they may do in each organization. Each level allows what the ones before it do. The pages about the whole server stay yours."
+                    )
+                )
+                <form method="post" action=(href!(set_permissions)) class="flex flex-col gap-5">
+                    <input type="hidden" name="id" value=(user.id.to_string())>
+                    if has_mailbox {
+                        <input type="hidden" name="inbox_shown" value="1">
+                        <label class="flex cursor-pointer items-start gap-3 rounded-lg border border-border p-3">
+                            switch(attrs: attributes! { name="inbox" value="on" checked=(user.reads_inbox().then_some("")) class="mt-0.5" })
+                            <span class="flex flex-col gap-0.5">
+                                <span class="text-sm font-medium">"Reads their inbox"</span>
+                                <span class="text-xs text-muted-foreground">"What " <span class="font-mono">(&user.email)</span> " receives, in the panel."</span>
+                            </span>
+                        </label>
+                    }
+                    <div class="flex max-h-[55vh] flex-col gap-4 overflow-y-auto pr-1">
+                        #[key(*id)]
+                        for (id, name, areas) in &sections {
+                            <fieldset class="flex flex-col gap-2 rounded-lg border border-border p-3">
+                                <legend class="px-1 text-sm font-semibold">(name)</legend>
+                                #[key(input_name.clone())]
+                                for (input_name, label, levels, current) in areas {
+                                    <label class="grid grid-cols-1 items-center gap-1 sm:grid-cols-[11rem_minmax(0,1fr)] sm:gap-3">
+                                        <span class="text-sm">(*label)</span>
+                                        select(
+                                            attrs: attributes! { name=(input_name) aria-label=(format!("{label} in {name}")) },
+                                            #[key(level.key())]
+                                            for (level, text) in levels.iter() {
+                                                <option value=(level.key()) selected=((level == current).then_some(""))>(*text)</option>
+                                            }
+                                        )
+                                    </label>
+                                }
+                            </fieldset>
+                        }
+                        if sections.is_empty() {
+                            <p class="text-sm text-muted-foreground">"There is no organization yet."</p>
+                        }
+                    </div>
+                    dialog_footer(
+                        button(
+                            variant: ButtonVariant::Ghost,
+                            attrs: attributes! { type="button" @click=$(|_e: Event| open.set(false)) },
+                            "Cancel"
+                        )
+                        button(attrs: attributes! { type="submit" }, "Save permissions")
                     )
                 </form>
             )

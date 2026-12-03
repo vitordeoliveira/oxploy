@@ -19,7 +19,8 @@ use crate::app::dashboard::projects::{
     DetailsForm, INVALID_DETAILS, created_at, delete_dialog, deploy_status, details_dialog,
     empty_state,
 };
-use crate::app::dashboard::{back, require_organization};
+use crate::app::dashboard::{allows, back, require_access};
+use crate::features::permission::{Access, Area};
 use crate::components::button::{ButtonSize, ButtonVariant, button};
 use crate::components::dialog::{dialog, dialog_content, dialog_description, dialog_footer, dialog_header, dialog_title};
 use crate::components::field::{field, field_description, field_label};
@@ -35,10 +36,11 @@ use services::service_id::{self, ServiceId, docker_unavailable, external_badge};
 
 module_param!(pub project_id: u64, error = not_found);
 
-/// Returns the project in the URL, or a not found error unless it belongs to the
-/// organization the browser is working in.
-pub async fn current_project(cx: &Cx) -> Result<Project> {
-    let organization = require_organization(cx).await?;
+/// Returns the project in the URL, once the signed-in user may do `access` in the
+/// Projects area of the organization the browser is working in, or a not found error
+/// unless it belongs to that organization.
+pub async fn current_project(cx: &Cx, access: Access) -> Result<Project> {
+    let organization = require_access(cx, Area::Projects, access).await?;
     let id = *path_param::<ProjectId>(cx)?;
     let project = Project::find_in(cx, organization.id, id)
         .await?
@@ -49,7 +51,8 @@ pub async fn current_project(cx: &Cx) -> Result<Project> {
 /// The project's services, in the order the user put them, which Reorder changes.
 #[page]
 pub async fn page(cx: &Cx) -> Result<impl View> {
-    let project = current_project(cx).await?;
+    let project = current_project(cx, Access::View).await?;
+    let manages = allows(cx, Area::Projects, Access::Manage).await?;
     let services = Service::in_project(cx, project.id).await?;
     let editing = signal(cx, || false);
     let deleting = signal(cx, || false);
@@ -70,7 +73,7 @@ pub async fn page(cx: &Cx) -> Result<impl View> {
                         (project.description.as_deref().unwrap_or("The services this project deploys."))
                     </p>
                 </div>
-                <div class="flex items-center gap-2">
+                <div class="flex items-center gap-2" hidden=((!manages).then_some(""))>
                     button(
                         variant: ButtonVariant::Ghost,
                         size: ButtonSize::Icon,
@@ -121,11 +124,13 @@ pub async fn page(cx: &Cx) -> Result<impl View> {
                     symbol: iconify_icon!("lucide:box"),
                     title: "No services yet",
                     text: "A service is one app that oxploy builds and keeps running, a Rust app built with cargo or any app with a Dockerfile, or an MCP server that runs elsewhere.",
-                    button(
-                        attrs: attributes! { type="button" @click=$(|_e: Event| creating.set(true)) },
-                        icon(data: iconify_icon!("lucide:plus"))
-                        "New service"
-                    )
+                    if manages {
+                        button(
+                            attrs: attributes! { type="button" @click=$(|_e: Event| creating.set(true)) },
+                            icon(data: iconify_icon!("lucide:plus"))
+                            "New service"
+                        )
+                    }
                 )
             } else {
                 services_grid(project_id: project.id, reordering: reordering.clone())
@@ -323,7 +328,7 @@ async fn new_service_dialog(cx: &Cx, open: &Signal<bool>, action: String) -> Res
 /// itself.
 #[shard]
 async fn services_grid(cx: &Cx, project_id: u64, reordering: Signal<bool>) -> Result<impl View> {
-    let organization = require_organization(cx).await?;
+    let organization = require_access(cx, Area::Projects, Access::View).await?;
     let project = Project::find_in(cx, organization.id, project_id)
         .await?
         .ok_or_not_found()?;
@@ -477,7 +482,7 @@ async fn movable_card(
 /// requests of its own, so it checks access itself.
 #[procedure]
 async fn place_service(cx: &Cx, project_id: u64, service_id: u64, index: u64) -> Result<()> {
-    let organization = require_organization(cx).await?;
+    let organization = require_access(cx, Area::Projects, Access::Manage).await?;
     let project = Project::find_in(cx, organization.id, project_id)
         .await?
         .ok_or_not_found()?;
@@ -534,7 +539,7 @@ async fn service_card(cx: &Cx, project: &Project, service: &Service, linked: boo
 /// Changes the name and description of the project.
 #[route(POST "./edit")]
 pub async fn edit(cx: &Cx, Form(form): Form<DetailsForm>) -> Result<SeeOther> {
-    let mut project = current_project(cx).await?;
+    let mut project = current_project(cx, Access::Manage).await?;
     if !project.edit(cx, &form.details()).await? {
         return Err(bad_request(INVALID_DETAILS).into());
     }
@@ -544,7 +549,7 @@ pub async fn edit(cx: &Cx, Form(form): Form<DetailsForm>) -> Result<SeeOther> {
 /// Deletes the project with its services, then shows the remaining projects.
 #[route(POST "./delete")]
 pub async fn remove(cx: &Cx) -> Result<SeeOther> {
-    let project = current_project(cx).await?;
+    let project = current_project(cx, Access::Manage).await?;
     project.remove(cx).await?;
     Ok(see_other(href!(super::page).resolve(cx)))
 }

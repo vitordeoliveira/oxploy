@@ -17,7 +17,8 @@ use topcoat::{
     view::{Child, View, attributes, class, component, element_id, view},
 };
 
-use super::require_organization;
+use super::{allows, require_access};
+use crate::features::permission::{Access, Area};
 use crate::components::alert_dialog::alert_dialog;
 use crate::components::button::{ButtonSize, ButtonVariant, button, button_variants};
 use crate::components::dialog::{
@@ -41,7 +42,8 @@ use project_id::services::service_id::{self, ServiceId};
 /// The projects of the active organization, newest first.
 #[page]
 pub async fn page(cx: &Cx) -> Result<impl View> {
-    let organization = require_organization(cx).await?;
+    let organization = require_access(cx, Area::Projects, Access::View).await?;
+    let manages = allows(cx, Area::Projects, Access::Manage).await?;
     let mut projects = Vec::new();
     for project in Project::in_organization(cx, organization.id).await? {
         let services = Service::count_in(cx, project.id).await?;
@@ -69,7 +71,7 @@ pub async fn page(cx: &Cx) -> Result<impl View> {
                         "Group the Rust apps you deploy together."
                     </p>
                 </div>
-                if !projects.is_empty() {
+                if manages && !projects.is_empty() {
                     button(
                         attrs: attributes! { type="button" @click=$(|_e: Event| open_creating.set(true)) },
                         icon(data: iconify_icon!("lucide:plus"))
@@ -82,11 +84,13 @@ pub async fn page(cx: &Cx) -> Result<impl View> {
                     symbol: iconify_icon!("lucide:layers"),
                     title: "No projects yet",
                     text: "A project holds the services of one product, like its API and its workers.",
-                    button(
-                        attrs: attributes! { type="button" @click=$(|_e: Event| creating.set(true)) },
-                        icon(data: iconify_icon!("lucide:plus"))
-                        "New project"
-                    )
+                    if manages {
+                        button(
+                            attrs: attributes! { type="button" @click=$(|_e: Event| creating.set(true)) },
+                            icon(data: iconify_icon!("lucide:plus"))
+                            "New project"
+                        )
+                    }
                 )
             } else {
                 <ul class="grid gap-4 sm:grid-cols-2 xl:grid-cols-3">
@@ -96,7 +100,8 @@ pub async fn page(cx: &Cx) -> Result<impl View> {
                             project: project,
                             services: *services,
                             editing: &editing[index],
-                            deleting: &deleting[index]
+                            deleting: &deleting[index],
+                            manages: manages
                         )
                     }
                 </ul>
@@ -145,6 +150,7 @@ async fn project_card(
     services: u64,
     editing: &Signal<bool>,
     deleting: &Signal<bool>,
+    manages: bool,
 ) -> Result<impl View> {
     let editing = editing.clone();
     let deleting = deleting.clone();
@@ -170,7 +176,7 @@ async fn project_card(
                     </a>
                     <span class="text-xs text-muted-foreground">(services)</span>
                 </div>
-                <div class="relative">
+                <div class="relative" hidden=((!manages).then_some(""))>
                     dropdown_menu(
                         dropdown_menu_trigger(
                             target: &menu,
@@ -221,7 +227,7 @@ pub async fn trail(cx: &Cx) -> Result<Vec<(String, String)>> {
     let captures = |name| raw_path_params(cx).any(|(param, _)| param == name);
     let mut trail = Vec::new();
     if captures("service_id") {
-        let (project, service) = service_id::current_service(cx).await?;
+        let (project, service) = service_id::current_service(cx, Access::View).await?;
         trail.push((
             project.name,
             href!(project_id::page, ProjectId(project.id)).resolve(cx),
@@ -231,7 +237,7 @@ pub async fn trail(cx: &Cx) -> Result<Vec<(String, String)>> {
             href!(service_id::page, ProjectId(project.id), ServiceId(service.id)).resolve(cx),
         ));
     } else if captures("project_id") {
-        let project = project_id::current_project(cx).await?;
+        let project = project_id::current_project(cx, Access::View).await?;
         trail.push((
             project.name,
             href!(project_id::page, ProjectId(project.id)).resolve(cx),
@@ -461,7 +467,7 @@ const INVALID_DETAILS: &str = "The name is required, and the name and descriptio
 /// Creates a project in the active organization and opens it.
 #[route(POST)]
 async fn create(cx: &Cx, Form(form): Form<DetailsForm>) -> Result<SeeOther> {
-    let organization = require_organization(cx).await?;
+    let organization = require_access(cx, Area::Projects, Access::Manage).await?;
     let Some(project) = Project::add(cx, organization.id, &form.details()).await? else {
         return Err(bad_request(INVALID_DETAILS).into());
     };

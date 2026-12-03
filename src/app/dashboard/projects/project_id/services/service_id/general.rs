@@ -21,7 +21,8 @@ use super::{ServiceId, ServiceTab, current_service, docker_unavailable, settings
 use crate::app::dashboard::git;
 use crate::app::dashboard::monitoring::server_clock;
 use crate::app::dashboard::projects::created_at;
-use crate::app::dashboard::require_organization;
+use crate::app::dashboard::require_access;
+use crate::features::permission::{Access, Area};
 use crate::components::button::{ButtonSize, ButtonVariant, button, button_variants};
 use crate::components::field::{field, field_description, field_label};
 use crate::components::input::input;
@@ -49,6 +50,7 @@ pub async fn general_tab(
     service: &Service,
     here: &str,
 ) -> Result<impl View> {
+    let connects_github = crate::app::dashboard::allows(cx, Area::Git, Access::Manage).await?;
     let apps: Vec<_> = GithubApp::in_organization(cx, project.organization_id)
         .await?
         .into_iter()
@@ -91,10 +93,12 @@ pub async fn general_tab(
                         <p class="text-sm text-muted-foreground">
                             "Connect a GitHub account to choose a repository."
                         </p>
-                        <a href=(href!(git::page)) class=(button_variants(ButtonVariant::Primary, ButtonSize::Sm))>
-                            icon(data: iconify_icon!("lucide:github"))
-                            "Connect GitHub"
-                        </a>
+                        if connects_github {
+                            <a href=(href!(git::page)) class=(button_variants(ButtonVariant::Primary, ButtonSize::Sm))>
+                                icon(data: iconify_icon!("lucide:github"))
+                                "Connect GitHub"
+                            </a>
+                        }
                     </div>
                 } else {
                     <form
@@ -490,7 +494,7 @@ async fn build_card(cx: &Cx, project: &Project, service: &Service, here: &str) -
 /// it checks access itself.
 #[shard]
 pub(super) async fn deploy_card(cx: &Cx, project_id: u64, service_id: u64, changes: Signal<usize>) -> Result<impl View> {
-    let (project, service) = find_service(cx, project_id, service_id).await?;
+    let (project, service) = find_service(cx, project_id, service_id, Access::View).await?;
     // Read so that each change renders the card again.
     let _ = changes.get();
     let status = Deployer::get(cx).status(&service);
@@ -676,10 +680,10 @@ fn ordinal(n: u32) -> String {
 }
 
 /// The service with this ID in the project with this ID, if both belong to the
-/// organization the browser works in, as a procedure or a shard, which answer requests
-/// of their own, must check.
-async fn find_service(cx: &Cx, project_id: u64, service_id: u64) -> Result<(Project, Service)> {
-    let organization = require_organization(cx).await?;
+/// organization the browser works in and the signed-in user may do `access` in its
+/// projects, as a procedure or a shard, which answer requests of their own, must check.
+async fn find_service(cx: &Cx, project_id: u64, service_id: u64, access: Access) -> Result<(Project, Service)> {
+    let organization = require_access(cx, Area::Projects, access).await?;
     let project = Project::find_in(cx, organization.id, project_id)
         .await?
         .ok_or_not_found()?;
@@ -700,7 +704,7 @@ fn outcome(done: &str) -> (bool, String) {
 /// deploy card, and says what became of it.
 #[procedure]
 async fn restart_app(cx: &Cx, project_id: u64, service_id: u64) -> Result<(bool, String)> {
-    let (_, mut service) = find_service(cx, project_id, service_id).await?;
+    let (_, mut service) = find_service(cx, project_id, service_id, Access::Operate).await?;
     let was_stopped = service.stopped_at.is_some();
     Ok(match Deployer::get(cx).restart(&mut service).await? {
         Ok(()) if was_stopped => outcome("Started"),
@@ -720,7 +724,7 @@ async fn restart_app(cx: &Cx, project_id: u64, service_id: u64) -> Result<(bool,
 /// says so.
 #[procedure]
 async fn stop_app(cx: &Cx, project_id: u64, service_id: u64) -> Result<(bool, String)> {
-    let (_, mut service) = find_service(cx, project_id, service_id).await?;
+    let (_, mut service) = find_service(cx, project_id, service_id, Access::Operate).await?;
     Deployer::get(cx).stop(&mut service).await?;
     Ok(outcome("Stopped"))
 }
@@ -752,7 +756,7 @@ async fn release_choices(
     service_id: u64,
     tag: &str,
 ) -> Result<(Service, ReleaseChoices)> {
-    let organization = require_organization(cx).await?;
+    let organization = require_access(cx, Area::Projects, Access::View).await?;
     let project = Project::find_in(cx, organization.id, project_id)
         .await?
         .ok_or_not_found()?;
@@ -1058,7 +1062,7 @@ async fn release_binary_field(
 /// Shards answer requests of their own, without the page's guards, so they check
 /// access here.
 async fn installed_app(cx: &Cx, account: &str) -> Result<Option<GithubApp>> {
-    let organization = require_organization(cx).await?;
+    let organization = require_access(cx, Area::Projects, Access::View).await?;
     let Ok(id) = account.parse() else {
         return Ok(None);
     };
@@ -1245,7 +1249,7 @@ struct SourceForm {
 /// Saves where the service's code comes from.
 #[route(POST "./source")]
 async fn save_source(cx: &Cx, Form(form): Form<SourceForm>) -> Result<SeeOther> {
-    let (project, mut service) = current_service(cx).await?;
+    let (project, mut service) = current_service(cx, Access::Manage).await?;
     // The account must be one of the service's organization.
     let app = GithubApp::find_in(cx, project.organization_id, form.github_app_id)
         .await?
@@ -1291,7 +1295,7 @@ struct BuildForm {
 /// Saves how cargo builds the service.
 #[route(POST "./build")]
 async fn save_build(cx: &Cx, Form(form): Form<BuildForm>) -> Result<SeeOther> {
-    let (project, mut service) = current_service(cx).await?;
+    let (project, mut service) = current_service(cx, Access::Manage).await?;
     let build = CargoBuild {
         rust_version: &form.rust_version,
         binary: &form.binary,
@@ -1316,7 +1320,7 @@ struct ScriptForm {
 /// Makes the service build with the script in the form.
 #[route(POST "./script")]
 async fn save_script(cx: &Cx, Form(form): Form<ScriptForm>) -> Result<SeeOther> {
-    let (project, mut service) = current_service(cx).await?;
+    let (project, mut service) = current_service(cx, Access::Manage).await?;
     let build = BuildScript {
         script: &form.script,
         binary: &form.binary,
@@ -1345,7 +1349,7 @@ struct ReleaseForm {
 /// Makes the service deploy a file of its repository's GitHub releases.
 #[route(POST "./release")]
 async fn save_release(cx: &Cx, Form(form): Form<ReleaseForm>) -> Result<SeeOther> {
-    let (project, mut service) = current_service(cx).await?;
+    let (project, mut service) = current_service(cx, Access::Manage).await?;
     let build = ReleaseBuild {
         tag: &form.tag,
         file: &form.file,
@@ -1373,7 +1377,7 @@ struct DockerfileForm {
 /// Makes the service build with Docker and run in a container.
 #[route(POST "./dockerfile")]
 async fn save_dockerfile(cx: &Cx, Form(form): Form<DockerfileForm>) -> Result<SeeOther> {
-    let (project, mut service) = current_service(cx).await?;
+    let (project, mut service) = current_service(cx, Access::Manage).await?;
     if let Err(why) = docker::status().await {
         return Err(bad_request(why.to_string()).into());
     }
@@ -1393,7 +1397,7 @@ async fn save_dockerfile(cx: &Cx, Form(form): Form<DockerfileForm>) -> Result<Se
 /// Starts deploying the service, then shows its log.
 #[route(POST "./deploy")]
 pub(super) async fn deploy(cx: &Cx) -> Result<SeeOther> {
-    let (project, service) = current_service(cx).await?;
+    let (project, service) = current_service(cx, Access::Operate).await?;
     match Deployer::get(cx).deploy(&service).await? {
         // One already in progress shows the same way.
         Ok(_) | Err(Refusal::AlreadyDeploying) => Ok(see_other(

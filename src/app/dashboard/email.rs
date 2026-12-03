@@ -21,7 +21,8 @@ use topcoat::{
 
 use super::mail_server::{Check, dkim_check, dmarc_check, spf_check};
 use super::projects::project_id::services::service_id::settings_card;
-use super::{require_organization, require_sign_in, settings};
+use super::{allows, require_access, require_sign_in, settings};
+use crate::features::permission::{Access, Area};
 use crate::components::button::{ButtonSize, ButtonVariant, button};
 use crate::components::field::{field, field_description, field_label};
 use crate::components::input::input;
@@ -38,7 +39,8 @@ use domain_id::DomainId;
 #[page]
 pub async fn page(cx: &Cx) -> Result<impl View> {
     let owns_server = require_sign_in(cx).await?.user.role == Role::SuperAdmin;
-    let organization = require_organization(cx).await?;
+    let organization = require_access(cx, Area::Email, Access::View).await?;
+    let manages = allows(cx, Area::Email, Access::Manage).await?;
     let mail = Mail::of(&db(cx), organization.id).await?;
     let server = MailServer::get_in(&db(cx)).await?;
     let action = href!(add_domain).resolve(cx);
@@ -76,6 +78,7 @@ pub async fn page(cx: &Cx) -> Result<impl View> {
             settings_card(
                 title: "Domains",
                 text: "Each one's MX record points to the mail server, which takes email only for its mailboxes and for postmaster, or for any address once it has a catch-all. Its TXT records let it send. Open a domain for its records and mailboxes.",
+                if manages {
                 <form method="post" action=(&action) class="flex flex-col gap-3 sm:flex-row sm:items-end">
                     field(
                         attrs: attributes! { class="flex-1" },
@@ -96,6 +99,7 @@ pub async fn page(cx: &Cx) -> Result<impl View> {
                     )
                     button(attrs: attributes! { type="submit" }, icon(data: iconify_icon!("lucide:plus")) "Add domain")
                 </form>
+                }
                 if domains.is_empty() {
                     <p class="rounded-lg border border-dashed border-border p-4 text-sm text-muted-foreground">
                         "No domain yet. To try it, add a subdomain, such as test.example.com, whose MX record you can point here without moving the domain's own email."
@@ -147,7 +151,7 @@ async fn mail_server_off(cx: &Cx, owns_server: bool) -> Result<impl View> {
 /// shard answers requests of its own, so it checks access itself.
 #[shard]
 async fn domain_status(cx: &Cx, domain_id: u64) -> Result<impl View> {
-    let organization = require_organization(cx).await?;
+    let organization = require_access(cx, Area::Email, Access::View).await?;
     let domain = EmailDomain::find_of(&db(cx), organization.id, domain_id)
         .await?
         .ok_or_not_found()?;
@@ -278,8 +282,8 @@ fn mx_check(mx: &Mx) -> Check {
 }
 
 /// The members of the mailbox at `address`, each with a button that removes it, and the
-/// form that adds one. Both forms send `value` as `name`, which names the mailbox, with
-/// the member's `id` or its `address`.
+/// form that adds one, unless they are `read_only`. Both forms send `value` as `name`,
+/// which names the mailbox, with the member's `id` or its `address`.
 #[component]
 pub(crate) async fn mailbox_members(
     cx: &Cx,
@@ -290,6 +294,7 @@ pub(crate) async fn mailbox_members(
     add_url: &str,
     remove_url: &str,
     description: &str,
+    #[default] read_only: bool,
 ) -> Result<impl View> {
     let description_id = element_id(cx);
 
@@ -301,6 +306,9 @@ pub(crate) async fn mailbox_members(
             }
             #[key(*id)]
             for (id, member) in members {
+                if read_only {
+                    <span class="rounded-full border border-border px-2.5 py-0.5 font-mono text-xs">(member)</span>
+                } else {
                 <form method="post" action=(remove_url) class="inline-flex items-center gap-1 rounded-full border border-border py-0.5 pr-1 pl-2.5">
                     <input type="hidden" name=(name) value=(value)>
                     <input type="hidden" name="id" value=(id.to_string())>
@@ -314,8 +322,10 @@ pub(crate) async fn mailbox_members(
                         icon(data: iconify_icon!("lucide:x"), size: 12)
                     </button>
                 </form>
+                }
             }
         </div>
+        if !read_only {
         <form method="post" action=(add_url) class="flex flex-col gap-2 sm:flex-row sm:items-center">
             <input type="hidden" name=(name) value=(value)>
             input(
@@ -336,6 +346,7 @@ pub(crate) async fn mailbox_members(
             button(variant: ButtonVariant::Outline, size: ButtonSize::Sm, attrs: attributes! { type="submit" }, "Add member")
         </form>
         field_description(attrs: attributes! { id=(&description_id) }, (description))
+        }
     })
 }
 
@@ -345,7 +356,7 @@ pub async fn trail(cx: &Cx) -> Result<Vec<(String, String)>> {
     if !raw_path_params(cx).any(|(param, _)| param == "domain_id") {
         return Ok(Vec::new());
     }
-    let domain = domain_id::current_domain(cx).await?;
+    let domain = domain_id::current_domain(cx, Access::View).await?;
     let url = href!(domain_id::page, DomainId(domain.id)).resolve(cx);
     Ok(vec![(domain.name, url)])
 }
@@ -359,7 +370,7 @@ struct DomainForm {
 /// Adds a domain to the organization, and opens its page, with the records it needs.
 #[route(POST)]
 async fn add_domain(cx: &Cx, Form(form): Form<DomainForm>) -> Result<SeeOther> {
-    let organization = require_organization(cx).await?;
+    let organization = require_access(cx, Area::Email, Access::Manage).await?;
     let domain = match EmailDomain::add(&db(cx), organization.id, &form.name).await? {
         Ok(domain) => domain,
         Err(problem) => return Err(bad_request(problem).into()),

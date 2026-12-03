@@ -23,7 +23,7 @@ pub async fn page(cx: &Cx) -> Result<impl View> {
     if signed_in.user.has_temporary_password() {
         return Err(redirect(href!(super::password::page).resolve(cx)).into());
     }
-    if signed_in.user.reaches_panel() || signed_in.user.inbox(&db(cx)).await?.is_some() {
+    if signed_in.user.reaches_workspace(&db(cx)).await? || signed_in.user.inbox(&db(cx)).await?.is_some() {
         return Err(redirect(href!(super::dashboard::page).resolve(cx)).into());
     }
     let user = signed_in.user;

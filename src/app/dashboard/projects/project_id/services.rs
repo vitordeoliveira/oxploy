@@ -15,6 +15,7 @@ use topcoat::{
 
 use super::{ProjectId, current_project};
 use crate::app::dashboard::projects::INVALID_DETAILS;
+use crate::features::permission::Access;
 use crate::features::docker;
 use crate::features::project::Details;
 use crate::features::service::{DockerfileBuild, Service};
@@ -23,7 +24,7 @@ use service_id::ServiceId;
 /// The project's page lists its services.
 #[page]
 async fn page(cx: &Cx) -> Result<()> {
-    let project = current_project(cx).await?;
+    let project = current_project(cx, Access::View).await?;
     Err(redirect(href!(super::page, ProjectId(project.id)).resolve(cx)).into())
 }
 
@@ -48,7 +49,7 @@ pub struct NewServiceForm {
 /// Creates a service in the project and opens it.
 #[route(POST)]
 pub async fn create(cx: &Cx, Form(form): Form<NewServiceForm>) -> Result<SeeOther> {
-    let project = current_project(cx).await?;
+    let project = current_project(cx, Access::Manage).await?;
     let details = Details {
         name: &form.name,
         description: &form.description,

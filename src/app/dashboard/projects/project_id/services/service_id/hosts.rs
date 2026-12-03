@@ -17,7 +17,8 @@ use topcoat::{
 use super::super::super::ProjectId;
 use super::{ServiceId, ServiceTab, current_service, settings_card};
 use crate::app::dashboard::proxy::{caddy_notice, resolution_label};
-use crate::app::dashboard::require_organization;
+use crate::app::dashboard::require_access;
+use crate::features::permission::{Access, Area};
 use crate::components::alert_dialog::alert_dialog;
 use crate::components::button::{ButtonSize, ButtonVariant, button};
 use crate::components::dialog::{
@@ -232,7 +233,7 @@ async fn domain_row(
 /// up only the service's own hosts.
 #[shard]
 async fn dns_status(cx: &Cx, project_id: u64, service_id: u64, host: String) -> Result<impl View> {
-    let organization = require_organization(cx).await?;
+    let organization = require_access(cx, Area::Projects, Access::View).await?;
     let project = Project::find_in(cx, organization.id, project_id)
         .await?
         .ok_or_not_found()?;
@@ -447,7 +448,7 @@ impl DomainForm {
 /// Adds a domain to the service.
 #[route(POST "./add-domain")]
 async fn add_domain(cx: &Cx, Form(form): Form<DomainForm>) -> Result<SeeOther> {
-    let (project, service) = current_service(cx).await?;
+    let (project, service) = current_service(cx, Access::Manage).await?;
     if let Err(problem) = Domain::add(cx, &service, &form.domain()).await? {
         return Err(bad_request(problem).into());
     }
@@ -458,7 +459,7 @@ async fn add_domain(cx: &Cx, Form(form): Form<DomainForm>) -> Result<SeeOther> {
 /// Changes one of the service's domains.
 #[route(POST "./edit-domain")]
 async fn edit_domain(cx: &Cx, Form(form): Form<DomainForm>) -> Result<SeeOther> {
-    let (project, service) = current_service(cx).await?;
+    let (project, service) = current_service(cx, Access::Manage).await?;
     let id = form.id.ok_or_else(|| bad_request("No domain was chosen"))?;
     let mut domain = Domain::find_of(cx, service.id, id).await?.ok_or_not_found()?;
     if let Err(problem) = domain.edit(cx, &form.domain()).await? {
@@ -477,7 +478,7 @@ struct ChosenDomain {
 /// Makes one of the service's domains the one its Open button opens.
 #[route(POST "./default-domain")]
 async fn default_domain(cx: &Cx, Form(form): Form<ChosenDomain>) -> Result<SeeOther> {
-    let (project, mut service) = current_service(cx).await?;
+    let (project, mut service) = current_service(cx, Access::Manage).await?;
     let domain = Domain::find_of(cx, service.id, form.id).await?.ok_or_not_found()?;
     service.set_default_domain(cx, domain.id).await?;
     Ok(see_other(ServiceTab::Domains.url(cx, &project, &service)))
@@ -486,7 +487,7 @@ async fn default_domain(cx: &Cx, Form(form): Form<ChosenDomain>) -> Result<SeeOt
 /// Deletes one of the service's domains.
 #[route(POST "./delete-domain")]
 async fn delete_domain(cx: &Cx, Form(form): Form<ChosenDomain>) -> Result<SeeOther> {
-    let (project, service) = current_service(cx).await?;
+    let (project, service) = current_service(cx, Access::Manage).await?;
     let domain = Domain::find_of(cx, service.id, form.id).await?.ok_or_not_found()?;
     domain.remove(cx).await?;
     Caddy::get(cx).changed();

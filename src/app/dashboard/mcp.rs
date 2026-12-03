@@ -26,7 +26,8 @@ use topcoat::{
 use super::projects::created_at;
 use super::projects::project_id::services::service_id::ServiceTab;
 use super::once;
-use super::{panel_url, require_organization, require_server_owner, require_sign_in};
+use super::{allows, panel_url, require_access, require_server_owner, require_sign_in};
+use crate::features::permission::{Access, Area};
 use crate::components::alert_dialog::alert_dialog;
 use crate::components::button::{ButtonSize, ButtonVariant, button};
 use crate::components::copy_text::copy_text;
@@ -77,7 +78,7 @@ impl Kind {
                 require_server_owner(cx).await?;
                 None
             }
-            Kind::Organization => Some(require_organization(cx).await?.id),
+            Kind::Organization => Some(require_access(cx, Area::Mcp, Access::Manage).await?.id),
         })
     }
 }
@@ -154,7 +155,7 @@ async fn issue(cx: &Cx, Form(fields): Form<Vec<(String, String)>>) -> Result<See
     let (organization, picked) = match kind {
         Kind::Server => (None, None),
         Kind::Organization => {
-            let organization = require_organization(cx).await?;
+            let organization = require_access(cx, Area::Mcp, Access::Manage).await?;
             let picked = if fields.iter().any(|(name, _)| name == "all") {
                 None
             } else {
@@ -240,7 +241,7 @@ struct ShareForm {
 /// that oxploy keeps, as it kept only the old one's hash.
 #[route(POST "./share")]
 async fn share(cx: &Cx, Form(form): Form<ShareForm>) -> Result<SeeOther> {
-    let organization = require_organization(cx).await?;
+    let organization = require_access(cx, Area::Mcp, Access::Manage).await?;
     let mut token = McpToken::find_of(cx, Some(organization.id), form.id)
         .await?
         .ok_or_not_found()?;
@@ -273,7 +274,7 @@ fn problem_text(problem: IssueError, owner: &str, name: &str) -> String {
 /// organization the browser works in.
 #[procedure]
 async fn reach_all(cx: &Cx, token_id: u64, all: bool) -> Result<bool> {
-    let organization = require_organization(cx).await?;
+    let organization = require_access(cx, Area::Mcp, Access::Manage).await?;
     let mut token = McpToken::find_of(cx, Some(organization.id), token_id)
         .await?
         .ok_or_not_found()?;
@@ -287,7 +288,7 @@ async fn reach_all(cx: &Cx, token_id: u64, all: bool) -> Result<bool> {
 /// the organization the browser works in.
 #[procedure]
 async fn pick_tool(cx: &Cx, token_id: u64, service_id: u64, name: String, on: bool) -> Result<bool> {
-    let organization = require_organization(cx).await?;
+    let organization = require_access(cx, Area::Mcp, Access::Manage).await?;
     let token = McpToken::find_of(cx, Some(organization.id), token_id)
         .await?
         .ok_or_not_found()?;
@@ -397,7 +398,7 @@ async fn mcp_view(cx: &Cx, shown: Option<&Shown>) -> Result<impl View> {
     };
     let signed_in = require_sign_in(cx).await?;
     let owns_server = signed_in.user.role == Role::SuperAdmin;
-    let organization = require_organization(cx).await?;
+    let organization = require_access(cx, Area::Mcp, Access::View).await?;
     let endpoint = format!("{}/mcp", panel_url(cx).unwrap_or_default());
     let offered = offered_tools(cx, organization.id).await?;
     let issued_server = issued.filter(|issued| issued.kind == Kind::Server);
@@ -467,9 +468,12 @@ async fn tokens_section(
     offered: Option<&[OfferingApp]>,
     #[default] child: Child<'_>,
 ) -> Result<impl View> {
-    let owner = match kind {
-        Kind::Server => None,
-        Kind::Organization => Some(require_organization(cx).await?.id),
+    let (owner, manages) = match kind {
+        Kind::Server => (None, true),
+        Kind::Organization => (
+            Some(require_access(cx, Area::Mcp, Access::View).await?.id),
+            allows(cx, Area::Mcp, Access::Manage).await?,
+        ),
     };
     let tokens = McpToken::of(cx, owner).await?;
     let mut picked = Vec::new();
@@ -518,11 +522,13 @@ async fn tokens_section(
                     <h2 class="font-semibold">(title)</h2>
                     <p class="text-sm text-muted-foreground">(text)</p>
                 </div>
-                button(
-                    attrs: attributes! { type="button" @click=$(|_e: Event| open_issuing.set(true)) },
-                    icon(data: iconify_icon!("lucide:plus"))
-                    "New token"
-                )
+                if manages {
+                    button(
+                        attrs: attributes! { type="button" @click=$(|_e: Event| open_issuing.set(true)) },
+                        icon(data: iconify_icon!("lucide:plus"))
+                        "New token"
+                    )
+                }
             </header>
             if let Some(issued) = issued {
                 issued_token(issued: issued, endpoint: endpoint)
@@ -541,7 +547,8 @@ async fn tokens_section(
                             revoking: &revoking[index],
                             reaching: reaching[index].as_ref(),
                             total: total,
-                            sharing: sharing[index].as_ref()
+                            sharing: sharing[index].as_ref(),
+                            manages: manages
                         )
                     }
                 </ul>
@@ -673,12 +680,14 @@ async fn token_row(
     reaching: Option<&Reaching>,
     total: usize,
     sharing: Option<&Signal<bool>>,
+    manages: bool,
 ) -> Result<impl View> {
     let revoking = revoking.clone();
     let label = format!("Revoke {}", token.name);
     let choosing = reaching.map(|reaching| reaching.choosing.clone());
     let reference = token.variable().map(|variable| format!("${{{variable}}}"));
-    let sharing = sharing.filter(|_| reference.is_none()).cloned();
+    let sharing = sharing.filter(|_| manages && reference.is_none()).cloned();
+    let choosing = choosing.filter(|_| manages);
 
     Ok(view! {
         <li class="flex items-center gap-3 px-5 py-4">
@@ -737,18 +746,20 @@ async fn token_row(
                     "Tools"
                 )
             }
-            button(
-                variant: ButtonVariant::Ghost,
-                size: ButtonSize::Icon,
-                attrs: attributes! {
-                    type="button"
-                    class="hover:text-destructive"
-                    title="Revoke"
-                    aria-label=(&label)
-                    @click=$(|_e: Event| revoking.set(true))
-                },
-                icon(data: iconify_icon!("lucide:trash-2"))
-            )
+            if manages {
+                button(
+                    variant: ButtonVariant::Ghost,
+                    size: ButtonSize::Icon,
+                    attrs: attributes! {
+                        type="button"
+                        class="hover:text-destructive"
+                        title="Revoke"
+                        aria-label=(&label)
+                        @click=$(|_e: Event| revoking.set(true))
+                    },
+                    icon(data: iconify_icon!("lucide:trash-2"))
+                )
+            }
         </li>
     })
 }

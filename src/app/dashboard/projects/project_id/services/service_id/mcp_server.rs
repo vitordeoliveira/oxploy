@@ -19,7 +19,8 @@ use super::super::super::ProjectId;
 use super::hosts::option_switch;
 use super::{ServiceId, ServiceTab, current_service, settings_card};
 use crate::app::dashboard::mcp::{EFFECT_GROUPS, effect_heading, group_key};
-use crate::app::dashboard::require_organization;
+use crate::app::dashboard::require_access;
+use crate::features::permission::{Access, Area};
 use crate::components::copy_text::copy_text;
 use crate::components::button::{ButtonSize, ButtonVariant, button};
 use crate::components::field::{field, field_description, field_label};
@@ -436,7 +437,7 @@ async fn tool_row(
 /// is in the organization the browser works in.
 #[procedure]
 async fn turn_tool(cx: &Cx, service_id: u64, name: String, on: bool) -> Result<bool> {
-    let organization = require_organization(cx).await?;
+    let organization = require_access(cx, Area::Projects, Access::Manage).await?;
     let service = Service::filter_by_id(service_id)
         .first()
         .exec(&mut db(cx))
@@ -491,7 +492,7 @@ struct ExternalForm {
 /// Saves where an external MCP server answers and the token it takes.
 #[route(POST "./external")]
 async fn save_external(cx: &Cx, Form(form): Form<ExternalForm>) -> Result<SeeOther> {
-    let (project, mut service) = current_service(cx).await?;
+    let (project, mut service) = current_service(cx, Access::Manage).await?;
     if !service.is_external() {
         return Err(bad_request("Only an external MCP server has a URL").into());
     }
@@ -504,7 +505,7 @@ async fn save_external(cx: &Cx, Form(form): Form<ExternalForm>) -> Result<SeeOth
 /// Gives an external MCP server a new token oxploy made.
 #[route(POST "./renew-token")]
 async fn renew_token(cx: &Cx) -> Result<SeeOther> {
-    let (project, mut service) = current_service(cx).await?;
+    let (project, mut service) = current_service(cx, Access::Manage).await?;
     if !service.is_external() {
         return Err(bad_request("Only an external MCP server takes a token from here").into());
     }
@@ -524,7 +525,7 @@ struct ServerForm {
 /// Turns the app's MCP server on at the path, or off.
 #[route(POST "./settings")]
 async fn save_server(cx: &Cx, Form(form): Form<ServerForm>) -> Result<SeeOther> {
-    let (project, mut service) = current_service(cx).await?;
+    let (project, mut service) = current_service(cx, Access::Manage).await?;
     let path = form.on.is_some().then_some(form.path.as_str());
     if !service.set_mcp(cx, path).await? {
         return Err(bad_request(
