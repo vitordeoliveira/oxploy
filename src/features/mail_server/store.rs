@@ -1,9 +1,10 @@
-//! The messages the mail server received, in `mail.db` in oxploy's data folder. It is a
-//! SQLite database apart from oxploy's own: messages grow by megabytes while the panel's
-//! database stays small, and writing one does not wait on the other.
+//! The messages the mail server received and sends, in `mail.db` in oxploy's data
+//! folder. It is a SQLite database apart from oxploy's own: messages grow by megabytes
+//! while the panel's database stays small, and writing one does not wait on the other.
 //!
-//! It holds a single table, of each message as it arrived with what the sending server
-//! said of it. The format of a message has not changed in decades, so neither should it.
+//! It holds two tables: each message received as it arrived, with what the sending
+//! server said of it, and each message to send, with how its delivery goes. The format
+//! of a message has not changed in decades, so neither should they.
 
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -32,6 +33,33 @@ CREATE TABLE IF NOT EXISTS emails (
     -- adds: what an .eml file holds.
     message BLOB NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS outgoing (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    -- When it was queued, in seconds since the Unix epoch.
+    queued_at INTEGER NOT NULL,
+    -- The envelope: the sender of MAIL FROM, and a single recipient of RCPT TO. A message
+    -- to several is a row for each, since each may be at another server.
+    mail_from TEXT NOT NULL,
+    rcpt_to TEXT NOT NULL,
+    -- The message as it goes out, signed.
+    message BLOB NOT NULL,
+    -- 'queued' until the receiving server takes it, 'sent' once it did, or 'failed' once
+    -- it refused it for good or oxploy gave up.
+    state TEXT NOT NULL,
+    -- How many times oxploy tried to deliver it, and when it tries next while queued.
+    attempts INTEGER NOT NULL,
+    next_attempt_at INTEGER NOT NULL,
+    -- When it was sent or failed.
+    finished_at INTEGER,
+    -- What the receiving server said last, or why it could not be reached.
+    reply TEXT NOT NULL,
+    -- The server that took it, and the TLS of the conversation, once sent.
+    mx TEXT NOT NULL,
+    tls TEXT
+);
+
+CREATE INDEX IF NOT EXISTS outgoing_due ON outgoing (state, next_attempt_at);
 ";
 
 /// A message received, with what the sending server said of it.
@@ -49,6 +77,76 @@ pub struct Email {
     pub rcpt_to: Vec<String>,
     /// The message: its header fields, a blank line, and its body.
     pub message: Vec<u8>,
+}
+
+/// A message to send, to one recipient, with how its delivery goes.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Outgoing {
+    /// When it was queued, in seconds since the Unix epoch.
+    pub queued_at: i64,
+    /// The sender of `MAIL FROM`.
+    pub mail_from: String,
+    /// The recipient of `RCPT TO`.
+    pub rcpt_to: String,
+    /// The message as it goes out, signed.
+    pub message: Vec<u8>,
+    pub state: OutgoingState,
+    /// How many times oxploy tried to deliver it.
+    pub attempts: u32,
+    /// When oxploy tries next, while it is queued.
+    pub next_attempt_at: i64,
+    /// When it was sent or failed.
+    pub finished_at: Option<i64>,
+    /// What the receiving server said last, or why it could not be reached.
+    pub reply: String,
+    /// The server that took it, once sent, or the last one tried.
+    pub mx: String,
+    /// The TLS of the conversation it was sent over, as in
+    /// `version=TLSv1.3 cipher=TLS_AES_256_GCM_SHA384`.
+    pub tls: Option<String>,
+}
+
+/// Where a message to send is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OutgoingState {
+    /// It waits for its next attempt.
+    Queued,
+    /// The receiving server took it.
+    Sent,
+    /// The receiving server refused it for good, or oxploy gave up.
+    Failed,
+}
+
+impl OutgoingState {
+    fn as_str(self) -> &'static str {
+        match self {
+            OutgoingState::Queued => "queued",
+            OutgoingState::Sent => "sent",
+            OutgoingState::Failed => "failed",
+        }
+    }
+
+    fn parse(text: &str) -> OutgoingState {
+        match text {
+            "sent" => OutgoingState::Sent,
+            "failed" => OutgoingState::Failed,
+            _ => OutgoingState::Queued,
+        }
+    }
+}
+
+/// How an attempt to deliver a message went, as [`MailStore::record`] keeps it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Attempted {
+    /// Where the message is now.
+    pub state: OutgoingState,
+    /// When to try next, while it stays queued.
+    pub next_attempt_at: i64,
+    /// What the receiving server said, or why it could not be reached.
+    pub reply: String,
+    /// The server that took it, or the last one tried.
+    pub mx: String,
+    pub tls: Option<String>,
 }
 
 /// Where the messages are kept.
@@ -131,6 +229,141 @@ impl MailStore {
         .await
     }
 
+    /// Queues `message` from `mail_from` to each of `rcpt_to`, to be sent at once, and
+    /// returns the ID of each row once they are on disk.
+    pub async fn queue(
+        &self,
+        mail_from: String,
+        rcpt_to: Vec<String>,
+        message: Vec<u8>,
+        queued_at: i64,
+    ) -> Result<Vec<u64>, String> {
+        self.run(move |connection| {
+            let transaction = connection.unchecked_transaction()?;
+            let mut ids = Vec::new();
+            for recipient in rcpt_to {
+                transaction.execute(
+                    "INSERT INTO outgoing (queued_at, mail_from, rcpt_to, message, state, attempts,
+                         next_attempt_at, reply, mx)
+                     VALUES (?1, ?2, ?3, ?4, 'queued', 0, ?1, '', '')",
+                    params![queued_at, mail_from, recipient, message],
+                )?;
+                ids.push(transaction.last_insert_rowid() as u64);
+            }
+            transaction.commit()?;
+            Ok(ids)
+        })
+        .await
+    }
+
+    /// Takes up to `count` queued messages whose time came at `now`, the longest waiting
+    /// first, and puts their next attempt `lease` seconds away meanwhile. Should oxploy
+    /// stop while sending one, it is sent again then.
+    pub async fn take_due(
+        &self,
+        now: i64,
+        lease: i64,
+        count: usize,
+    ) -> Result<Vec<(u64, Outgoing)>, String> {
+        self.run(move |connection| {
+            let transaction = connection.unchecked_transaction()?;
+            let due: Vec<(u64, Outgoing)> = {
+                let mut statement = transaction.prepare(&format!(
+                    "SELECT {OUTGOING} FROM outgoing
+                     WHERE state = 'queued' AND next_attempt_at <= ?1
+                     ORDER BY next_attempt_at, id LIMIT ?2"
+                ))?;
+                let rows = statement.query_map(params![now, count as i64], outgoing)?;
+                rows.collect::<rusqlite::Result<_>>()?
+            };
+            for (id, _) in &due {
+                transaction.execute(
+                    "UPDATE outgoing SET next_attempt_at = ?1 WHERE id = ?2",
+                    params![now + lease, *id as i64],
+                )?;
+            }
+            transaction.commit()?;
+            Ok(due)
+        })
+        .await
+    }
+
+    /// When the next queued message is due, if any is queued.
+    pub async fn next_due(&self) -> Result<Option<i64>, String> {
+        self.run(|connection| {
+            connection.query_row(
+                "SELECT MIN(next_attempt_at) FROM outgoing WHERE state = 'queued'",
+                [],
+                |row| row.get(0),
+            )
+        })
+        .await
+    }
+
+    /// Keeps how an attempt to deliver the message of `id` went, at `now`.
+    pub async fn record(&self, id: u64, attempted: Attempted, now: i64) -> Result<(), String> {
+        self.run(move |connection| {
+            let finished_at = (attempted.state != OutgoingState::Queued).then_some(now);
+            connection.execute(
+                "UPDATE outgoing SET state = ?1, attempts = attempts + 1, next_attempt_at = ?2,
+                     finished_at = ?3, reply = ?4, mx = ?5, tls = ?6
+                 WHERE id = ?7",
+                params![
+                    attempted.state.as_str(),
+                    attempted.next_attempt_at,
+                    finished_at,
+                    attempted.reply,
+                    attempted.mx,
+                    attempted.tls,
+                    id as i64,
+                ],
+            )?;
+            Ok(())
+        })
+        .await
+    }
+
+    /// The latest `count` messages queued, the newest first, each with its ID.
+    pub async fn latest_sent(&self, count: usize) -> Result<Vec<(u64, Outgoing)>, String> {
+        self.run(move |connection| {
+            let mut statement = connection.prepare(&format!(
+                "SELECT {OUTGOING} FROM outgoing ORDER BY id DESC LIMIT ?1"
+            ))?;
+            let rows = statement.query_map([count as i64], outgoing)?;
+            rows.collect()
+        })
+        .await
+    }
+
+    /// The latest `count` messages queued from an address at one of `domains`, the
+    /// newest first, each with its ID.
+    pub async fn latest_sent_from(
+        &self,
+        domains: Vec<String>,
+        count: usize,
+    ) -> Result<Vec<(u64, Outgoing)>, String> {
+        self.run(move |connection| {
+            let mut ids = Vec::new();
+            let mut senders =
+                connection.prepare("SELECT id, mail_from FROM outgoing ORDER BY id DESC")?;
+            let mut rows = senders.query([])?;
+            while ids.len() < count
+                && let Some(row) = rows.next()?
+            {
+                let from: String = row.get(1)?;
+                if at_one_of(&from, &domains) {
+                    ids.push(row.get::<_, i64>(0)?);
+                }
+            }
+            let mut message =
+                connection.prepare(&format!("SELECT {OUTGOING} FROM outgoing WHERE id = ?1"))?;
+            ids.into_iter()
+                .map(|id| message.query_row([id], outgoing))
+                .collect()
+        })
+        .await
+    }
+
     /// Runs `work` on a connection, off the async threads, since SQLite blocks.
     async fn run<T: Send + 'static>(
         &self,
@@ -162,6 +395,30 @@ fn email(row: &rusqlite::Row) -> rusqlite::Result<(u64, Email)> {
                 .map(str::to_owned)
                 .collect(),
             message: row.get(6)?,
+        },
+    ))
+}
+
+/// The columns [`outgoing`] reads, in its order.
+const OUTGOING: &str = "id, queued_at, mail_from, rcpt_to, message, state, attempts,
+    next_attempt_at, finished_at, reply, mx, tls";
+
+/// A message to send with its ID, from a row of [`OUTGOING`].
+fn outgoing(row: &rusqlite::Row) -> rusqlite::Result<(u64, Outgoing)> {
+    Ok((
+        row.get::<_, i64>(0)? as u64,
+        Outgoing {
+            queued_at: row.get(1)?,
+            mail_from: row.get(2)?,
+            rcpt_to: row.get(3)?,
+            message: row.get(4)?,
+            state: OutgoingState::parse(&row.get::<_, String>(5)?),
+            attempts: row.get(6)?,
+            next_attempt_at: row.get(7)?,
+            finished_at: row.get(8)?,
+            reply: row.get(9)?,
+            mx: row.get(10)?,
+            tls: row.get(11)?,
         },
     ))
 }
@@ -297,5 +554,57 @@ mod tests {
                 .unwrap()
                 .is_empty()
         );
+    }
+
+    #[tokio::test]
+    async fn a_message_to_send_waits_its_turn() {
+        let test = TestStore::new();
+        let ids = test
+            .store
+            .queue(
+                "oi@example.com".to_owned(),
+                vec!["ana@example.net".to_owned(), "bob@example.org".to_owned()],
+                b"Hi\r\n".to_vec(),
+                100,
+            )
+            .await
+            .unwrap();
+        assert_eq!(ids.len(), 2);
+        assert_eq!(test.store.next_due().await.unwrap(), Some(100));
+
+        // Taken once, a message is not taken again while it is being sent.
+        let due = test.store.take_due(100, 3600, 1).await.unwrap();
+        assert_eq!(due.len(), 1);
+        assert_eq!(due[0].0, ids[0]);
+        assert_eq!(due[0].1.rcpt_to, "ana@example.net");
+        let due = test.store.take_due(100, 3600, 10).await.unwrap();
+        assert_eq!(due.iter().map(|(id, _)| *id).collect::<Vec<_>>(), [ids[1]]);
+        assert!(test.store.take_due(200, 3600, 10).await.unwrap().is_empty());
+
+        let attempted = |state, next_attempt_at, reply: &str| Attempted {
+            state,
+            next_attempt_at,
+            reply: reply.to_owned(),
+            mx: "mx.example.net".to_owned(),
+            tls: None,
+        };
+        test.store
+            .record(ids[0], attempted(OutgoingState::Sent, 150, "250 OK"), 150)
+            .await
+            .unwrap();
+        test.store
+            .record(ids[1], attempted(OutgoingState::Queued, 450, "451 Later"), 150)
+            .await
+            .unwrap();
+        assert_eq!(test.store.next_due().await.unwrap(), Some(450));
+
+        let listed = test.store.latest_sent(10).await.unwrap();
+        assert_eq!(listed[0].1.state, OutgoingState::Queued);
+        assert_eq!(listed[0].1.attempts, 1);
+        assert_eq!(listed[0].1.reply, "451 Later");
+        assert_eq!(listed[0].1.finished_at, None);
+        assert_eq!(listed[1].1.state, OutgoingState::Sent);
+        assert_eq!(listed[1].1.finished_at, Some(150));
+        assert_eq!(test.store.take_due(450, 3600, 10).await.unwrap().len(), 1);
     }
 }

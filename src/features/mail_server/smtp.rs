@@ -19,7 +19,7 @@ use tokio::io::{
     AsyncBufRead, AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader,
 };
 use tokio_rustls::TlsAcceptor;
-use tokio_rustls::rustls::{ProtocolVersion, ServerConnection};
+use tokio_rustls::rustls::{CommonState, ProtocolVersion};
 
 /// The largest message received, which the reply to the hello announces.
 pub const MAX_SIZE: usize = 10 * 1024 * 1024;
@@ -310,7 +310,7 @@ fn multiline(code: u16, lines: &[String]) -> String {
 
 /// The TLS version and cipher a handshake settled on, as in
 /// `version=TLSv1.3 cipher=TLS_AES_256_GCM_SHA384`.
-fn described(connection: &ServerConnection) -> String {
+pub(super) fn described(connection: &CommonState) -> String {
     let version = match connection.protocol_version() {
         Some(ProtocolVersion::TLSv1_3) => "TLSv1.3".to_owned(),
         Some(ProtocolVersion::TLSv1_2) => "TLSv1.2".to_owned(),

@@ -149,3 +149,8 @@ snapshot_name = "0028_snapshot.toml"
 id = 7039069580673201668
 name = "0029_add_members.sql"
 snapshot_name = "0029_snapshot.toml"
+
+[[migrations]]
+id = 6260682863373857009
+name = "0030_add_dkim_keys.sql"
+snapshot_name = "0030_snapshot.toml"

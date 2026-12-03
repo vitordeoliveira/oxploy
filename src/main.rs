@@ -61,6 +61,8 @@ async fn run() {
         .unwrap();
     // Listens for email on port 25 while the mail server is on.
     let mail = features::mail_server::receiver::Receiver::start(&db, caddy.clone()).await;
+    // Sends the email queued in mail.db, trying again later what could not go out.
+    let sender = features::mail_server::sender::Sender::start(&db, &caddy.ports().public_ips);
     // Looks for a newer release, which the super admin can install from the panel.
     let updater = features::update::Updater::start();
     // Tells oxploy.com once a day that this server runs, unless it is turned off.
@@ -75,6 +77,7 @@ async fn run() {
             .app_context(setup_code)
             .app_context(updater)
             .app_context(mail)
+            .app_context(sender)
             .build(),
     )
     .await

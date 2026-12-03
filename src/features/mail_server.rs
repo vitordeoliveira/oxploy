@@ -10,6 +10,9 @@
 //! certificate oxploy gets for the hostname: see [`certificate`]. Each message is checked
 //! for who sent it: see [`authentication`].
 //!
+//! It sends email too: see [`sender`]. Each domain signs what it sends with a key of its
+//! own, see [`dkim`], and publishes the records of [`records`].
+//!
 //! The records are checked at the DNS servers in charge of each name, not through this
 //! server's resolver. A resolver keeps an answer for as long as its TTL says, a day for
 //! many PTR records, and keeps "no such name" too, for half an hour at Cloudflare: asked
@@ -26,13 +29,18 @@ use tokio::net::TcpStream;
 use toasty::Db;
 use topcoat::{Result, context::Cx};
 
+use self::dkim::DkimKey;
 use super::domain::{self, Resolution};
 use super::project::now;
 use crate::db::db;
 
 pub mod authentication;
 pub mod certificate;
+mod client;
+pub mod dkim;
 pub mod receiver;
+pub mod records;
+pub mod sender;
 mod smtp;
 mod store;
 
@@ -81,8 +89,11 @@ impl MailServer {
         Ok(Ok(server))
     }
 
-    /// Turns the mail server off, which forgets its hostname.
+    /// Turns the mail server off, which forgets its hostname and the DKIM key of it.
     pub async fn turn_off(cx: &Cx) -> Result<()> {
+        for server in MailServer::all().exec(&mut db(cx)).await? {
+            DkimKey::forget(&db(cx), &server.host).await?;
+        }
         MailServer::all().delete().exec(&mut db(cx)).await?;
         Ok(())
     }

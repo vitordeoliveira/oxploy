@@ -5,7 +5,7 @@
 //!
 //! A mailbox is an address that receives email, such as `sales@example.com`. Its
 //! members are people's addresses elsewhere, such as their Gmail, which will get a copy
-//! of what it receives and may reply as it, once oxploy sends email.
+//! of what it receives and may reply as it, once oxploy forwards email.
 //!
 //! Email comes in only for these mailboxes, and for `postmaster` at each domain, which
 //! RFC 5321 asks every mail server to take. A domain may also have a catch-all: one of
@@ -15,11 +15,16 @@
 //! too, at its hostname, with members of their own: [`SERVER_MAILBOXES`]. Any other
 //! address is refused while the sending server is still talking, so nothing is kept for
 //! it.
+//!
+//! A mailbox can send a test email once its domain publishes the DKIM key oxploy made for
+//! it, and so can the mail server's postmaster: see [`send_test`].
 
 use toasty::Db;
 
 use super::domain::normalize_host;
 use super::mail_server::MailServer;
+use super::mail_server::dkim::DkimKey;
+use super::mail_server::sender::{self, Sender};
 use super::project::now;
 
 /// The most characters the part of an address before the `@` may have, as RFC 5321
@@ -229,6 +234,43 @@ async fn member_address(db: &Db, typed: &str) -> toasty::Result<Result<String, S
     Ok(Ok(format!("{local}@{domain}")))
 }
 
+/// Sends a test email from `from`, the address of a mailbox or of the mail server's
+/// postmaster, to `to`. Returns what is wrong instead, sending nothing: the mail server
+/// is off, `to` is no address, or the domain of `from` does not publish its DKIM key.
+pub async fn send_test(db: &Db, sender: &Sender, from: &str, to: &str) -> toasty::Result<Result<(), String>> {
+    let Some(server) = MailServer::get_in(db).await? else {
+        return Ok(Err("The mail server is off. Turn it on in Settings".to_owned()));
+    };
+    let Some((_, domain)) = split(from) else {
+        return Ok(Err(format!("{from} is not an address")));
+    };
+    let to = match recipient(to) {
+        Ok(to) => to,
+        Err(problem) => return Ok(Err(problem)),
+    };
+    let key = match sender::may_send(db, &domain).await? {
+        Ok(key) => key,
+        Err(problem) => return Ok(Err(problem)),
+    };
+    let message = match sender::test_email(from, &to, &server.host, &key, now()) {
+        Ok(message) => message,
+        Err(problem) => return Ok(Err(format!("The message could not be signed: {problem}"))),
+    };
+    Ok(sender
+        .send(from, vec![to], message)
+        .await
+        .map_err(|problem| format!("The message could not be queued: {problem}")))
+}
+
+/// `typed` as the address of a recipient, or what is wrong with it.
+fn recipient(typed: &str) -> Result<String, String> {
+    let typed = typed.trim();
+    split(typed)
+        .filter(|(local, _)| !local.contains(|c: char| c.is_whitespace() || matches!(c, '<' | '>')))
+        .map(|(local, domain)| format!("{local}@{domain}"))
+        .ok_or_else(|| format!("{typed} is not an address, such as ana@gmail.com"))
+}
+
 /// The mail server's own mailboxes, each with its part before the `@` and its members,
 /// in alphabetical order.
 pub async fn server_mailboxes(
@@ -319,6 +361,8 @@ impl EmailDomain {
                 format!("{name} receives email in another Email service")
             }));
         }
+        // A domain added again gets a new key, whoever had it before.
+        DkimKey::forget(&db, &name).await?;
         let domain = toasty::create!(EmailDomain {
             service_id,
             name,
@@ -357,9 +401,10 @@ impl EmailDomain {
         Ok(Ok(()))
     }
 
-    /// Deletes the domain with its mailboxes. Email to it is refused from then on; what
-    /// it received stays in `mail.db`.
+    /// Deletes the domain with its mailboxes and its DKIM key. Email to it is refused from
+    /// then on; what it received and sent stays in `mail.db`.
     pub async fn remove(self, db: &Db) -> toasty::Result<()> {
+        DkimKey::forget(db, &self.name).await?;
         let mut conn = db.clone();
         for mailbox in Mailbox::filter_by_domain_id(self.id)
             .exec(&mut conn)
@@ -918,5 +963,37 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
+    }
+
+    #[tokio::test]
+    async fn a_domain_signs_with_a_key_of_its_own_until_it_leaves() {
+        let test = TestDb::new().await;
+        let db = &test.db;
+        let domain = EmailDomain::add(db, 1, "example.com").await.unwrap().unwrap();
+        let key = DkimKey::of(db, "example.com").await.unwrap();
+        domain.remove(db).await.unwrap();
+        assert!(
+            DkimKey::filter_by_domain("example.com")
+                .first()
+                .exec(&mut db.clone())
+                .await
+                .unwrap()
+                .is_none()
+        );
+
+        // Added again, by whichever service, it gets a new key.
+        EmailDomain::add(db, 2, "example.com").await.unwrap().unwrap();
+        assert_ne!(
+            DkimKey::of(db, "example.com").await.unwrap().public_key,
+            key.public_key
+        );
+    }
+
+    #[test]
+    fn a_test_email_goes_to_an_address() {
+        assert_eq!(recipient(" Ana@Gmail.com ").unwrap(), "ana@gmail.com");
+        for typed in ["ana", "ana@", "a b@gmail.com", "<ana>@gmail.com", "ana@[192.0.2.1]"] {
+            assert!(recipient(typed).is_err(), "{typed}");
+        }
     }
 }

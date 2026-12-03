@@ -81,6 +81,9 @@ with STARTTLS, oxploy gets from Let's Encrypt itself, since Caddy keeps its keys
 it may read them. Caddy answers Let's Encrypt's check on port 80 for it, and oxploy keeps
 the certificate, its key and its Let's Encrypt account in `mail-tls` in its data folder,
 readable by its user alone, and renews it when a third of its life is left.
+The DKIM keys that sign the email it sends, one for each domain and one for the mail
+server's hostname, oxploy makes itself and keeps in its database. Only their public halves
+leave the server, in the TXT records the panel shows.
 A service without a domain the first time it goes live gets one at the server's public
 IPv4 address through [sslip.io](https://sslip.io), such as
 `shop-api.203-0-113-7.sslip.io`, over HTTPS, so it opens without a DNS record. oxploy

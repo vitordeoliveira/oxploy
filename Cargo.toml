@@ -14,6 +14,7 @@ jsonwebtoken = { version = "11.1.0", features = ["aws_lc_rs"] }
 libc = "0.2.191"
 mail-auth = { version = "0.16.1", default-features = false, features = ["dns-hickory", "rust-crypto"] }
 mail-parser = "1.0.3"
+rsa = { version = "0.9.10", features = ["getrandom"] }
 rusqlite = { version = "0.40.2", features = ["bundled"] }
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
@@ -39,6 +40,13 @@ debug = "line-tables-only"
 # Speed up compilation by skipping debug information for dependencies.
 [profile.dev.package."*"]
 debug = false
+
+# Making a DKIM key takes RSA a few seconds unoptimized, and tests make several.
+[profile.dev.package.num-bigint-dig]
+opt-level = 3
+
+[profile.dev.package.rsa]
+opt-level = 3
 
 [dev-dependencies]
 rcgen = "0.14.10"

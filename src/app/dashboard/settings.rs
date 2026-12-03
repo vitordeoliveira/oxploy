@@ -33,10 +33,13 @@ use crate::components::switch::switch;
 use crate::db::db;
 use crate::features::caddy::{Caddy, CaddyStatus};
 use crate::features::domain::{self, PanelDomain, Resolution};
-use crate::features::email::{self, ServerMailboxMember};
+use crate::features::email::{self, MAX_ADDRESS, ServerMailboxMember};
 use crate::features::mail_server::authentication::{Authentication, Verdict};
 use crate::features::mail_server::certificate::CertificateStatus;
+use crate::features::mail_server::dkim::DkimKey;
 use crate::features::mail_server::receiver::{self, Listening, Received, Receiver};
+use crate::features::mail_server::records::{self, Dkim, Dmarc, Spf};
+use crate::features::mail_server::sender::{self, OutgoingState, Sender, Sent};
 use crate::features::mail_server::{self, MailServer, Reverse};
 use crate::features::telemetry::{self, Telemetry};
 use crate::features::time_zone::{self, PanelTimeZone};
@@ -76,6 +79,10 @@ pub async fn page(cx: &Cx) -> Result<impl View> {
     let own_mailboxes = email::server_mailboxes(&db(cx)).await?;
     let (received, received_error) = match Receiver::get(cx).received().await {
         Ok(received) => (received, String::new()),
+        Err(error) => (Vec::new(), error),
+    };
+    let (sent, sent_error) = match Sender::get(cx).sent().await {
+        Ok(sent) => (sent, String::new()),
         Err(error) => (Vec::new(), error),
     };
     let by_address = ports.panel_urls();
@@ -202,7 +209,7 @@ pub async fn page(cx: &Cx) -> Result<impl View> {
             )
             settings_card(
                 title: "Mail server",
-                text: "Receives email for the domains of the projects' Email services, which hold their mailboxes, and for its own postmaster and abuse. It needs a hostname of its own: the name other mail servers know this server by.",
+                text: "Receives and sends email for the domains of the projects' Email services, which hold their mailboxes, and for its own postmaster and abuse. It needs a hostname of its own: the name other mail servers know this server by.",
                 if let Some(mail) = &mail {
                     <div class="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-border p-4">
                         <div class="flex min-w-0 flex-col gap-0.5">
@@ -220,7 +227,9 @@ pub async fn page(cx: &Cx) -> Result<impl View> {
                     </div>
                     mail_dns()
                     server_mailboxes(host: &mail.host, mailboxes: &own_mailboxes)
+                    send_test()
                     received_mail(host: &mail.host, messages: &received, error: &received_error)
+                    sent_mail(messages: &sent, error: &sent_error)
                 } else {
                     <form method="post" action=(&turn_on_mail_url) class="flex flex-col gap-4 sm:flex-row sm:items-end">
                         field(
@@ -403,21 +412,32 @@ async fn mail_dns(cx: &Cx) -> Result<impl View> {
     require_server_owner(cx).await?;
     let mail = MailServer::get_in(&db(cx)).await?;
     let address = mail_server::address(&Caddy::get(cx).ports().public_ips);
-    let found = match (&mail, address) {
-        (Some(mail), Some(address)) if connected(cx) => Some(tokio::join!(
+    let key = match &mail {
+        Some(mail) => Some(DkimKey::of(&db(cx), &mail.host).await?),
+        None => None,
+    };
+    let found = match (&mail, address, &key) {
+        (Some(mail), Some(address), Some(key)) if connected(cx) => Some(tokio::join!(
             mail_server::a_record(&mail.host, address),
             mail_server::reverse(address, &mail.host),
             mail_server::port_25_open(),
+            records::spf(&mail.host, address, &mail.host),
+            records::dkim(key),
+            records::dmarc(&mail.host),
         )),
         _ => None,
     };
-    let (resolution, reverse, port_open) = match found {
-        Some((resolution, reverse, port_open)) => (Some(resolution), Some(reverse), Some(port_open)),
-        None => (None, None, None),
+    let (resolution, reverse, port_open, spf, dkim, dmarc) = match found {
+        Some((resolution, reverse, port_open, spf, dkim, dmarc)) => {
+            (Some(resolution), Some(reverse), Some(port_open), Some(spf), Some(dkim), Some(dmarc))
+        }
+        None => (None, None, None, None, None, None),
     };
     let a = a_check(resolution.as_ref());
     let ptr = ptr_check(reverse.as_ref());
     let port = port_check(port_open);
+    let host = mail.as_ref().map(|mail| mail.host.as_str()).unwrap_or_default();
+    let (spf, dkim, dmarc) = (spf_check(spf.as_ref(), host), dkim_check(dkim.as_ref()), dmarc_check(dmarc.as_ref()));
     let receiver = Receiver::get(cx);
     let listening = listening_check(&receiver.listening(), receiver.port());
     let tls = mail.as_ref().map(|mail| tls_check(&receiver.certificate(&mail.host)));
@@ -440,6 +460,12 @@ async fn mail_dns(cx: &Cx) -> Result<impl View> {
                     )
                     mx_record(host: &mail.host)
                 </div>
+                if let Some(key) = &key {
+                    <p class="text-xs font-medium text-muted-foreground">"To send email, as its postmaster does, the hostname needs these too."</p>
+                    <div class="flex flex-col divide-y divide-border rounded-lg border border-border">
+                        sending_records(domain: &mail.host, host: &mail.host, key: key, spf: &spf, dkim: &dkim, dmarc: &dmarc)
+                    </div>
+                }
                 check_line(check: &port)
                 field_description(
                     "oxploy asks the DNS servers in charge of each name, so a change shows here once they have it. Other mail servers may keep seeing the old value for a while."
@@ -543,6 +569,87 @@ fn port_check(open: Option<bool>) -> Check {
     }
 }
 
+/// The SPF record of a domain sending from the mail server at `host`.
+pub(crate) fn spf_check(spf: Option<&Spf>, host: &str) -> Check {
+    match spf {
+        None => Check::Checking,
+        Some(Spf::Passes) => Check::Good("Lets this server send for the domain.".to_owned()),
+        Some(Spf::Fails(record)) => Check::Bad(format!(
+            "Holds {record}, which does not let this server send for the domain. Add a:{host} to it, before its all."
+        )),
+        Some(Spf::Missing) => Check::Bad("Has none yet. Receiving servers trust the domain's email less without it.".to_owned()),
+        Some(Spf::Several) => Check::Bad(
+            "The domain has more than one SPF record, which receiving servers take as an error. Make them one.".to_owned(),
+        ),
+        Some(Spf::Unknown) => Check::Bad("The DNS did not answer. Reload the page to look again.".to_owned()),
+    }
+}
+
+/// The DKIM record of a domain, which it must have to send.
+pub(crate) fn dkim_check(dkim: Option<&Dkim>) -> Check {
+    match dkim {
+        None => Check::Checking,
+        Some(Dkim::Matches) => Check::Good("Holds the domain's key, so its email can be sent.".to_owned()),
+        Some(Dkim::Other) => Check::Bad(
+            "Holds another key. Paste the value again: the domain sends no email until it matches.".to_owned(),
+        ),
+        Some(Dkim::Missing) => Check::Bad("Has none yet. The domain sends no email until it does.".to_owned()),
+        Some(Dkim::Unknown) => Check::Bad("The DNS did not answer. Reload the page to look again.".to_owned()),
+    }
+}
+
+/// The DMARC record of a domain.
+pub(crate) fn dmarc_check(dmarc: Option<&Dmarc>) -> Check {
+    match dmarc {
+        None => Check::Checking,
+        Some(Dmarc::Policy(policy)) if policy.is_empty() => Check::Bad(
+            "Has one without a policy, p=, which receiving servers ignore.".to_owned(),
+        ),
+        Some(Dmarc::Policy(policy)) => Check::Good(format!("Has one, with policy {policy}.")),
+        Some(Dmarc::Missing) => Check::Bad(
+            "Has none yet. Gmail and Yahoo ask for one of domains that send them many emails a day.".to_owned(),
+        ),
+        Some(Dmarc::Unknown) => Check::Bad("The DNS did not answer. Reload the page to look again.".to_owned()),
+    }
+}
+
+/// The TXT records `domain` needs to send email from the mail server at `host`, signed
+/// with `key`, each with what the DNS holds now.
+#[component]
+pub(crate) async fn sending_records(
+    domain: &str,
+    host: &str,
+    key: &DkimKey,
+    spf: &Check,
+    dkim: &Check,
+    dmarc: &Check,
+) -> Result<impl View> {
+    let spf_value = records::spf_value(host);
+    let spf_note = format!(
+        "The servers that may send the domain's email. A domain has a single SPF record: if it has one already, such as Google's, add a:{host} to it, before its all."
+    );
+    let (dkim_name, dkim_value) = (key.name(), key.record());
+    let (dmarc_name, dmarc_value) = (records::dmarc_name(domain), records::dmarc_value(domain));
+
+    Ok(view! {
+        dns_record(kind: "TXT", name: domain, value: &spf_value, check: spf, note: &spf_note)
+        dns_record(
+            kind: "TXT",
+            name: &dkim_name,
+            value: &dkim_value,
+            check: dkim,
+            note: "The public half of the domain's DKIM key, which checks the signature on each message. Paste it whole: most DNS panels split it into the pieces of 255 characters a TXT record holds."
+        )
+        dns_record(
+            kind: "TXT",
+            name: &dmarc_name,
+            value: &dmarc_value,
+            check: dmarc,
+            note: "What receiving servers do with email that passes neither SPF nor DKIM for the domain. p=none asks only for their daily reports, which go to postmaster. Once those show no sender but this server, p=quarantine sends the rest to spam, and p=reject refuses it."
+        )
+    })
+}
+
 /// A DNS record to create, with buttons that copy its name and value, and what the DNS
 /// says now.
 #[component]
@@ -619,9 +726,172 @@ async fn server_mailboxes(
                 }
             </ul>
             field_description(
-                "They always receive email, with no domain or mailbox to make: other mail servers write to postmaster about a problem with this one, and people report spam sent from it to abuse. Their members will get a copy of what each receives, once oxploy sends email. Send one an email to try the mail server, and it shows under Received."
+                "They always receive email, with no domain or mailbox to make: other mail servers write to postmaster about a problem with this one, and people report spam sent from it to abuse. Their members will get a copy of what each receives, once oxploy forwards email. Send one an email to try the mail server, and it shows under Received."
             )
         </div>
+    })
+}
+
+/// The form that sends a test email from the mail server's postmaster. Its button waits
+/// until the hostname's DKIM record holds its key, looked up once the page is connected.
+/// A shard answers requests of its own, so it checks access itself.
+#[shard]
+async fn send_test(cx: &Cx) -> Result<impl View> {
+    require_server_owner(cx).await?;
+    let host = MailServer::get_in(&db(cx)).await?.map(|server| server.host);
+    // Why the button waits, if it does.
+    let waiting = match &host {
+        Some(host) if connected(cx) => match records::dkim(&DkimKey::of(&db(cx), host).await?).await {
+            Dkim::Matches => None,
+            Dkim::Unknown => Some(Check::Bad(
+                "The DNS did not say what the hostname's DKIM record holds. Reload the page to look again.".to_owned(),
+            )),
+            Dkim::Missing | Dkim::Other => Some(Check::Bad(
+                "It sends once the hostname's DKIM record above holds its key. Publish it, then reload the page.".to_owned(),
+            )),
+        },
+        _ => Some(Check::Checking),
+    };
+    let action = href!(send_test_email).resolve(cx);
+    let to_id = element_id(cx);
+    let from = host.as_deref().map(|host| format!("postmaster@{host}")).unwrap_or_default();
+
+    Ok(view! {
+        <div class="flex flex-col gap-2">
+            <h3 class="text-sm font-medium">"Send a test email"</h3>
+            <form method="post" action=(&action) class="flex flex-col gap-3 sm:flex-row sm:items-end">
+                field(
+                    attrs: attributes! { class="flex-1" },
+                    field_label(attrs: attributes! { for=(&to_id) }, "To")
+                    input(
+                        attrs: attributes! {
+                            id=(&to_id)
+                            name="to"
+                            type="email"
+                            placeholder="ana@gmail.com"
+                            required=""
+                            maxlength=(MAX_ADDRESS.to_string())
+                            class="font-mono"
+                            spellcheck="false"
+                            autocomplete="off"
+                            autocapitalize="off"
+                        }
+                    )
+                )
+                button(
+                    attrs: attributes! { type="submit" disabled=(waiting.is_some().then_some("")) },
+                    icon(data: iconify_icon!("lucide:send"))
+                    "Send"
+                )
+            </form>
+            if let Some(waiting) = &waiting {
+                check_line(check: waiting)
+            }
+            field_description(
+                "From " <span class="font-mono">(&from)</span> ", signed with the hostname's DKIM key. Send it to a Gmail address, then open it there with Show original to see whether SPF, DKIM and DMARC passed."
+            )
+        </div>
+    })
+}
+
+/// The messages sent, the newest first.
+#[component]
+async fn sent_mail(messages: &[Sent], #[default] error: &str) -> Result<impl View> {
+    Ok(view! {
+        <div class="flex flex-col gap-2">
+            <h3 class="text-sm font-medium">"Sent"</h3>
+            sent_list(messages: messages, error: error, empty: "Nothing yet. Send a test email above.")
+            field_description(
+                (format!("The last {}, from the server's postmaster and every Email service, with what each receiving server said. Reload the page to follow one. When a server says to try later, or cannot be reached, oxploy tries again for up to 5 days.", sender::LISTED))
+            )
+        </div>
+    })
+}
+
+/// The messages sent, the newest first, why they cannot be read, or `empty` when there
+/// are none.
+#[component]
+pub(crate) async fn sent_list(messages: &[Sent], #[default] error: &str, empty: &str) -> Result<impl View> {
+    Ok(view! {
+        if !error.is_empty() {
+            <p class="rounded-lg bg-muted px-4 py-3 text-sm text-destructive">"The messages cannot be read: " (error)</p>
+        } else if messages.is_empty() {
+            <p class="rounded-lg border border-dashed border-border px-4 py-3 text-sm text-muted-foreground">(empty)</p>
+        } else {
+            <div class="flex flex-col divide-y divide-border rounded-lg border border-border">
+                #[key(message.id)]
+                for message in messages {
+                    sent_message(message: message)
+                }
+            </div>
+        }
+    })
+}
+
+/// A message sent, which opens to how its delivery went and the message as it went out.
+#[component]
+async fn sent_message(message: &Sent) -> Result<impl View> {
+    let subject = message.subject.as_deref().filter(|subject| !subject.trim().is_empty()).unwrap_or("(no subject)");
+    let (status, color) = match message.state {
+        OutgoingState::Queued if message.attempts == 0 => ("Sending…".to_owned(), "text-muted-foreground"),
+        OutgoingState::Queued => (
+            format!(
+                "Trying again at {}",
+                time_zone::at(jiff::Timestamp::from_second(message.next_attempt_at).unwrap_or_default()).strftime("%H:%M")
+            ),
+            "text-amber-700 dark:text-amber-400",
+        ),
+        OutgoingState::Sent => ("Sent".to_owned(), "text-emerald-600 dark:text-emerald-400"),
+        OutgoingState::Failed => ("Failed".to_owned(), "text-destructive"),
+    };
+    let when = message.finished_at.unwrap_or(message.queued_at);
+    let none_yet = |text: &str| if text.is_empty() { "None yet".to_owned() } else { text.to_owned() };
+    let server = none_yet(&message.mx);
+    let reply = none_yet(&message.reply);
+    let encryption = match (&message.tls, message.state) {
+        (Some(tls), _) => tls.clone(),
+        (None, OutgoingState::Sent) => "None: it went unencrypted".to_owned(),
+        (None, _) => "None yet".to_owned(),
+    };
+    let original: String = String::from_utf8_lossy(&message.message).chars().take(64 * 1024).collect();
+
+    Ok(view! {
+        <details class="group">
+            <summary class="flex cursor-pointer items-start gap-2 px-4 py-3 select-none">
+                icon(data: iconify_icon!("lucide:chevron-right"), size: 14, attrs: attributes! { class="mt-1 shrink-0 transition-transform group-open:rotate-90" })
+                <div class="flex min-w-0 flex-1 flex-col gap-0.5">
+                    <span class="truncate text-sm font-medium">(subject)</span>
+                    <span class="truncate text-xs text-muted-foreground">(&message.from) " to " (&message.to)</span>
+                </div>
+                <div class="flex shrink-0 flex-col items-end gap-0.5 text-xs">
+                    <span class=(color)>(&status)</span>
+                    <span class="text-muted-foreground">created_at(seconds: when)</span>
+                </div>
+            </summary>
+            <div class="flex flex-col gap-3 border-t border-border px-4 py-3">
+                <dl class="grid grid-cols-1 gap-x-4 gap-y-1 text-xs sm:grid-cols-[8rem_minmax(0,1fr)]">
+                    <dt class="font-medium">"MAIL FROM"</dt>
+                    <dd class="font-mono break-all text-muted-foreground">(&message.from)</dd>
+                    <dt class="font-medium">"RCPT TO"</dt>
+                    <dd class="font-mono break-all text-muted-foreground">(&message.to)</dd>
+                    <dt class="font-medium">"Server"</dt>
+                    <dd class="font-mono break-all text-muted-foreground">(&server)</dd>
+                    <dt class="font-medium">"Encryption"</dt>
+                    <dd class="font-mono break-all text-muted-foreground">(&encryption)</dd>
+                    <dt class="font-medium">"Reply"</dt>
+                    <dd class=(format!("font-mono break-all {color}"))>(&reply)</dd>
+                    <dt class="font-medium">"Attempts"</dt>
+                    <dd class="text-muted-foreground">(message.attempts.to_string())</dd>
+                </dl>
+                <details class="group/original rounded-md border border-border">
+                    <summary class="flex cursor-pointer items-center gap-2 px-3 py-2 text-xs font-medium select-none">
+                        icon(data: iconify_icon!("lucide:chevron-right"), size: 12, attrs: attributes! { class="shrink-0 transition-transform group-open/original:rotate-90" })
+                        "The message as it went out"
+                    </summary>
+                    <pre class="max-h-96 overflow-auto border-t border-border bg-muted/40 px-3 py-2 font-mono text-xs">(&original)</pre>
+                </details>
+            </div>
+        </details>
     })
 }
 
@@ -897,6 +1167,26 @@ async fn turn_off_mail_server(cx: &Cx) -> Result<SeeOther> {
     require_server_owner(cx).await?;
     MailServer::turn_off(cx).await?;
     Receiver::get(cx).stop().await;
+    Ok(see_other(href!(page).resolve(cx)))
+}
+
+/// The test email form: who it goes to.
+#[derive(Deserialize)]
+struct TestEmailForm {
+    to: String,
+}
+
+/// Sends a test email from the mail server's postmaster.
+#[route(POST "./send-test-email")]
+async fn send_test_email(cx: &Cx, Form(form): Form<TestEmailForm>) -> Result<SeeOther> {
+    require_server_owner(cx).await?;
+    let Some(server) = MailServer::get_in(&db(cx)).await? else {
+        return Err(bad_request("The mail server is off").into());
+    };
+    let from = format!("postmaster@{}", server.host);
+    if let Err(problem) = email::send_test(&db(cx), Sender::get(cx), &from, &form.to).await? {
+        return Err(bad_request(problem).into());
+    }
     Ok(see_other(href!(page).resolve(cx)))
 }
 

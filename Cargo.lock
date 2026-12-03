@@ -2303,6 +2303,7 @@ dependencies = [
  "mail-auth",
  "mail-parser",
  "rcgen",
+ "rsa 0.9.10",
  "rusqlite",
  "serde",
  "serde_json",

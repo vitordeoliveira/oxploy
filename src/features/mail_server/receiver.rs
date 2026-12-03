@@ -149,7 +149,7 @@ impl Receiver {
 
     /// A receiver that listens on `port` once told to, for the mailboxes in `db`, and
     /// keeps messages in `store`.
-    fn new(
+    pub(super) fn new(
         port: u16,
         store: MailStore,
         db: Db,
