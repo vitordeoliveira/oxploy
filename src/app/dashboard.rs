@@ -2,6 +2,7 @@
 
 pub mod email;
 pub mod git;
+pub mod inbox;
 pub mod mail_server;
 pub mod mcp;
 pub mod monitoring;
@@ -37,6 +38,7 @@ use crate::components::sidebar::{
     sidebar_group_label, sidebar_header, sidebar_inset, sidebar_menu, sidebar_menu_button,
     sidebar_menu_item, sidebar_provider, sidebar_rail, sidebar_trigger,
 };
+use crate::features::email::Mailbox;
 use crate::features::mail_server::MailServer;
 use crate::features::organization::Organization;
 use crate::features::session::{SignedIn, UserSession};
@@ -63,6 +65,24 @@ pub async fn require_sign_in(cx: &Cx) -> Result<SignedIn> {
         return Err(see_other(href!(super::welcome::page).resolve(cx)).into());
     }
     Ok(signed_in)
+}
+
+/// Returns who is signed in and reaches the panel at all, with their inbox: the super
+/// admin, or a member whose email is a mailbox here and who reads it. Anyone else goes
+/// where [`require_sign_in`] sends them. Pages other than the inbox still call
+/// [`require_sign_in`], which a member does not pass.
+pub async fn require_panel(cx: &Cx) -> Result<(SignedIn, Option<Mailbox>)> {
+    let Some(signed_in) = UserSession::current(cx).await? else {
+        return Err(see_other(href!(super::login::page).resolve(cx)).into());
+    };
+    if signed_in.user.has_temporary_password() {
+        return Err(see_other(href!(super::password::page).resolve(cx)).into());
+    }
+    let inbox = signed_in.user.inbox(&db(cx)).await?;
+    if !signed_in.user.reaches_panel() && inbox.is_none() {
+        return Err(see_other(href!(super::welcome::page).resolve(cx)).into());
+    }
+    Ok((signed_in, inbox))
 }
 
 /// Returns the organization this browser is working in, or sends the browser to sign
@@ -116,10 +136,17 @@ pub(crate) fn panel_url(cx: &Cx) -> Option<String> {
     valid_host.then(|| format!("{scheme}://{host}"))
 }
 
-/// `/dashboard` has no page of its own yet, so it opens the projects.
+/// `/dashboard` has no page of its own yet, so it opens the projects, or the inbox of a
+/// member, who reaches nothing else.
 #[page]
-async fn page(cx: &Cx) -> Result<()> {
-    Err(redirect(href!(projects::page).resolve(cx)).into())
+pub async fn page(cx: &Cx) -> Result<()> {
+    let (signed_in, _) = require_panel(cx).await?;
+    let to = if signed_in.user.reaches_panel() {
+        href!(projects::page).resolve(cx)
+    } else {
+        href!(inbox::page).resolve(cx)
+    };
+    Err(redirect(to).into())
 }
 
 /// Marks the current page's menu button with a rust bar along its left edge.
@@ -127,10 +154,17 @@ const CURRENT_PAGE: &str = "relative before:absolute before:inset-y-2 before:lef
 
 #[layout]
 async fn layout(cx: &Cx, slot: Slot<'_>) -> Result<impl View> {
-    let mut signed_in = require_sign_in(cx).await?;
-    let organizations = signed_in.organizations(cx).await?;
-    let organization = organizations.all[organizations.active].name.clone();
-    let menu = OrganizationMenu::new(cx, organizations, uri(cx).path().to_owned());
+    let (mut signed_in, inbox) = require_panel(cx).await?;
+    // A member reaches only their inbox, and no organization.
+    let reaches = signed_in.user.reaches_panel();
+    let (organization, menu) = if reaches {
+        let organizations = signed_in.organizations(cx).await?;
+        let name = organizations.all[organizations.active].name.clone();
+        (name, Some(OrganizationMenu::new(cx, organizations, uri(cx).path().to_owned())))
+    } else {
+        (String::new(), None)
+    };
+    let inbox_address = inbox.as_ref().map(|mailbox| mailbox.address.clone()).unwrap_or_default();
 
     // Whether the sidebar is expanded on desktop, and whether it is shown on mobile.
     let open = signal(cx, || true);
@@ -140,6 +174,7 @@ async fn layout(cx: &Cx, slot: Slot<'_>) -> Result<impl View> {
     let git_url = href!(git::page).resolve(cx);
     let mcp_url = href!(mcp::page).resolve(cx);
     let email_url = href!(email::page).resolve(cx);
+    let inbox_url = href!(inbox::page).resolve(cx);
     let monitoring_url = href!(monitoring::page).resolve(cx);
     let oxploy_url = href!(monitoring::oxploy::page).resolve(cx);
     let settings_url = href!(settings::page).resolve(cx);
@@ -178,9 +213,12 @@ async fn layout(cx: &Cx, slot: Slot<'_>) -> Result<impl View> {
     let in_git = within(&git_url);
     let in_mcp = within(&mcp_url);
     let in_email = within(&email_url);
+    let in_inbox = within(&inbox_url);
     // The breadcrumb names what the page is about: the whole server, or something of
     // the active organization, down to the open project and service.
-    let trail = if in_settings {
+    let trail = if in_inbox {
+        vec![("Inbox".to_owned(), inbox_url.clone())]
+    } else if in_settings {
         vec![("Settings".to_owned(), settings_url.clone())]
     } else if in_users {
         vec![("Users".to_owned(), users_url.clone())]
@@ -216,7 +254,16 @@ async fn layout(cx: &Cx, slot: Slot<'_>) -> Result<impl View> {
                 collapsible: SidebarCollapsible::Icon,
                 sidebar_header(
                     <div class="flex items-center gap-1">
-                        organization_switcher(menu: &menu)
+                        if let Some(menu) = &menu {
+                            organization_switcher(menu: menu)
+                        } else {
+                            <div class="flex min-w-0 flex-1 items-center gap-2 p-2">
+                                <span class="flex size-8 shrink-0 items-center justify-center rounded-md bg-sidebar-primary text-sidebar-primary-foreground">
+                                    icon(data: iconify_icon!("lucide:inbox"), size: 16)
+                                </span>
+                                <span class="truncate text-sm font-semibold md:group-data-[collapsible=icon]/sidebar:hidden">"oxploy"</span>
+                            </div>
+                        }
                         <div class="md:hidden">
                             button(
                                 variant: ButtonVariant::Ghost,
@@ -232,64 +279,82 @@ async fn layout(cx: &Cx, slot: Slot<'_>) -> Result<impl View> {
                     </div>
                 )
                 sidebar_content(
-                    sidebar_group(
-                        sidebar_group_label("Workspace")
-                        sidebar_menu(
-                            sidebar_menu_item(
-                                sidebar_menu_button(
-                                    href: Some(&projects_url),
-                                    active: in_projects,
-                                    tooltip: Some("Projects"),
-                                    attrs: attributes! { class=(CURRENT_PAGE) },
-                                    icon(data: iconify_icon!("lucide:layers"))
-                                    <span>"Projects"</span>
-                                )
-                            )
-                            sidebar_menu_item(
-                                sidebar_menu_button(
-                                    href: Some(&git_url),
-                                    active: in_git,
-                                    tooltip: Some("Git"),
-                                    attrs: attributes! { class=(CURRENT_PAGE) },
-                                    icon(data: iconify_icon!("lucide:git-merge"))
-                                    <span>"Git"</span>
-                                )
-                            )
-                            sidebar_menu_item(
-                                sidebar_menu_button(
-                                    href: Some(&mcp_url),
-                                    active: in_mcp,
-                                    tooltip: Some("MCP"),
-                                    attrs: attributes! { class=(CURRENT_PAGE) },
-                                    icon(data: iconify_icon!("lucide:plug"))
-                                    <span>"MCP"</span>
-                                )
-                            )
-                            if mail_on {
+                    if inbox.is_some() {
+                        sidebar_group(
+                            sidebar_menu(
                                 sidebar_menu_item(
                                     sidebar_menu_button(
-                                        href: Some(&email_url),
-                                        active: in_email,
-                                        tooltip: Some("Email"),
+                                        href: Some(&inbox_url),
+                                        active: in_inbox,
+                                        tooltip: Some("Inbox"),
                                         attrs: attributes! { class=(CURRENT_PAGE) },
-                                        icon(data: iconify_icon!("lucide:at-sign"))
-                                        <span>"Email"</span>
+                                        icon(data: iconify_icon!("lucide:inbox"))
+                                        <span>"Inbox"</span>
                                     )
                                 )
-                            } else {
-                                // A disabled button takes no pointer, so the item under it
-                                // shows why.
-                                sidebar_menu_item(
-                                    attrs: attributes! { title=(email_off_title) },
-                                    sidebar_menu_button(
-                                        attrs: attributes! { disabled="" },
-                                        icon(data: iconify_icon!("lucide:at-sign"))
-                                        <span>"Email"</span>
-                                    )
-                                )
-                            }
+                            )
                         )
-                    )
+                    }
+                    if reaches {
+                        sidebar_group(
+                            sidebar_group_label("Workspace")
+                            sidebar_menu(
+                                sidebar_menu_item(
+                                    sidebar_menu_button(
+                                        href: Some(&projects_url),
+                                        active: in_projects,
+                                        tooltip: Some("Projects"),
+                                        attrs: attributes! { class=(CURRENT_PAGE) },
+                                        icon(data: iconify_icon!("lucide:layers"))
+                                        <span>"Projects"</span>
+                                    )
+                                )
+                                sidebar_menu_item(
+                                    sidebar_menu_button(
+                                        href: Some(&git_url),
+                                        active: in_git,
+                                        tooltip: Some("Git"),
+                                        attrs: attributes! { class=(CURRENT_PAGE) },
+                                        icon(data: iconify_icon!("lucide:git-merge"))
+                                        <span>"Git"</span>
+                                    )
+                                )
+                                sidebar_menu_item(
+                                    sidebar_menu_button(
+                                        href: Some(&mcp_url),
+                                        active: in_mcp,
+                                        tooltip: Some("MCP"),
+                                        attrs: attributes! { class=(CURRENT_PAGE) },
+                                        icon(data: iconify_icon!("lucide:plug"))
+                                        <span>"MCP"</span>
+                                    )
+                                )
+                                if mail_on {
+                                    sidebar_menu_item(
+                                        sidebar_menu_button(
+                                            href: Some(&email_url),
+                                            active: in_email,
+                                            tooltip: Some("Email"),
+                                            attrs: attributes! { class=(CURRENT_PAGE) },
+                                            icon(data: iconify_icon!("lucide:at-sign"))
+                                            <span>"Email"</span>
+                                        )
+                                    )
+                                } else {
+                                    // A disabled button takes no pointer, so the item under it
+                                    // shows why.
+                                    sidebar_menu_item(
+                                        attrs: attributes! { title=(email_off_title) },
+                                        sidebar_menu_button(
+                                            attrs: attributes! { disabled="" },
+                                            icon(data: iconify_icon!("lucide:at-sign"))
+                                            <span>"Email"</span>
+                                        )
+                                    )
+                                }
+                            )
+                        )
+                    }
                     if owns_server {
                         sidebar_group(
                             sidebar_group_label("Server")
@@ -382,6 +447,8 @@ async fn layout(cx: &Cx, slot: Slot<'_>) -> Result<impl View> {
                                     icon(data: iconify_icon!("lucide:server"), size: 14)
                                     "Server"
                                 </li>
+                            } else if in_inbox {
+                                <li class="truncate font-mono text-muted-foreground max-sm:hidden">(&inbox_address)</li>
                             } else {
                                 <li class="truncate text-muted-foreground max-sm:hidden">(&organization)</li>
                             }
@@ -409,7 +476,9 @@ async fn layout(cx: &Cx, slot: Slot<'_>) -> Result<impl View> {
                 </div>
             )
         )
-        organization_dialogs(menu: &menu)
+        if let Some(menu) = &menu {
+            organization_dialogs(menu: menu)
+        }
         if owns_server {
             update_dialog(open: updating.clone(), checks: checks.clone(), return_to: return_to)
             <script type="module" src=(asset!("assets/update.js"))></script>

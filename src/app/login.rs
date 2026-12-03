@@ -31,7 +31,7 @@ struct SignInForm {
 #[page]
 pub async fn page(cx: &Cx) -> Result<impl View> {
     if UserSession::current(cx).await?.is_some() {
-        return Err(redirect(href!(super::dashboard::projects::page).resolve(cx)).into());
+        return Err(redirect(href!(super::dashboard::page).resolve(cx)).into());
     }
     // Nobody can sign in before setup creates the first user.
     if !User::super_admin_exists(cx).await? {
@@ -50,7 +50,7 @@ async fn submit(cx: &Cx, Form(form): Form<SignInForm>) -> Result<impl View> {
         SignIn::Accepted(mut user) => {
             let organization = Organization::default_for(cx, &mut user).await?;
             UserSession::sign_in(cx, &user, organization.as_ref()).await?;
-            return Err(see_other(href!(super::dashboard::projects::page).resolve(cx)).into());
+            return Err(see_other(href!(super::dashboard::page).resolve(cx)).into());
         }
         // Said only to whoever typed the right password.
         SignIn::Expired => "This temporary password expired. Ask the server's admin for a new one.",

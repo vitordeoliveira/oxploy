@@ -229,6 +229,30 @@ impl MailStore {
         .await
     }
 
+    /// The latest `count` messages to `address`, the newest first, each with its ID.
+    pub async fn latest_for(&self, address: String, count: usize) -> Result<Vec<(u64, Email)>, String> {
+        self.run(move |connection| {
+            let mut ids = Vec::new();
+            let mut recipients =
+                connection.prepare("SELECT id, rcpt_to FROM emails ORDER BY id DESC")?;
+            let mut rows = recipients.query([])?;
+            while ids.len() < count
+                && let Some(row) = rows.next()?
+            {
+                let to: String = row.get(1)?;
+                if to.lines().any(|to| same_address(to, &address)) {
+                    ids.push(row.get::<_, i64>(0)?);
+                }
+            }
+            let mut message =
+                connection.prepare(&format!("SELECT {COLUMNS} FROM emails WHERE id = ?1"))?;
+            ids.into_iter()
+                .map(|id| message.query_row([id], email))
+                .collect()
+        })
+        .await
+    }
+
     /// Queues `message` from `mail_from` to each of `rcpt_to`, to be sent at once, and
     /// returns the ID of each row once they are on disk.
     pub async fn queue(
@@ -433,6 +457,12 @@ fn at_one_of(address: &str, domains: &[String]) -> bool {
     })
 }
 
+/// Whether `to`, as a sending server named it, is `address`, however its letters or a
+/// dot ending its domain are written.
+fn same_address(to: &str, address: &str) -> bool {
+    to.trim().trim_end_matches('.').eq_ignore_ascii_case(address)
+}
+
 /// Opens the database, creating it and its table the first time.
 fn connect(path: &Path) -> rusqlite::Result<Connection> {
     if let Some(folder) = path.parent() {
@@ -554,6 +584,9 @@ mod tests {
                 .unwrap()
                 .is_empty()
         );
+
+        let for_oi = test.store.latest_for("oi@example.com".to_owned(), 10).await.unwrap();
+        assert_eq!(for_oi.iter().map(|(id, _)| *id).collect::<Vec<_>>(), [first]);
     }
 
     #[tokio::test]

@@ -164,3 +164,8 @@ snapshot_name = "0031_snapshot.toml"
 id = 3904801037870777060
 name = "0032_move_email_to_organizations.sql"
 snapshot_name = "0032_snapshot.toml"
+
+[[migrations]]
+id = 7898717773581171160
+name = "0033_add_user_inbox.sql"
+snapshot_name = "0033_snapshot.toml"

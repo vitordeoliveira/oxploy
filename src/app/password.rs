@@ -54,7 +54,7 @@ async fn submit(cx: &Cx, Form(form): Form<PasswordForm>) -> Result<impl View> {
     if errors.password.is_none() && errors.confirm_password.is_none() {
         if signed_in.user.choose_password(cx, &form.password).await? {
             signed_in.end_other_sessions(cx).await?;
-            return Err(see_other(href!(super::dashboard::projects::page).resolve(cx)).into());
+            return Err(see_other(href!(super::dashboard::page).resolve(cx)).into());
         }
         errors.password = Some("Choose a password other than the temporary one");
     }
@@ -68,7 +68,7 @@ async fn with_temporary_password(cx: &Cx) -> Result<SignedIn> {
     match UserSession::current(cx).await? {
         None => Err(see_other(href!(super::login::page).resolve(cx)).into()),
         Some(signed_in) if !signed_in.user.has_temporary_password() => {
-            Err(see_other(href!(super::dashboard::projects::page).resolve(cx)).into())
+            Err(see_other(href!(super::dashboard::page).resolve(cx)).into())
         }
         Some(signed_in) => Ok(signed_in),
     }

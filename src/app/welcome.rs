@@ -1,5 +1,6 @@
 //! What a signed-in user who reaches nothing of the panel sees, as a member the super
-//! admin added: that their account works, and a way to sign out.
+//! admin added without an inbox to read: that their account works, and a way to sign
+//! out.
 
 use topcoat::{
     Result,
@@ -11,6 +12,7 @@ use topcoat::{
 
 use super::onboarding::onboarding;
 use crate::components::button::{ButtonSize, ButtonVariant, button};
+use crate::db::db;
 use crate::features::session::UserSession;
 
 #[page]
@@ -21,8 +23,8 @@ pub async fn page(cx: &Cx) -> Result<impl View> {
     if signed_in.user.has_temporary_password() {
         return Err(redirect(href!(super::password::page).resolve(cx)).into());
     }
-    if signed_in.user.reaches_panel() {
-        return Err(redirect(href!(super::dashboard::projects::page).resolve(cx)).into());
+    if signed_in.user.reaches_panel() || signed_in.user.inbox(&db(cx)).await?.is_some() {
+        return Err(redirect(href!(super::dashboard::page).resolve(cx)).into());
     }
     let user = signed_in.user;
 

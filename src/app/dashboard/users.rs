@@ -7,7 +7,8 @@
 //! yet.
 //!
 //! While the mail server is on, someone added can get an address at one of its domains,
-//! such as `ana.silva@example.com`, and oxploy makes its mailbox too.
+//! such as `ana.silva@example.com`, and oxploy makes its mailbox too, which they read in
+//! the panel, their inbox, unless it is turned off for them here.
 
 use serde::Deserialize;
 use topcoat::{
@@ -34,6 +35,7 @@ use crate::components::dialog::{
 use crate::components::field::{field, field_description, field_error, field_label};
 use crate::components::input::input;
 use crate::components::select::select;
+use crate::components::switch::switch;
 use crate::db::db;
 use crate::features::email::{EmailDomain, MAX_LOCAL_PART, Mailbox, address_at};
 use crate::features::mail_server::MailServer;
@@ -57,6 +59,8 @@ struct TemporaryPassword {
     added: bool,
     /// The mailbox at their address, when they were added at a domain of this server.
     mailbox: Option<String>,
+    /// Whether they read it in the panel.
+    reads_inbox: bool,
 }
 
 /// The details of a user the add form turned down, and why.
@@ -67,6 +71,8 @@ struct Refused {
     local_part: String,
     /// The domain picked, or empty for another address.
     domain_id: String,
+    /// Whether they were to read their inbox in the panel.
+    inbox: bool,
     problem: AddError,
 }
 
@@ -108,6 +114,15 @@ async fn users_view(cx: &Cx, shown: Option<&Shown>) -> Result<impl View> {
     } else {
         Vec::new()
     };
+    // Whose email is a mailbox here, for the switch that lets them read it.
+    let mut has_mailbox = Vec::new();
+    for user in &users {
+        let found = Mailbox::filter_by_address(&user.email)
+            .first()
+            .exec(&mut db(cx))
+            .await?;
+        has_mailbox.push(found.is_some());
+    }
     // A user turned down opens the dialog again, to be fixed.
     let adding = signal(cx, || refused.is_some());
     let open_adding = adding.clone();
@@ -145,6 +160,7 @@ async fn users_view(cx: &Cx, shown: Option<&Shown>) -> Result<impl View> {
                         user_row(
                             user: user,
                             you: user.id == signed_in.user.id,
+                            has_mailbox: has_mailbox[index],
                             resetting: &resetting[index],
                             deleting: &deleting[index]
                         )
@@ -173,6 +189,8 @@ struct AddForm {
     email: String,
     local_part: String,
     domain_id: String,
+    /// `on` when they read their inbox in the panel.
+    inbox: String,
 }
 
 /// Adds a user with a temporary password, and sends the browser on to the page, which
@@ -188,6 +206,8 @@ async fn add(cx: &Cx, Form(form): Form<AddForm>) -> Result<SeeOther> {
             Some(EmailDomain::find(&db(cx), id).await?.ok_or_not_found()?)
         }
     };
+    // Only someone added at a domain is asked: anyone else reads it, should they get one.
+    let inbox = domain.is_none() || form.inbox == "on";
     let address = match &domain {
         Some(domain) => address_at(&form.local_part, &domain.name).ok_or(AddError::LocalPart),
         None => Ok(form.email.clone()),
@@ -198,6 +218,7 @@ async fn add(cx: &Cx, Form(form): Form<AddForm>) -> Result<SeeOther> {
                 first_name: &form.first_name,
                 last_name: &form.last_name,
                 email: &email,
+                inbox,
             };
             User::add(cx, &new).await?
         }
@@ -215,6 +236,7 @@ async fn add(cx: &Cx, Form(form): Form<AddForm>) -> Result<SeeOther> {
             };
             Shown::Password(TemporaryPassword {
                 name: format!("{} {}", user.first_name, user.last_name),
+                reads_inbox: user.reads_inbox(),
                 email: user.email,
                 password,
                 added: true,
@@ -227,6 +249,7 @@ async fn add(cx: &Cx, Form(form): Form<AddForm>) -> Result<SeeOther> {
             email: form.email,
             local_part: form.local_part,
             domain_id: form.domain_id,
+            inbox,
             problem,
         }),
     };
@@ -255,6 +278,7 @@ async fn reset(cx: &Cx, Form(form): Form<UserForm>) -> Result<SeeOther> {
     let password = user.reset_password(cx).await?;
     let shown = Shown::Password(TemporaryPassword {
         name: format!("{} {}", user.first_name, user.last_name),
+        reads_inbox: user.reads_inbox(),
         email: user.email,
         password,
         added: false,
@@ -262,6 +286,24 @@ async fn reset(cx: &Cx, Form(form): Form<UserForm>) -> Result<SeeOther> {
     });
     let id = once::leave(signed_in.user.id, shown);
     Ok(see_other(format!("{}?shown={id}", href!(page).resolve(cx))))
+}
+
+/// The inbox switch of a member.
+#[derive(Deserialize)]
+struct InboxForm {
+    id: u64,
+    /// `on` while it is on.
+    #[serde(default)]
+    inbox: String,
+}
+
+/// Lets a member read their inbox in the panel, or keeps them out of it.
+#[route(POST "./inbox")]
+async fn set_inbox(cx: &Cx, Form(form): Form<InboxForm>) -> Result<SeeOther> {
+    require_server_owner(cx).await?;
+    let mut user = find_member(cx, form.id).await?;
+    user.set_inbox(cx, form.inbox == "on").await?;
+    Ok(see_other(href!(page).resolve(cx)))
 }
 
 /// Deletes a member, which signs them out everywhere.
@@ -310,7 +352,11 @@ async fn temporary_password(cx: &Cx, password: &TemporaryPassword) -> Result<imp
                     icon(data: iconify_icon!("lucide:mail"), size: 16, attrs: attributes! { class="mt-0.5 shrink-0 text-primary" })
                     <span>
                         "Their mailbox, " <span class="font-mono">(mailbox)</span>
-                        ", receives email from now on. Add the address they read email at as its member, under Email, on its domain's page."
+                        if password.reads_inbox {
+                            ", receives email from now on, and they read it here, under Inbox, once they sign in."
+                        } else {
+                            ", receives email from now on. They do not read it here: turn their inbox on below to let them."
+                        }
                     </span>
                 </p>
             }
@@ -328,6 +374,7 @@ async fn temporary_password(cx: &Cx, password: &TemporaryPassword) -> Result<imp
 async fn user_row(
     user: &User,
     you: bool,
+    has_mailbox: bool,
     resetting: &Signal<bool>,
     deleting: &Signal<bool>,
 ) -> Result<impl View> {
@@ -366,6 +413,22 @@ async fn user_row(
                     <span class="text-muted-foreground">"Added " created_at(seconds: added)</span>
                 }
             </div>
+            if !is_super_admin && has_mailbox {
+                <form method="post" action=(href!(set_inbox)) class="flex items-center">
+                    <input type="hidden" name="id" value=(user.id.to_string())>
+                    <label class="flex cursor-pointer items-center gap-2 text-xs text-muted-foreground" title="Whether they read their mailbox here">
+                        switch(
+                            attrs: attributes! {
+                                name="inbox"
+                                value="on"
+                                checked=(user.reads_inbox().then_some(""))
+                                onchange="this.form.requestSubmit()"
+                            }
+                        )
+                        "Inbox"
+                    </label>
+                </form>
+            }
             if !is_super_admin {
                 <div class="flex items-center gap-1">
                     button(
@@ -459,6 +522,7 @@ async fn add_dialog(
     let last_name = value(|refused| &refused.last_name);
     let email = value(|refused| &refused.email);
     let local_part = value(|refused| &refused.local_part);
+    let inbox = refused.is_none_or(|refused| refused.inbox);
     // The domain picked, or empty for another address: the first one at first.
     let first_domain = domains.first().map(|(id, _)| id.to_string()).unwrap_or_default();
     let chosen = refused.map_or(first_domain, |refused| refused.domain_id.clone());
@@ -596,6 +660,15 @@ async fn add_dialog(
                                 "At one of this server's domains, oxploy makes the mailbox too, which receives email from then on. Another address, such as a Gmail one, is only for signing in."
                             )
                         )
+                        <div :hidden=$(domain.get() == "")>
+                            <label class="flex cursor-pointer items-start gap-3">
+                                switch(attrs: attributes! { name="inbox" value="on" checked=(inbox.then_some("")) class="mt-0.5" })
+                                <span class="flex flex-col gap-0.5">
+                                    <span class="text-sm font-medium">"Reads their inbox here"</span>
+                                    <span class="text-xs text-muted-foreground">"They sign in to read what their mailbox receives. Turn it off to keep them out of it: it can be turned on later."</span>
+                                </span>
+                            </label>
+                        </div>
                     }
                     dialog_footer(
                         button(

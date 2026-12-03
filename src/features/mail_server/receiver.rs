@@ -48,6 +48,9 @@ const DEFAULT_PORT: u16 = 25;
 /// How many of the latest messages are listed.
 pub const LISTED: usize = 20;
 
+/// How many messages an inbox lists.
+pub const INBOX: usize = 50;
+
 /// How many sending servers may talk to this one at once.
 const MAX_SESSIONS: usize = 32;
 
@@ -204,6 +207,16 @@ impl Receiver {
     /// first, or why they cannot be read.
     pub async fn received_for(&self, domains: Vec<String>) -> Result<Vec<Received>, String> {
         let emails = self.shared.store.latest_to(domains, LISTED).await?;
+        Ok(emails
+            .into_iter()
+            .map(|(id, email)| read(id, email))
+            .collect())
+    }
+
+    /// The latest messages received for `address`, the newest first, or why they cannot
+    /// be read.
+    pub async fn received_at(&self, address: &str) -> Result<Vec<Received>, String> {
+        let emails = self.shared.store.latest_for(address.to_owned(), INBOX).await?;
         Ok(emails
             .into_iter()
             .map(|(id, email)| read(id, email))

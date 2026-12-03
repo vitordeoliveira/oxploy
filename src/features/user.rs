@@ -4,6 +4,9 @@
 //! Someone added gets a temporary password, which the super admin hands over and which
 //! works for [`TEMPORARY_PASSWORD_DAYS`]. They choose their own password when they first
 //! sign in, before they reach anything else.
+//!
+//! Someone whose email is a mailbox of this server reads what it receives in the panel,
+//! their inbox, unless the super admin turned that off.
 
 use std::sync::LazyLock;
 
@@ -15,6 +18,7 @@ use toasty::Db;
 use tokio::sync::Mutex;
 use topcoat::{Result, context::Cx};
 
+use super::email::Mailbox;
 use super::project::now;
 use super::session::UserSession;
 use crate::db::db;
@@ -50,6 +54,11 @@ pub struct User {
     /// While the password is a temporary one, when it stops working, in seconds since
     /// the Unix epoch. `None` once the user chose their own.
     pub temporary_password_expires_at: Option<i64>,
+
+    /// Whether they read their inbox in the panel: what the mailbox at their email
+    /// receives, when this server has one. `None`, as for someone added before it could
+    /// be turned off, is yes.
+    pub inbox: Option<bool>,
 }
 
 /// What a [`User`] is allowed to do.
@@ -87,6 +96,8 @@ pub struct NewMember<'a> {
     pub first_name: &'a str,
     pub last_name: &'a str,
     pub email: &'a str,
+    /// Whether they read their inbox in the panel.
+    pub inbox: bool,
 }
 
 /// Why a user was not added.
@@ -211,6 +222,7 @@ impl User {
             role: Role::Member,
             created_at: Some(created_at),
             temporary_password_expires_at: Some(created_at + TEMPORARY_PASSWORD_DAYS * 86_400),
+            inbox: Some(new.inbox),
         })
         .exec(&mut db)
         .await?;
@@ -245,9 +257,33 @@ impl User {
             .is_some_and(|expires_at| expires_at <= now())
     }
 
-    /// Whether the user reaches the panel's pages. A member reaches nothing yet.
+    /// Whether the user reaches the panel's pages. A member reaches nothing yet, but
+    /// their inbox.
     pub fn reaches_panel(&self) -> bool {
         self.role == Role::SuperAdmin
+    }
+
+    /// Whether they read their inbox in the panel, once their email is a mailbox here.
+    pub fn reads_inbox(&self) -> bool {
+        self.inbox != Some(false)
+    }
+
+    /// The mailbox at their email, whose email they read in the panel, or `None` when
+    /// this server has none or they do not read it.
+    pub async fn inbox(&self, db: &Db) -> toasty::Result<Option<Mailbox>> {
+        if !self.reads_inbox() {
+            return Ok(None);
+        }
+        Mailbox::filter_by_address(&self.email)
+            .first()
+            .exec(&mut db.clone())
+            .await
+    }
+
+    /// Lets them read their inbox in the panel, or keeps them out of it.
+    pub async fn set_inbox(&mut self, cx: &Cx, on: bool) -> Result<()> {
+        self.update().inbox(Some(on)).exec(&mut db(cx)).await?;
+        Ok(())
     }
 
     /// Replaces the temporary password with `password`, which the user chose. Returns
@@ -379,6 +415,7 @@ mod tests {
             first_name,
             last_name,
             email,
+            inbox: true,
         }
     }
 
@@ -403,6 +440,34 @@ mod tests {
         .exec(&mut db.clone())
         .await
         .unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_member_reads_the_mailbox_at_their_email_unless_turned_off() {
+        let test = TestDb::new().await;
+        let cx = CxTestBuilder::new().app_context(test.db.clone()).build();
+        let db = &test.db;
+        let (mut ana, _) = User::add(&cx, &member("Ana", "Silva", "ana@example.com")).await.unwrap().unwrap();
+        assert!(ana.reads_inbox());
+        assert!(ana.inbox(db).await.unwrap().is_none(), "no mailbox at ana@example.com yet");
+
+        let domain = crate::features::email::EmailDomain::add(db, 1, "example.com")
+            .await
+            .unwrap()
+            .unwrap();
+        Mailbox::add(db, 1, domain.id, "ana").await.unwrap().unwrap();
+        assert_eq!(ana.inbox(db).await.unwrap().unwrap().address, "ana@example.com");
+
+        ana.set_inbox(&cx, false).await.unwrap();
+        let ana = User::find(&cx, ana.id).await.unwrap().unwrap();
+        assert!(!ana.reads_inbox() && ana.inbox(db).await.unwrap().is_none());
+
+        let bia = NewMember {
+            inbox: false,
+            ..member("Bia", "Souza", "bia@example.com")
+        };
+        let (bia, _) = User::add(&cx, &bia).await.unwrap().unwrap();
+        assert!(!bia.reads_inbox());
     }
 
     #[tokio::test]
