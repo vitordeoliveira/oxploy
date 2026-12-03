@@ -5,6 +5,9 @@
 //! hand over, and gives a new one to someone who forgot theirs or let it expire. They
 //! choose their own password when they sign in. A member reaches nothing of the panel
 //! yet.
+//!
+//! While the mail server is on, someone added can get an address at one of its domains,
+//! such as `ana.silva@example.com`, and oxploy makes its mailbox too.
 
 use serde::Deserialize;
 use topcoat::{
@@ -28,8 +31,12 @@ use crate::components::copy_text::copy_text;
 use crate::components::dialog::{
     dialog, dialog_content, dialog_description, dialog_footer, dialog_header, dialog_title,
 };
-use crate::components::field::{field, field_error, field_label};
+use crate::components::field::{field, field_description, field_error, field_label};
 use crate::components::input::input;
+use crate::components::select::select;
+use crate::db::db;
+use crate::features::email::{EmailDomain, MAX_LOCAL_PART, Mailbox, address_at};
+use crate::features::mail_server::MailServer;
 use crate::features::project::now;
 use crate::features::user::{AddError, NewMember, Role, TEMPORARY_PASSWORD_DAYS, User};
 
@@ -48,6 +55,8 @@ struct TemporaryPassword {
     password: String,
     /// Whether the user was just added, rather than given a new password.
     added: bool,
+    /// The mailbox at their address, when they were added at a domain of this server.
+    mailbox: Option<String>,
 }
 
 /// The details of a user the add form turned down, and why.
@@ -55,6 +64,9 @@ struct Refused {
     first_name: String,
     last_name: String,
     email: String,
+    local_part: String,
+    /// The domain picked, or empty for another address.
+    domain_id: String,
     problem: AddError,
 }
 
@@ -86,6 +98,16 @@ async fn users_view(cx: &Cx, shown: Option<&Shown>) -> Result<impl View> {
         None => (None, None),
     };
     let users = User::list(cx).await?;
+    // The domains someone added can get an address at, while the mail server is on.
+    let domains: Vec<(u64, String)> = if MailServer::get_in(&db(cx)).await?.is_some() {
+        EmailDomain::all_in(&db(cx))
+            .await?
+            .into_iter()
+            .map(|domain| (domain.id, domain.name))
+            .collect()
+    } else {
+        Vec::new()
+    };
     // A user turned down opens the dialog again, to be fixed.
     let adding = signal(cx, || refused.is_some());
     let open_adding = adding.clone();
@@ -130,7 +152,7 @@ async fn users_view(cx: &Cx, shown: Option<&Shown>) -> Result<impl View> {
                 </ul>
             </section>
         </div>
-        add_dialog(open: &adding, refused: refused)
+        add_dialog(open: &adding, refused: refused, domains: &domains)
         #[key(user.id)]
         for (index, user) in users.iter().enumerate() {
             if user.role != Role::SuperAdmin {
@@ -141,36 +163,70 @@ async fn users_view(cx: &Cx, shown: Option<&Shown>) -> Result<impl View> {
     })
 }
 
-/// The add form, as the browser submits it.
+/// The add form, as the browser submits it: an address, or the part before the `@` of
+/// one at the domain of `domain_id`.
 #[derive(Default, Deserialize)]
 #[serde(default)]
 struct AddForm {
     first_name: String,
     last_name: String,
     email: String,
+    local_part: String,
+    domain_id: String,
 }
 
 /// Adds a user with a temporary password, and sends the browser on to the page, which
-/// shows it once. Details it turns down go back to the dialog with why.
+/// shows it once. Someone added at a domain of this server gets its mailbox too. Details
+/// it turns down go back to the dialog with why.
 #[route(POST "./add")]
 async fn add(cx: &Cx, Form(form): Form<AddForm>) -> Result<SeeOther> {
     let signed_in = require_server_owner(cx).await?;
-    let new = NewMember {
-        first_name: &form.first_name,
-        last_name: &form.last_name,
-        email: &form.email,
+    let domain = match form.domain_id.trim() {
+        "" => None,
+        id => {
+            let id = id.parse().ok().ok_or_not_found()?;
+            Some(EmailDomain::find(&db(cx), id).await?.ok_or_not_found()?)
+        }
     };
-    let shown = match User::add(cx, &new).await? {
-        Ok((user, password)) => Shown::Password(TemporaryPassword {
-            name: format!("{} {}", user.first_name, user.last_name),
-            email: user.email,
-            password,
-            added: true,
-        }),
+    let address = match &domain {
+        Some(domain) => address_at(&form.local_part, &domain.name).ok_or(AddError::LocalPart),
+        None => Ok(form.email.clone()),
+    };
+    let added = match address {
+        Ok(email) => {
+            let new = NewMember {
+                first_name: &form.first_name,
+                last_name: &form.last_name,
+                email: &email,
+            };
+            User::add(cx, &new).await?
+        }
+        Err(problem) => Err(problem),
+    };
+    let shown = match added {
+        Ok((user, password)) => {
+            let mailbox = match &domain {
+                Some(domain) => match Mailbox::ensure(&db(cx), domain, &form.local_part).await? {
+                    Ok(mailbox) => Some(mailbox.address),
+                    // The address passed, so its mailbox is made or found.
+                    Err(_) => None,
+                },
+                None => None,
+            };
+            Shown::Password(TemporaryPassword {
+                name: format!("{} {}", user.first_name, user.last_name),
+                email: user.email,
+                password,
+                added: true,
+                mailbox,
+            })
+        }
         Err(problem) => Shown::Refused(Refused {
             first_name: form.first_name,
             last_name: form.last_name,
             email: form.email,
+            local_part: form.local_part,
+            domain_id: form.domain_id,
             problem,
         }),
     };
@@ -202,6 +258,7 @@ async fn reset(cx: &Cx, Form(form): Form<UserForm>) -> Result<SeeOther> {
         email: user.email,
         password,
         added: false,
+        mailbox: None,
     });
     let id = once::leave(signed_in.user.id, shown);
     Ok(see_other(format!("{}?shown={id}", href!(page).resolve(cx))))
@@ -248,6 +305,15 @@ async fn temporary_password(cx: &Cx, password: &TemporaryPassword) -> Result<imp
                 </p>
             </div>
             copy_text(text: &password.password, block: true)
+            if let Some(mailbox) = &password.mailbox {
+                <p class="flex items-start gap-2 text-sm">
+                    icon(data: iconify_icon!("lucide:mail"), size: 16, attrs: attributes! { class="mt-0.5 shrink-0 text-primary" })
+                    <span>
+                        "Their mailbox, " <span class="font-mono">(mailbox)</span>
+                        ", receives email from now on. Add the address they read email at as its member, under Email, on its domain's page."
+                    </span>
+                </p>
+            }
             <div class="flex flex-col gap-1.5">
                 <p class="text-xs font-medium">"Or a message to send, with where to sign in"</p>
                 copy_text(text: &message, block: true)
@@ -373,8 +439,15 @@ fn expires_in(seconds: i64) -> String {
 }
 
 /// The dialog that adds a user, filled with the details turned down, if any, and why.
+/// With `domains`, the address is the part before the `@` at one of them, which gets
+/// its mailbox, or another address.
 #[component]
-async fn add_dialog(cx: &Cx, open: &Signal<bool>, refused: Option<&Refused>) -> Result<impl View> {
+async fn add_dialog(
+    cx: &Cx,
+    open: &Signal<bool>,
+    refused: Option<&Refused>,
+    domains: &[(u64, String)],
+) -> Result<impl View> {
     let open = open.clone();
     let title_id = element_id(cx);
     let first_name_id = element_id(cx);
@@ -385,10 +458,17 @@ async fn add_dialog(cx: &Cx, open: &Signal<bool>, refused: Option<&Refused>) -> 
     let first_name = value(|refused| &refused.first_name);
     let last_name = value(|refused| &refused.last_name);
     let email = value(|refused| &refused.email);
+    let local_part = value(|refused| &refused.local_part);
+    // The domain picked, or empty for another address: the first one at first.
+    let first_domain = domains.first().map(|(id, _)| id.to_string()).unwrap_or_default();
+    let chosen = refused.map_or(first_domain, |refused| refused.domain_id.clone());
+    let domain = signal(cx, || chosen.clone());
+    let choose_domain = domain.clone();
+    let local_part_id = element_id(cx);
     let error_on = |fields: &[AddError]| problem.filter(|problem| fields.contains(problem));
     let first_name_error = error_on(&[AddError::FirstName]);
     let last_name_error = error_on(&[AddError::LastName]);
-    let email_error = error_on(&[AddError::Email, AddError::Taken]);
+    let email_error = error_on(&[AddError::Email, AddError::LocalPart, AddError::Taken]);
 
     Ok(view! {
         dialog(
@@ -440,24 +520,83 @@ async fn add_dialog(cx: &Cx, open: &Signal<bool>, refused: Option<&Refused>) -> 
                             }
                         )
                     </div>
-                    field(
-                        field_label(attrs: attributes! { for=(&email_id) }, "Email")
-                        input(
-                            attrs: attributes! {
-                                id=(&email_id)
-                                type="email"
-                                name="email"
-                                value=(&email)
-                                placeholder="ana@example.com"
-                                autocomplete="off"
-                                required=""
-                                aria-invalid=(email_error.is_some().then_some("true"))
+                    if domains.is_empty() {
+                        field(
+                            field_label(attrs: attributes! { for=(&email_id) }, "Email")
+                            input(
+                                attrs: attributes! {
+                                    id=(&email_id)
+                                    type="email"
+                                    name="email"
+                                    value=(&email)
+                                    placeholder="ana@example.com"
+                                    autocomplete="off"
+                                    required=""
+                                    aria-invalid=(email_error.is_some().then_some("true"))
+                                }
+                            )
+                            if let Some(error) = email_error {
+                                field_error((error.to_string()))
                             }
                         )
-                        if let Some(error) = email_error {
-                            field_error((error.to_string()))
-                        }
-                    )
+                    } else {
+                        field(
+                            field_label(attrs: attributes! { for=(&local_part_id) }, "Email")
+                            <div class="flex flex-col gap-2 sm:flex-row">
+                                <div class="flex-1" :hidden=$(domain.get() == "")>
+                                    input(
+                                        attrs: attributes! {
+                                            id=(&local_part_id)
+                                            name="local_part"
+                                            value=(&local_part)
+                                            placeholder="ana.silva"
+                                            maxlength=(MAX_LOCAL_PART.to_string())
+                                            class="font-mono"
+                                            autocomplete="off"
+                                            autocapitalize="off"
+                                            spellcheck="false"
+                                            :required=$(domain.get() != "")
+                                            aria-invalid=(email_error.is_some().then_some("true"))
+                                        }
+                                    )
+                                </div>
+                                <div class="flex-1" :hidden=$(domain.get() != "")>
+                                    input(
+                                        attrs: attributes! {
+                                            id=(&email_id)
+                                            type="email"
+                                            name="email"
+                                            value=(&email)
+                                            placeholder="ana@gmail.com"
+                                            aria-label="Email"
+                                            autocomplete="off"
+                                            :required=$(domain.get() == "")
+                                            aria-invalid=(email_error.is_some().then_some("true"))
+                                        }
+                                    )
+                                </div>
+                                select(
+                                    attrs: attributes! {
+                                        name="domain_id"
+                                        aria-label="Domain"
+                                        class="font-mono sm:max-w-64"
+                                        @change=$(|e: Event| choose_domain.set(e.target.value))
+                                    },
+                                    #[key(*id)]
+                                    for (id, name) in domains {
+                                        <option value=(id.to_string()) selected=((chosen == id.to_string()).then_some(""))>"@" (name)</option>
+                                    }
+                                    <option value="" selected=(chosen.is_empty().then_some(""))>"Another address"</option>
+                                )
+                            </div>
+                            if let Some(error) = email_error {
+                                field_error((error.to_string()))
+                            }
+                            field_description(
+                                "At one of this server's domains, oxploy makes the mailbox too, which receives email from then on. Another address, such as a Gmail one, is only for signing in."
+                            )
+                        )
+                    }
                     dialog_footer(
                         button(
                             variant: ButtonVariant::Ghost,

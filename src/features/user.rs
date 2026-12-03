@@ -95,6 +95,8 @@ pub enum AddError {
     FirstName,
     LastName,
     Email,
+    /// The part before the `@` cannot start an address at a domain of this server.
+    LocalPart,
     /// Another user has the email.
     Taken,
 }
@@ -105,6 +107,7 @@ impl std::fmt::Display for AddError {
             Self::FirstName => "First name is required",
             Self::LastName => "Last name is required",
             Self::Email => "Enter a valid email",
+            Self::LocalPart => "Use letters, digits, and . _ - or +, such as ana.silva",
             Self::Taken => "Another user has this email",
         })
     }

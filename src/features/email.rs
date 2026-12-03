@@ -205,6 +205,12 @@ fn local_part(text: &str) -> Option<String> {
     valid.then(|| local.to_owned())
 }
 
+/// `local_part` at `domain`, as the address of a new mailbox, or `None` when it cannot
+/// start one: see [`local_part`].
+pub fn address_at(local_part: &str, domain: &str) -> Option<String> {
+    self::local_part(local_part).map(|local| format!("{local}@{domain}"))
+}
+
 /// `typed` as a member's address, in lowercase, or what is wrong with it: it is no
 /// address, or it is at a domain this server receives, the mail server's hostname among
 /// them, where a copy sent to it would come back.
@@ -366,6 +372,22 @@ impl EmailDomain {
         Ok(Ok(domain))
     }
 
+    /// Every domain this server receives email for, of every organization, in
+    /// alphabetical order.
+    pub async fn all_in(db: &Db) -> toasty::Result<Vec<EmailDomain>> {
+        let mut domains = EmailDomain::all().exec(&mut db.clone()).await?;
+        domains.sort_by(|a, b| a.name.cmp(&b.name));
+        Ok(domains)
+    }
+
+    /// The domain of `id`, whichever organization has it.
+    pub async fn find(db: &Db, id: u64) -> toasty::Result<Option<EmailDomain>> {
+        EmailDomain::filter_by_id(id)
+            .first()
+            .exec(&mut db.clone())
+            .await
+    }
+
     /// The domain of `id`, if the organization of `organization_id` has it.
     pub async fn find_of(db: &Db, organization_id: u64, id: u64) -> toasty::Result<Option<EmailDomain>> {
         let domain = EmailDomain::filter_by_id(id)
@@ -461,6 +483,24 @@ impl Mailbox {
         .exec(&mut db)
         .await?;
         Ok(Ok(mailbox))
+    }
+
+    /// The mailbox `local_part@<domain>`, made at `domain`, for the organization that has
+    /// it, unless it exists already. Returns what is wrong instead, making nothing.
+    pub async fn ensure(
+        db: &Db,
+        domain: &EmailDomain,
+        local_part: &str,
+    ) -> toasty::Result<Result<Mailbox, String>> {
+        if let Some(address) = address_at(local_part, &domain.name)
+            && let Some(found) = Mailbox::filter_by_address(&address)
+                .first()
+                .exec(&mut db.clone())
+                .await?
+        {
+            return Ok(Ok(found));
+        }
+        Mailbox::add(db, domain.organization_id, domain.id, local_part).await
     }
 
     /// The mailbox of `id`, if the organization of `organization_id` has it.
@@ -981,6 +1021,31 @@ mod tests {
             DkimKey::of(db, "example.com").await.unwrap().public_key,
             key.public_key
         );
+    }
+
+    #[tokio::test]
+    async fn a_user_at_a_domain_gets_its_mailbox_once() {
+        let test = TestDb::new().await;
+        let db = &test.db;
+        let domain = EmailDomain::add(db, 3, "example.com").await.unwrap().unwrap();
+        EmailDomain::add(db, 1, "other.example").await.unwrap().unwrap();
+        assert_eq!(
+            EmailDomain::all_in(db)
+                .await
+                .unwrap()
+                .iter()
+                .map(|domain| domain.name.as_str())
+                .collect::<Vec<_>>(),
+            ["example.com", "other.example"]
+        );
+        assert_eq!(address_at("Ana.Silva", "example.com").as_deref(), Some("ana.silva@example.com"));
+        assert_eq!(address_at("ana silva", "example.com"), None);
+
+        let made = Mailbox::ensure(db, &domain, "Ana.Silva").await.unwrap().unwrap();
+        assert_eq!((made.address.as_str(), made.organization_id), ("ana.silva@example.com", 3));
+        let again = Mailbox::ensure(db, &domain, "ana.silva").await.unwrap().unwrap();
+        assert_eq!(again.id, made.id, "the mailbox there already");
+        assert!(Mailbox::ensure(db, &domain, "ana silva").await.unwrap().is_err());
     }
 
     #[test]
