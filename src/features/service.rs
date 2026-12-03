@@ -154,6 +154,11 @@ pub struct Service {
     /// The port the app listens on in its container, which oxploy publishes at
     /// [`port`](Self::port) on 127.0.0.1. `None` is the same port.
     pub container_port: Option<u64>,
+
+    /// Where the service goes among its project's, from 0, once the user put them in
+    /// an order of their own. The ones without come after, oldest first, as a service
+    /// made since does.
+    pub position: Option<u64>,
 }
 
 /// What a service is.
@@ -268,13 +273,34 @@ const PORTS: std::ops::RangeInclusive<u64> = 10_000..=19_999;
 static PORTING: Mutex<()> = Mutex::const_new(());
 
 impl Service {
-    /// Returns the services of a project, oldest first.
+    /// Returns the services of a project, in the order the user put them, then oldest
+    /// first.
     pub async fn in_project(cx: &Cx, project_id: u64) -> Result<Vec<Service>> {
-        let services = Service::filter_by_project_id(project_id)
-            .order_by(Service::fields().id().asc())
+        let mut services = Service::filter_by_project_id(project_id)
             .exec(&mut db(cx))
             .await?;
+        services.sort_by_key(|service| (service.position.is_none(), service.position, service.id));
         Ok(services)
+    }
+
+    /// Moves the service with this ID to `index` among its project's services, in the
+    /// order [`in_project`](Self::in_project) gives them, and keeps that order. The
+    /// service takes the place of the one there, which moves aside. Returns `false`,
+    /// changing nothing, if the project has no such service.
+    pub async fn place(cx: &Cx, project_id: u64, service_id: u64, index: usize) -> Result<bool> {
+        let mut services = Self::in_project(cx, project_id).await?;
+        let Some(from) = services.iter().position(|service| service.id == service_id) else {
+            return Ok(false);
+        };
+        let moving = services.remove(from);
+        services.insert(index.min(services.len()), moving);
+        for (position, service) in services.iter_mut().enumerate() {
+            let position = Some(position as u64);
+            if service.position != position {
+                service.update().position(position).exec(&mut db(cx)).await?;
+            }
+        }
+        Ok(true)
     }
 
     /// Returns how many services a project has.
@@ -439,6 +465,7 @@ impl Service {
             mcp_url: external.map(|(url, _)| url),
             dockerfile: None,
             container_port: None,
+            position: None,
         })
         .exec(&mut db(cx))
         .await?;
@@ -1102,6 +1129,43 @@ mod tests {
         let value = |name: &str| variables.iter().find(|(key, _)| key == name).map(|(_, value)| value.clone());
         assert_eq!(value("A").as_deref(), Some("1"));
         assert_eq!(value("TOKEN").as_deref(), Some(""));
+    }
+
+    #[tokio::test]
+    async fn services_keep_the_order_the_user_puts_them_in() {
+        let test = TestDb::new().await;
+        let cx = CxTestBuilder::new().app_context(test.db.clone()).build();
+        let add_project = async |name| {
+            Project::add(&cx, 7, &Details { name, description: "" }).await.unwrap().unwrap()
+        };
+        let add = async |project: &Project, name| {
+            Service::add(&cx, project, &Details { name, description: "" }).await.unwrap().unwrap().id
+        };
+        let shop = add_project("Shop").await;
+        let [a, _b, c, d] = [add(&shop, "A").await, add(&shop, "B").await, add(&shop, "C").await, add(&shop, "D").await];
+        let order = async || -> Vec<String> {
+            let services = Service::in_project(&cx, shop.id).await.unwrap();
+            services.into_iter().map(|service| service.name).collect()
+        };
+        assert_eq!(order().await, ["A", "B", "C", "D"]);
+
+        // A service takes the place of the one there, which moves aside, either way.
+        assert!(Service::place(&cx, shop.id, a, 2).await.unwrap());
+        assert_eq!(order().await, ["B", "C", "A", "D"]);
+        assert!(Service::place(&cx, shop.id, d, 0).await.unwrap());
+        assert_eq!(order().await, ["D", "B", "C", "A"]);
+
+        // A service made since comes last, and a place past the end is the last one.
+        add(&shop, "E").await;
+        assert_eq!(order().await, ["D", "B", "C", "A", "E"]);
+        assert!(Service::place(&cx, shop.id, c, 99).await.unwrap());
+        assert_eq!(order().await, ["D", "B", "A", "E", "C"]);
+
+        // Another project's service does not move.
+        let blog = add_project("Blog").await;
+        let site = add(&blog, "Site").await;
+        assert!(!Service::place(&cx, shop.id, site, 0).await.unwrap());
+        assert_eq!(order().await, ["D", "B", "A", "E", "C"]);
     }
 
     #[tokio::test]
