@@ -100,6 +100,7 @@ pub async fn page(cx: &Cx) -> Result<impl View> {
         None
     };
     let writes = sends && blocked.is_none();
+    let sender_name = inbox.sender_name(&signed_in.user);
     let waiting = blocked.map(Check::Bad);
     let sent_folder = param(|query| &query.folder).as_deref() == Some("sent");
     let here = href!(page).resolve(cx);
@@ -238,7 +239,14 @@ pub async fn page(cx: &Cx) -> Result<impl View> {
                             <input type="hidden" name="answering" value=(prefill.answering.map(|id| id.to_string()).unwrap_or_default())>
                             <p class="text-sm font-medium">
                                 if prefill.answering.is_some() { "Reply" } else { "New message" }
-                                <span class="font-normal text-muted-foreground">" from " <span class="font-mono">(&inbox.address)</span></span>
+                                <span class="font-normal text-muted-foreground">
+                                    " from "
+                                    if let Some(name) = &sender_name {
+                                        (name) " " <span class="font-mono">"<" (&inbox.address) ">"</span>
+                                    } else {
+                                        <span class="font-mono">(&inbox.address)</span>
+                                    }
+                                </span>
                             </p>
                             field(
                                 field_label(attrs: attributes! { for=(&to_id) }, "To")

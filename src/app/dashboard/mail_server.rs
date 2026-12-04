@@ -733,7 +733,7 @@ async fn send_test_email(cx: &Cx, Form(form): Form<TestEmailForm>) -> Result<See
         return Err(bad_request("The mail server is off").into());
     };
     let from = format!("postmaster@{}", server.host);
-    if let Err(problem) = email::send_test(&db(cx), Sender::get(cx), &from, &form.to).await? {
+    if let Err(problem) = email::send_test(&db(cx), Sender::get(cx), &from, None, &form.to).await? {
         return Err(bad_request(problem).into());
     }
     Ok(see_other(href!(page).resolve(cx)))

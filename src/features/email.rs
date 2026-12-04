@@ -36,6 +36,9 @@ pub const MAX_LOCAL_PART: usize = 64;
 /// The most characters an address may have.
 pub const MAX_ADDRESS: usize = 254;
 
+/// The most characters a mailbox's display name may have.
+pub const MAX_DISPLAY_NAME: usize = 64;
+
 /// The mailbox every domain has without being made, as RFC 5321 asks.
 const POSTMASTER: &str = "postmaster";
 
@@ -85,6 +88,10 @@ pub struct Mailbox {
     /// The whole address, in lowercase, such as `sales@example.com`.
     #[unique]
     pub address: String,
+
+    /// The name shown beside the address in what it sends, such as `Porta Global`, if
+    /// any.
+    pub display_name: Option<String>,
 
     /// When it was made, in seconds since the Unix epoch.
     pub created_at: i64,
@@ -250,9 +257,16 @@ async fn member_address(db: &Db, typed: &str) -> toasty::Result<Result<String, S
 }
 
 /// Sends a test email from `from`, the address of a mailbox or of the mail server's
-/// postmaster, to `to`. Returns what is wrong instead, sending nothing: the mail server
-/// is off, `to` is no address, or the domain of `from` does not publish its DKIM key.
-pub async fn send_test(db: &Db, sender: &Sender, from: &str, to: &str) -> toasty::Result<Result<(), String>> {
+/// postmaster, with `name` beside it if any, to `to`. Returns what is wrong instead,
+/// sending nothing: the mail server is off, `to` is no address, or the domain of `from`
+/// does not publish its DKIM key.
+pub async fn send_test(
+    db: &Db,
+    sender: &Sender,
+    from: &str,
+    name: Option<&str>,
+    to: &str,
+) -> toasty::Result<Result<(), String>> {
     let Some(server) = MailServer::get_in(db).await? else {
         return Ok(Err("The mail server is off. Turn it on in Settings".to_owned()));
     };
@@ -267,7 +281,7 @@ pub async fn send_test(db: &Db, sender: &Sender, from: &str, to: &str) -> toasty
         Ok(key) => key,
         Err(problem) => return Ok(Err(problem)),
     };
-    let message = match sender::test_email(from, &to, &server.host, &key, now()) {
+    let message = match sender::test_email(from, name, &to, &server.host, &key, now()) {
         Ok(message) => message,
         Err(problem) => return Ok(Err(format!("The message could not be signed: {problem}"))),
     };
@@ -520,6 +534,21 @@ impl Mailbox {
             .exec(&mut db.clone())
             .await?;
         Ok(mailbox.filter(|mailbox| mailbox.organization_id == organization_id))
+    }
+
+    /// Shows `name` beside the address in what the mailbox sends, or the address alone
+    /// when it is empty. Returns what is wrong instead, changing nothing.
+    pub async fn set_display_name(&mut self, db: &Db, name: &str) -> toasty::Result<Result<(), String>> {
+        let name = name.trim();
+        if name.chars().count() > MAX_DISPLAY_NAME {
+            return Ok(Err(format!("A display name has {MAX_DISPLAY_NAME} characters at most")));
+        }
+        if name.chars().any(char::is_control) {
+            return Ok(Err("A display name is one line of text".to_owned()));
+        }
+        let name = (!name.is_empty()).then(|| name.to_owned());
+        self.update().display_name(name).exec(&mut db.clone()).await?;
+        Ok(Ok(()))
     }
 
     /// Deletes the mailbox with its members, and turns off the catch-all of each domain
@@ -1093,6 +1122,28 @@ mod tests {
             delivery(db, HOST, "postmaster@example.com").await.unwrap(),
             Delivery::Mailbox("postmaster@example.com".to_owned())
         );
+    }
+
+    #[tokio::test]
+    async fn a_mailbox_sends_by_the_display_name_it_is_given() {
+        let test = TestDb::new().await;
+        let db = &test.db;
+        let domain = EmailDomain::add(db, 1, "example.com").await.unwrap().unwrap();
+        let mut contact = Mailbox::add(db, 1, domain.id, "contact").await.unwrap().unwrap();
+        assert_eq!(contact.display_name, None);
+        let stored = async |id: u64| Mailbox::find_of(db, 1, id).await.unwrap().unwrap().display_name;
+
+        contact.set_display_name(db, "  Porta Global  ").await.unwrap().unwrap();
+        assert_eq!(stored(contact.id).await.as_deref(), Some("Porta Global"));
+
+        // Too long, or a line break that would start a header field of its own.
+        assert!(contact.set_display_name(db, &"a".repeat(MAX_DISPLAY_NAME + 1)).await.unwrap().is_err());
+        assert!(contact.set_display_name(db, "Porta\r\nBcc: x@example.net").await.unwrap().is_err());
+        assert_eq!(stored(contact.id).await.as_deref(), Some("Porta Global"), "unchanged");
+        contact.set_display_name(db, &"ç".repeat(MAX_DISPLAY_NAME)).await.unwrap().unwrap();
+
+        contact.set_display_name(db, " ").await.unwrap().unwrap();
+        assert_eq!(stored(contact.id).await, None, "empty takes it away");
     }
 
     #[test]

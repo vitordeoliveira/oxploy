@@ -88,6 +88,8 @@ pub struct Inbox {
     pub access: MailboxAccess,
     /// The organization's mailbox, or `None` for one of the mail server's own.
     pub mailbox_id: Option<u64>,
+    /// The name the mailbox sends by, as the domain's page sets it, if any.
+    pub display_name: Option<String>,
 }
 
 impl Inbox {
@@ -98,6 +100,14 @@ impl Inbox {
             Some(id) => format!("m{id}"),
             None => self.address.split('@').next().unwrap_or_default().to_owned(),
         }
+    }
+
+    /// The name shown beside the address in what `user` sends from it: its display name,
+    /// or, on their own mailbox without one, their name.
+    pub fn sender_name(&self, user: &User) -> Option<String> {
+        self.display_name.clone().or_else(|| {
+            (self.address == user.email).then(|| format!("{} {}", user.first_name, user.last_name))
+        })
     }
 }
 
@@ -127,6 +137,7 @@ pub async fn inboxes_of(db: &Db, user: &User) -> toasty::Result<Vec<Inbox>> {
                 address: format!("{mailbox}@{}", server.host),
                 access: MailboxAccess::Send,
                 mailbox_id: None,
+                display_name: None,
             });
         }
     }
@@ -162,6 +173,7 @@ pub async fn inboxes_of(db: &Db, user: &User) -> toasty::Result<Vec<Inbox>> {
             address: mailbox.address.clone(),
             access: access_to(user, mailbox, &grants),
             mailbox_id: Some(mailbox.id),
+            display_name: mailbox.display_name.clone(),
         })
         .filter(|inbox| inbox.access >= MailboxAccess::Read)
         .collect();
@@ -235,7 +247,7 @@ pub async fn send(
         Some(answered) => conversation(&answered.message),
         None => (None, Vec::new()),
     };
-    let name = (inbox.address == user.email).then(|| format!("{} {}", user.first_name, user.last_name));
+    let name = inbox.sender_name(user);
     let draft = Draft {
         from: &inbox.address,
         name: name.as_deref(),
@@ -476,6 +488,26 @@ mod tests {
                 ("support@example.com".to_owned(), MailboxAccess::Send),
             ]
         );
+        // She sends from a shared mailbox by its display name, and from her own by her
+        // name until it has one.
+        let names = async |user: &User| {
+            inboxes_of(db, user)
+                .await
+                .unwrap()
+                .iter()
+                .map(|inbox| inbox.sender_name(user))
+                .collect::<Vec<_>>()
+        };
+        let mut named = Mailbox::find_of(db, 1, support.id).await.unwrap().unwrap();
+        named.set_display_name(db, "Acme Support").await.unwrap().unwrap();
+        assert_eq!(
+            names(&aline).await,
+            [Some("Aline Oliveira".to_owned()), None, Some("Acme Support".to_owned())]
+        );
+        let mut named = Mailbox::find_of(db, 1, own.id).await.unwrap().unwrap();
+        named.set_display_name(db, "Aline, Acme").await.unwrap().unwrap();
+        assert_eq!(names(&aline).await[0].as_deref(), Some("Aline, Acme"));
+
         let readers = readers_of(db, sales).await.unwrap();
         assert_eq!(readers.iter().map(|(user, access)| (user.id, *access)).collect::<Vec<_>>(), [(aline.id, MailboxAccess::Read)]);
         assert!(readers_of(db, billing).await.unwrap().is_empty());

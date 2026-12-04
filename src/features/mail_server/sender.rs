@@ -30,7 +30,7 @@ use topcoat::context::{Cx, app_context};
 use super::client::{self, Attempt};
 use super::dkim::DkimKey;
 use super::store::{Attempted, MailStore, Outgoing};
-use super::{MailServer, records};
+use super::{MailServer, compose, records};
 use crate::features::project::now;
 
 pub use super::store::OutgoingState;
@@ -508,10 +508,11 @@ async fn exchanges(
     Ok(servers)
 }
 
-/// A test email from `from` to `to`, sent by the mail server at `host` at `at` seconds
-/// since the Unix epoch, signed with `key`.
+/// A test email from `from`, with `name` beside it if any, to `to`, sent by the mail
+/// server at `host` at `at` seconds since the Unix epoch, signed with `key`.
 pub fn test_email(
     from: &str,
+    name: Option<&str>,
     to: &str,
     host: &str,
     key: &DkimKey,
@@ -525,6 +526,10 @@ pub fn test_email(
     let mut id = [0u8; 12];
     getrandom::fill(&mut id).expect("the system provides random bytes");
     let id: String = id.iter().map(|byte| format!("{byte:02x}")).collect();
+    let from = match name.map(str::trim).filter(|name| !name.is_empty()) {
+        Some(name) => format!("{} <{from}>", compose::phrase(name)),
+        None => from.to_owned(),
+    };
     let message = format!(
         concat!(
             "From: {from}\r\n",
@@ -630,6 +635,21 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_test_email_comes_from_the_name_given() {
+        let db = TestDb::new().await;
+        let key = DkimKey::of(&db.db, "example.com").await.unwrap();
+        let from = |name| {
+            let message = test_email("contato@example.com", name, "ana@gmail.com", "mail.example.com", &key, now()).unwrap();
+            let parsed = mail_parser::MessageParser::default().parse(&message).unwrap();
+            let from = parsed.from().unwrap().first().unwrap();
+            (from.name().map(str::to_owned), from.address().map(str::to_owned))
+        };
+        assert_eq!(from(Some("Porta Global")), (Some("Porta Global".to_owned()), Some("contato@example.com".to_owned())));
+        assert_eq!(from(Some("Conceição Viagens")).0.as_deref(), Some("Conceição Viagens"));
+        assert_eq!(from(None), (None, Some("contato@example.com".to_owned())));
+    }
+
+    #[tokio::test]
     async fn a_queued_message_reaches_the_receiving_server() {
         let (test, db) = (TestStore::new(), TestDb::new().await);
         toasty::create!(MailServer {
@@ -667,6 +687,7 @@ mod tests {
         let key = DkimKey::of(&db.db, "sender.example").await.unwrap();
         let message = test_email(
             "ana@sender.example",
+            None,
             "oi@example.com",
             "mail.sender.example",
             &key,

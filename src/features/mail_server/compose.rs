@@ -145,7 +145,7 @@ fn encoded(text: &str) -> String {
 
 /// A name beside an address: quoted when plain ASCII, so that its commas and dots stay
 /// part of it, and encoded otherwise.
-fn phrase(name: &str) -> String {
+pub(super) fn phrase(name: &str) -> String {
     let name = one_line(name);
     if name.bytes().all(|byte| (0x20..0x7f).contains(&byte)) {
         format!("\"{}\"", name.replace(['"', '\\'], ""))

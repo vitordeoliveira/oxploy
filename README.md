@@ -88,8 +88,8 @@ An app turned on to send email, in the Email card of its Advanced tab, sends as 
 organization's mailboxes: it posts each message as JSON to `OXPLOY_EMAIL_URL`, with
 `OXPLOY_EMAIL_TOKEN` as `Authorization: Bearer <token>`, and `OXPLOY_EMAIL_FROM` names
 the mailbox. A message has `to` and, if it wants, `cc`, each an address or a list of
-them, a `subject`, `text`, `html` or both, and may add `reply_to` and `from_name`.
-oxploy answers `202` once it is queued, `400` with why when it is wrong, `429` with
+them, a `subject`, `text`, `html` or both, and may add `reply_to` and `from_name`, which
+falls back to the display name the mailbox has on its domain's page. oxploy answers `202` once it is queued, `400` with why when it is wrong, `429` with
 `Retry-After` once the app has sent to as many people as its hourly limit allows, and
 `503` while its domain does not publish its DKIM key.
 A service without a domain the first time it deploys gets one at the server's public

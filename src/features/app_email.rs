@@ -157,7 +157,8 @@ pub struct Message {
     /// Where answers go, when not to the mailbox.
     #[serde(default)]
     pub reply_to: Option<String>,
-    /// The name shown beside the mailbox, such as `Porta Global`.
+    /// The name shown beside the mailbox, such as `Porta Global`, when not the
+    /// mailbox's display name.
     #[serde(default)]
     pub from_name: Option<String>,
 }
@@ -243,7 +244,11 @@ pub async fn send(
     }
     let draft = Draft {
         from: &mailbox.address,
-        name: message.from_name.as_deref(),
+        name: message
+            .from_name
+            .as_deref()
+            .filter(|name| !name.trim().is_empty())
+            .or(mailbox.display_name.as_deref()),
         to: &to,
         cc: &cc,
         subject: &message.subject,

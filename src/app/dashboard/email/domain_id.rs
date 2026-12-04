@@ -30,7 +30,9 @@ use crate::components::field::{field, field_description, field_label};
 use crate::components::input::input;
 use crate::components::select::select;
 use crate::db::db;
-use crate::features::email::{self, EmailDomain, MAX_ADDRESS, MAX_LOCAL_PART, Mail, Mailbox, MailboxMember};
+use crate::features::email::{
+    self, EmailDomain, MAX_ADDRESS, MAX_DISPLAY_NAME, MAX_LOCAL_PART, Mail, Mailbox, MailboxMember,
+};
 use crate::features::inbox;
 use crate::features::mail_server::dkim::DkimKey;
 use crate::features::mail_server::receiver::Receiver;
@@ -74,6 +76,7 @@ pub async fn page(cx: &Cx) -> Result<impl View> {
     let remove_url = href!(remove_domain, DomainId(domain.id)).resolve(cx);
     let add_mailbox_url = href!(add_mailbox, DomainId(domain.id)).resolve(cx);
     let remove_mailbox_url = href!(remove_mailbox, DomainId(domain.id)).resolve(cx);
+    let display_name_url = href!(set_display_name, DomainId(domain.id)).resolve(cx);
     let add_member_url = href!(add_member, DomainId(domain.id)).resolve(cx);
     let remove_member_url = href!(remove_member, DomainId(domain.id)).resolve(cx);
     let catch_all_url = href!(set_catch_all, DomainId(domain.id)).resolve(cx);
@@ -238,6 +241,7 @@ pub async fn page(cx: &Cx) -> Result<impl View> {
                             mailbox_row(
                                 mailbox: mailbox,
                                 members: members,
+                                display_name_url: &display_name_url,
                                 add_member_url: &add_member_url,
                                 remove_member_url: &remove_member_url,
                                 removing: &removing_mailboxes[index],
@@ -437,12 +441,14 @@ async fn test_email_form(cx: &Cx, domain_id: u64) -> Result<impl View> {
     })
 }
 
-/// One mailbox: its address, its members with a button each and the form that adds one
-/// for whoever `operates`, and its button for whoever `manages`.
+/// One mailbox: its address, its display name, its members with a button each and the
+/// form that adds one for whoever `operates`, and its button and the display name's form
+/// for whoever `manages`.
 #[component]
 async fn mailbox_row(
     mailbox: &Mailbox,
     members: &[MailboxMember],
+    display_name_url: &str,
     add_member_url: &str,
     remove_member_url: &str,
     removing: &Signal<bool>,
@@ -453,6 +459,9 @@ async fn mailbox_row(
     let removing = removing.clone();
     let mailbox_id = mailbox.id.to_string();
     let members: Vec<(u64, String)> = members.iter().map(|member| (member.id, member.address.clone())).collect();
+    // Built from the mailbox, since the rows share one element ID otherwise.
+    let (name_id, name_description_id) = (format!("display-name-{}", mailbox.id), format!("display-name-{}-about", mailbox.id));
+    let display_name = mailbox.display_name.clone().unwrap_or_default();
 
     Ok(view! {
         <li class="flex flex-col gap-3 p-4">
@@ -473,6 +482,34 @@ async fn mailbox_row(
                     )
                 }
             </div>
+            if manages {
+                <form method="post" action=(display_name_url) class="flex flex-col gap-2 sm:flex-row sm:items-center">
+                    <input type="hidden" name="mailbox_id" value=(&mailbox_id)>
+                    <label for=(&name_id) class="shrink-0 text-xs font-medium text-muted-foreground">"Display name"</label>
+                    input(
+                        attrs: attributes! {
+                            id=(&name_id)
+                            name="display_name"
+                            value=(&display_name)
+                            placeholder="Acme Support"
+                            maxlength=(MAX_DISPLAY_NAME.to_string())
+                            aria-describedby=(&name_description_id)
+                            class="sm:max-w-xs"
+                            autocomplete="off"
+                        }
+                    )
+                    button(variant: ButtonVariant::Outline, size: ButtonSize::Sm, attrs: attributes! { type="submit" }, "Save")
+                </form>
+                field_description(
+                    attrs: attributes! { id=(&name_description_id) },
+                    "Shown beside the address in what it sends, as in Acme Support <support@acme.com>. Without one, it sends the address alone, or, from someone's own mailbox, their name."
+                )
+            } else if !display_name.is_empty() {
+                <p class="flex flex-wrap items-center gap-2 text-sm">
+                    <span class="text-xs font-medium text-muted-foreground">"Display name"</span>
+                    <span class="text-xs">(&display_name)</span>
+                </p>
+            }
             <p class="flex flex-wrap items-center gap-2 text-sm">
                 <span class="text-xs font-medium text-muted-foreground">"Read here by"</span>
                 <span class="text-xs">(readers)</span>
@@ -611,6 +648,24 @@ async fn remove_mailbox(cx: &Cx, Form(form): Form<Chosen>) -> Result<SeeOther> {
     Ok(back(cx, &domain))
 }
 
+/// The display name form: the mailbox, and the name it sends by, empty for none.
+#[derive(Deserialize)]
+struct DisplayNameForm {
+    mailbox_id: u64,
+    display_name: String,
+}
+
+/// Sets the name one of the domain's mailboxes sends by.
+#[route(POST "./set-display-name")]
+async fn set_display_name(cx: &Cx, Form(form): Form<DisplayNameForm>) -> Result<SeeOther> {
+    let domain = current_domain(cx, Access::Manage).await?;
+    let mut mailbox = mailbox_of(cx, &domain, form.mailbox_id).await?;
+    if let Err(problem) = mailbox.set_display_name(&db(cx), &form.display_name).await? {
+        return Err(bad_request(problem).into());
+    }
+    Ok(back(cx, &domain))
+}
+
 /// The test email form: the mailbox it comes from, and who it goes to.
 #[derive(Deserialize)]
 struct TestEmailForm {
@@ -623,7 +678,13 @@ struct TestEmailForm {
 async fn send_test_email(cx: &Cx, Form(form): Form<TestEmailForm>) -> Result<SeeOther> {
     let domain = current_domain(cx, Access::Operate).await?;
     let mailbox = mailbox_of(cx, &domain, form.mailbox_id).await?;
-    if let Err(problem) = email::send_test(&db(cx), Sender::get(cx), &mailbox.address, &form.to).await? {
+    if let Err(problem) = email::send_test(
+        &db(cx),
+        Sender::get(cx),
+        &mailbox.address,
+        mailbox.display_name.as_deref(),
+        &form.to,
+    ).await? {
         return Err(bad_request(problem).into());
     }
     Ok(back(cx, &domain))

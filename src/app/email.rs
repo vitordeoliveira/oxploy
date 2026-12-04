@@ -6,11 +6,11 @@
 //! ```
 //!
 //! `to` and `cc` take an address or a list of them; `text`, `html` or both are the
-//! message; `reply_to` and `from_name` are optional. It answers `202` with how many
-//! people it goes to once queued, `400` with why when the body is wrong, `401` for an
-//! unknown token, `429` with `Retry-After` when the app sent to as many people as it may
-//! this hour, and `503` when the mail server cannot send it now. See
-//! [`app_email`](crate::features::app_email).
+//! message; `reply_to` and `from_name` are optional, the name falling back to the
+//! mailbox's display name. It answers `202` with how many people it goes to once
+//! queued, `400` with why when the body is wrong, `401` for an unknown token, `429` with
+//! `Retry-After` when the app sent to as many people as it may this hour, and `503` when
+//! the mail server cannot send it now. See [`app_email`](crate::features::app_email).
 
 use std::time::Duration;
 

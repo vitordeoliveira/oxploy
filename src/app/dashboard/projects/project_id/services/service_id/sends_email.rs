@@ -154,7 +154,7 @@ pub async fn email_card(cx: &Cx, project: &Project, service: &Service) -> Result
                         <dd class="font-mono text-muted-foreground">(from)</dd>
                     </dl>
                     <p class="pt-2 text-xs text-muted-foreground">
-                        "Each message is a JSON body: to and cc take an address or a list of them, with subject, text, html or both, and, if it wants, reply_to and from_name. oxploy answers 202 once it is queued."
+                        "Each message is a JSON body: to and cc take an address or a list of them, with subject, text, html or both, and, if it wants, reply_to and from_name, which is the mailbox's display name when left out. oxploy answers 202 once it is queued."
                     </p>
                     copy_text(text: EXAMPLE, block: true)
                     if changes {
