@@ -299,7 +299,7 @@ async fn add(cx: &Cx, Form(form): Form<AddForm>) -> Result<SeeOther> {
     let shown = match added {
         Ok((user, password)) => {
             let mailbox = match &domain {
-                Some(domain) => match Mailbox::ensure(&db(cx), domain, &form.local_part).await? {
+                Some(domain) => match Mailbox::ensure(&db(cx), domain, &form.local_part, &format!("{} {}", user.first_name, user.last_name)).await? {
                     Ok(mailbox) => Some(mailbox.address),
                     // The address passed, so its mailbox is made or found.
                     Err(_) => None,
@@ -787,7 +787,7 @@ async fn add_dialog(
                                 field_error((error.to_string()))
                             }
                             field_description(
-                                "At one of this server's domains, oxploy makes the mailbox too, which receives email from then on. Another address, such as a Gmail one, is only for signing in."
+                                "At one of this server's domains, oxploy makes the mailbox too, which receives email from then on and sends under their name. Another address, such as a Gmail one, is only for signing in."
                             )
                         )
                         <div :hidden=$(domain.get() == "")>

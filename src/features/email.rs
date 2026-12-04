@@ -517,21 +517,31 @@ impl Mailbox {
     }
 
     /// The mailbox `local_part@<domain>`, made at `domain`, for the organization that has
-    /// it, unless it exists already. Returns what is wrong instead, making nothing.
+    /// it, unless it exists already, sending under `name`, such as that of the person
+    /// whose own it is. A display name it has already stays, and a name too long for one
+    /// is left out. Returns what is wrong instead, making nothing.
     pub async fn ensure(
         db: &Db,
         domain: &EmailDomain,
         local_part: &str,
+        name: &str,
     ) -> toasty::Result<Result<Mailbox, String>> {
-        if let Some(address) = address_at(local_part, &domain.name)
-            && let Some(found) = Mailbox::filter_by_address(&address)
-                .first()
-                .exec(&mut db.clone())
-                .await?
-        {
-            return Ok(Ok(found));
+        let found = match address_at(local_part, &domain.name) {
+            Some(address) => Mailbox::filter_by_address(&address).first().exec(&mut db.clone()).await?,
+            None => None,
+        };
+        let mut mailbox = match found {
+            Some(found) => found,
+            None => match Mailbox::add(db, domain.organization_id, domain.id, local_part).await? {
+                Ok(made) => made,
+                Err(problem) => return Ok(Err(problem)),
+            },
+        };
+        if mailbox.display_name.is_none() {
+            // A name it cannot take leaves it without one, as an address alone sends.
+            let _ = mailbox.set_display_name(db, name).await?;
         }
-        Mailbox::add(db, domain.organization_id, domain.id, local_part).await
+        Ok(Ok(mailbox))
     }
 
     /// The mailbox of `id`, if the organization of `organization_id` has it.
@@ -1108,11 +1118,21 @@ mod tests {
         assert_eq!(address_at("Ana.Silva", "example.com").as_deref(), Some("ana.silva@example.com"));
         assert_eq!(address_at("ana silva", "example.com"), None);
 
-        let made = Mailbox::ensure(db, &domain, "Ana.Silva").await.unwrap().unwrap();
+        let made = Mailbox::ensure(db, &domain, "Ana.Silva", "Ana Silva").await.unwrap().unwrap();
         assert_eq!((made.address.as_str(), made.organization_id), ("ana.silva@example.com", 3));
-        let again = Mailbox::ensure(db, &domain, "ana.silva").await.unwrap().unwrap();
+        assert_eq!(made.display_name.as_deref(), Some("Ana Silva"), "it sends under her name");
+        let again = Mailbox::ensure(db, &domain, "ana.silva", "Someone Else").await.unwrap().unwrap();
         assert_eq!(again.id, made.id, "the mailbox there already");
-        assert!(Mailbox::ensure(db, &domain, "ana silva").await.unwrap().is_err());
+        assert_eq!(again.display_name.as_deref(), Some("Ana Silva"), "its name stays");
+        assert!(Mailbox::ensure(db, &domain, "ana silva", "Ana Silva").await.unwrap().is_err());
+
+        // A mailbox there without a name gets hers; a name too long for one is left out.
+        Mailbox::add(db, 3, domain.id, "bia").await.unwrap().unwrap();
+        let bia = Mailbox::ensure(db, &domain, "bia", "Bia Souza").await.unwrap().unwrap();
+        assert_eq!(bia.display_name.as_deref(), Some("Bia Souza"));
+        let long = "x".repeat(MAX_DISPLAY_NAME + 1);
+        let carla = Mailbox::ensure(db, &domain, "carla", &long).await.unwrap().unwrap();
+        assert_eq!(carla.display_name, None);
     }
 
     #[tokio::test]
