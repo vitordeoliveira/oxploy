@@ -62,7 +62,10 @@ CREATE TABLE IF NOT EXISTS outgoing (
     reply TEXT NOT NULL,
     -- The server that took it, and the TLS of the conversation, once sent.
     mx TEXT NOT NULL,
-    tls TEXT
+    tls TEXT,
+    -- The code of its return path, bounce+<token>@<domain of mail_from>, which a notice
+    -- that it was not delivered comes back to. Empty for a message queued before.
+    token TEXT NOT NULL DEFAULT ''
 );
 
 CREATE INDEX IF NOT EXISTS outgoing_due ON outgoing (state, next_attempt_at);
@@ -126,6 +129,9 @@ pub struct Outgoing {
     /// The TLS of the conversation it was sent over, as in
     /// `version=TLSv1.3 cipher=TLS_AES_256_GCM_SHA384`.
     pub tls: Option<String>,
+    /// The code of its return path, `bounce+<token>@<domain>`: see
+    /// [`bounce`](super::bounce). Empty for a message queued before there were any.
+    pub token: String,
 }
 
 /// Where a message to send is.
@@ -306,9 +312,9 @@ impl MailStore {
             for recipient in rcpt_to {
                 transaction.execute(
                     "INSERT INTO outgoing (queued_at, mail_from, rcpt_to, message, state, attempts,
-                         next_attempt_at, reply, mx)
-                     VALUES (?1, ?2, ?3, ?4, 'queued', 0, ?1, '', '')",
-                    params![queued_at, mail_from, recipient, message],
+                         next_attempt_at, reply, mx, token)
+                     VALUES (?1, ?2, ?3, ?4, 'queued', 0, ?1, '', '', ?5)",
+                    params![queued_at, mail_from, recipient, message, super::bounce::new_token()],
                 )?;
                 ids.push(transaction.last_insert_rowid() as u64);
             }
@@ -486,6 +492,31 @@ impl MailStore {
         .await
     }
 
+    /// The message to send whose return path holds `token`, with its ID, if any.
+    pub async fn by_token(&self, token: String) -> Result<Option<(u64, Outgoing)>, String> {
+        self.run(move |connection| {
+            let mut statement =
+                connection.prepare(&format!("SELECT {OUTGOING} FROM outgoing WHERE token = ?1 AND token != ''"))?;
+            statement.query_map([token], outgoing)?.next().transpose()
+        })
+        .await
+    }
+
+    /// Marks the message to send of `id` as failed for good at `now`, as `mx` answered
+    /// `reply`, after a notice came back that it was not delivered. Returns whether it
+    /// was not failed already.
+    pub async fn fail(&self, id: u64, reply: String, mx: String, now: i64) -> Result<bool, String> {
+        self.run(move |connection| {
+            let changed = connection.execute(
+                "UPDATE outgoing SET state = 'failed', finished_at = ?2, next_attempt_at = ?2, reply = ?3, mx = ?4
+                 WHERE id = ?1 AND state != 'failed'",
+                params![id as i64, now, reply, mx],
+            )?;
+            Ok(changed > 0)
+        })
+        .await
+    }
+
     /// Runs `work` on a connection, off the async threads, since SQLite blocks.
     async fn run<T: Send + 'static>(
         &self,
@@ -529,7 +560,7 @@ fn email(row: &rusqlite::Row) -> rusqlite::Result<(u64, Email)> {
 
 /// The columns [`outgoing`] reads, in its order.
 const OUTGOING: &str = "id, queued_at, mail_from, rcpt_to, message, state, attempts,
-    next_attempt_at, finished_at, reply, mx, tls";
+    next_attempt_at, finished_at, reply, mx, tls, token";
 
 /// A message to send with its ID, from a row of [`OUTGOING`].
 fn outgoing(row: &rusqlite::Row) -> rusqlite::Result<(u64, Outgoing)> {
@@ -547,6 +578,7 @@ fn outgoing(row: &rusqlite::Row) -> rusqlite::Result<(u64, Outgoing)> {
             reply: row.get(9)?,
             mx: row.get(10)?,
             tls: row.get(11)?,
+            token: row.get(12)?,
         },
     ))
 }
@@ -581,16 +613,21 @@ fn connect(path: &Path) -> rusqlite::Result<Connection> {
     // A write is on the disk before it returns, since the 250 that follows is a promise.
     connection.pragma_update(None, "synchronous", "FULL")?;
     connection.execute_batch(SCHEMA)?;
-    // A database made before oxploy kept the inboxes a message went to, or whether it is
-    // spam, gets the column.
-    for (column, kind) in [("delivered_to", "TEXT NOT NULL DEFAULT ''"), ("spam", "TEXT")] {
+    // A database made before oxploy kept the inboxes a message went to, whether it is
+    // spam, or the code of a return path, gets the column.
+    for (table, column, kind) in [
+        ("emails", "delivered_to", "TEXT NOT NULL DEFAULT ''"),
+        ("emails", "spam", "TEXT"),
+        ("outgoing", "token", "TEXT NOT NULL DEFAULT ''"),
+    ] {
         let has = connection
-            .prepare("SELECT 1 FROM pragma_table_info('emails') WHERE name = ?1")?
+            .prepare(&format!("SELECT 1 FROM pragma_table_info('{table}') WHERE name = ?1"))?
             .exists([column])?;
         if !has {
-            connection.execute_batch(&format!("ALTER TABLE emails ADD COLUMN {column} {kind}"))?;
+            connection.execute_batch(&format!("ALTER TABLE {table} ADD COLUMN {column} {kind}"))?;
         }
     }
+    connection.execute_batch("CREATE INDEX IF NOT EXISTS outgoing_token ON outgoing (token)")?;
     Ok(connection)
 }
 
@@ -724,6 +761,47 @@ mod tests {
         for suffix in ["", "-wal", "-shm"] {
             let _ = std::fs::remove_file(format!("{}{suffix}", path.display()));
         }
+    }
+
+    #[test]
+    fn a_database_made_before_return_paths_gets_their_column() {
+        let path = std::env::temp_dir().join(format!("oxploy-test-mail-old-outgoing-{}.db", std::process::id()));
+        let old = Connection::open(&path).unwrap();
+        old.execute_batch(
+            "CREATE TABLE outgoing (id INTEGER PRIMARY KEY AUTOINCREMENT, queued_at INTEGER NOT NULL, mail_from TEXT NOT NULL, rcpt_to TEXT NOT NULL, message BLOB NOT NULL, state TEXT NOT NULL, attempts INTEGER NOT NULL, next_attempt_at INTEGER NOT NULL, finished_at INTEGER, reply TEXT NOT NULL, mx TEXT NOT NULL, tls TEXT);
+             INSERT INTO outgoing (queued_at, mail_from, rcpt_to, message, state, attempts, next_attempt_at, reply, mx) VALUES (1, 'oi@example.com', 'ana@example.net', x'00', 'sent', 1, 1, '250 OK', 'mx');",
+        )
+        .unwrap();
+        drop(old);
+        let connection = connect(&path).unwrap();
+        let token: String = connection.query_row("SELECT token FROM outgoing", [], |row| row.get(0)).unwrap();
+        assert_eq!(token, "");
+        drop(connection);
+        for suffix in ["", "-wal", "-shm"] {
+            let _ = std::fs::remove_file(format!("{}{suffix}", path.display()));
+        }
+    }
+
+    #[tokio::test]
+    async fn a_message_sent_is_found_by_its_return_path_and_failed_once() {
+        let test = TestStore::new();
+        let ids = test
+            .store
+            .queue("oi@example.com".to_owned(), vec!["ana@example.net".to_owned(), "bia@example.net".to_owned()], b"Hi".to_vec(), 10)
+            .await
+            .unwrap();
+        let sent = test.store.latest_sent(10).await.unwrap();
+        let (tokens, ids_found): (Vec<String>, Vec<u64>) = sent.iter().map(|(id, row)| (row.token.clone(), *id)).unzip();
+        assert_ne!(tokens[0], tokens[1], "a code for each recipient");
+        let (id, found) = test.store.by_token(tokens[1].clone()).await.unwrap().unwrap();
+        assert_eq!((id, found.rcpt_to.as_str()), (ids_found[1], "ana@example.net"));
+        assert!(ids.contains(&id));
+        assert_eq!(test.store.by_token(String::new()).await.unwrap(), None, "no code finds nothing");
+
+        assert!(test.store.fail(id, "550 5.1.1 Gone".to_owned(), "mx.example.net".to_owned(), 20).await.unwrap());
+        assert!(!test.store.fail(id, "550 again".to_owned(), String::new(), 30).await.unwrap(), "once");
+        let (_, failed) = test.store.by_token(tokens[1].clone()).await.unwrap().unwrap();
+        assert_eq!((failed.state, failed.reply.as_str(), failed.finished_at), (OutgoingState::Failed, "550 5.1.1 Gone", Some(20)));
     }
 
     #[tokio::test]

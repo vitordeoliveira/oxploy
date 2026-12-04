@@ -15,13 +15,156 @@
 //! status code of RFC 3463 when it gives one, as in `550 5.1.1`: the number after the
 //! class says what about. `5.1.x` is the address, `5.2.x` its mailbox, `5.7.x` a policy,
 //! which is usually about the sending server rather than the address. See [`Failure`].
+//!
+//! Most refusals come while oxploy is still talking to the receiving server, since it
+//! delivers to it directly. Some come later: a server that took the message finds it
+//! cannot deliver it, and writes a delivery status notification (DSN, RFC 3464) back to
+//! the sender of the envelope, the return path. Each message oxploy sends has a return
+//! path of its own, `bounce+<token>@<domain>`, with a code no one can guess: a notice
+//! that comes back to it names the very message and recipient, which is called VERP.
+//! See [`read_report`]. The return path keeps to the domain of the mailbox, so SPF
+//! still checks that domain.
 
 use jiff::Timestamp;
 use jiff::tz::TimeZone;
 use mail_parser::MessageParser;
+use toasty::Db;
 
+use super::MailServer;
 use super::compose;
-use super::store::{Email, Outgoing};
+use super::store::{Email, MailStore, Outgoing};
+use crate::features::email::{self, Delivery};
+
+/// What the part before the `@` of a return path starts with, which no mailbox may.
+pub const RETURN_PREFIX: &str = "bounce+";
+
+/// How many hexadecimal digits the code of a return path has: 80 random bits.
+const TOKEN_LEN: usize = 20;
+
+/// A new code for the return path of a message to send.
+pub fn new_token() -> String {
+    let mut bytes = [0u8; TOKEN_LEN / 2];
+    getrandom::fill(&mut bytes).expect("the system provides random bytes");
+    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+/// The sender of `MAIL FROM` for `outgoing`: its return path, at the domain of the
+/// mailbox it comes from, or the mailbox itself for a message queued before return paths.
+pub fn return_path(outgoing: &Outgoing) -> String {
+    match outgoing.mail_from.rsplit_once('@') {
+        Some((_, domain)) if !outgoing.token.is_empty() => {
+            format!("{RETURN_PREFIX}{}@{domain}", outgoing.token)
+        }
+        _ => outgoing.mail_from.clone(),
+    }
+}
+
+/// The code of `address`, when it is a return path: `bounce+<token>@<domain>`.
+pub fn token_of(address: &str) -> Option<String> {
+    let (local, _) = address.rsplit_once('@')?;
+    let token = local.to_ascii_lowercase().strip_prefix(RETURN_PREFIX)?.to_owned();
+    (token.len() == TOKEN_LEN && token.chars().all(|c| c.is_ascii_hexdigit())).then_some(token)
+}
+
+/// Whether `local_part`, the part of an address before the `@`, is kept for return
+/// paths, so that no mailbox takes it.
+pub fn is_reserved(local_part: &str) -> bool {
+    local_part.to_ascii_lowercase().starts_with(RETURN_PREFIX)
+}
+
+/// What a delivery status notification says of a recipient it failed for good.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Report {
+    /// What the receiving server answered, or the status it gives.
+    pub reply: String,
+    /// The server that answered, or the one that wrote the notice.
+    pub mx: String,
+}
+
+/// What `message` says of a recipient it failed for good, when it is a delivery status
+/// notification, as RFC 3464 writes one: a `message/delivery-status` part, whose blocks
+/// of fields name each recipient with its `Action`, `Status` and `Diagnostic-Code`.
+/// `None` for any other message, such as an automatic reply, and for a notice that it
+/// was only delayed, or delivered.
+pub fn read_report(message: &[u8]) -> Option<Report> {
+    let parsed = MessageParser::default().parse(message)?;
+    let status = parsed.parts().find(|part| {
+        part.content_type().is_some_and(|kind| {
+            kind.ctype().eq_ignore_ascii_case("message")
+                && kind.subtype().is_some_and(|subtype| subtype.eq_ignore_ascii_case("delivery-status"))
+        })
+    })?;
+    let text = String::from_utf8_lossy(&status.decoded()).into_owned();
+    let blocks = blocks(&text);
+    let reporting = blocks.iter().find_map(|block| field(block, "reporting-mta"));
+    blocks.iter().find_map(|block| {
+        field(block, "action")
+            .filter(|action| action.eq_ignore_ascii_case("failed"))
+            .map(|_| Report {
+                reply: field(block, "diagnostic-code")
+                    .or_else(|| field(block, "status").map(|status| format!("Status {status}")))
+                    .unwrap_or_else(|| "The receiving side says it was not delivered".to_owned()),
+                mx: field(block, "remote-mta").or_else(|| reporting.clone()).unwrap_or_default(),
+            })
+    })
+}
+
+/// The blocks of fields of a `message/delivery-status` part, each a list of names in
+/// lowercase with their values, folded lines unfolded.
+fn blocks(text: &str) -> Vec<Vec<(String, String)>> {
+    let mut blocks = Vec::new();
+    let mut block: Vec<(String, String)> = Vec::new();
+    for line in text.lines() {
+        if line.trim().is_empty() {
+            if !block.is_empty() {
+                blocks.push(std::mem::take(&mut block));
+            }
+        } else if line.starts_with([' ', '\t']) {
+            if let Some((_, value)) = block.last_mut() {
+                value.push(' ');
+                value.push_str(line.trim());
+            }
+        } else if let Some((name, value)) = line.split_once(':') {
+            block.push((name.trim().to_ascii_lowercase(), value.trim().to_owned()));
+        }
+    }
+    if !block.is_empty() {
+        blocks.push(block);
+    }
+    blocks
+}
+
+/// The value of the field `name` in `block`, without the type before a `;`, as in
+/// `smtp; 550 5.1.1 …` or `dns; mx.example.com`.
+fn field(block: &[(String, String)], name: &str) -> Option<String> {
+    block
+        .iter()
+        .find(|(field, _)| field == name)
+        .map(|(_, value)| value.split_once(';').map_or(value.as_str(), |(_, rest)| rest).trim().to_owned())
+        .filter(|value| !value.is_empty())
+}
+
+/// The inbox that email to `address` goes to, if any: the mailbox's, a catch-all's, or
+/// one of the mail server's own.
+pub async fn inbox_of(db: &Db, host: &str, address: &str) -> toasty::Result<Option<String>> {
+    Ok(match email::delivery(db, host, address).await? {
+        Delivery::Mailbox(inbox) | Delivery::Server(inbox) | Delivery::CatchAll(inbox) => Some(inbox),
+        Delivery::NoSuchMailbox | Delivery::OtherDomain => None,
+    })
+}
+
+/// Writes into the inbox `outgoing` came from that it did not reach its recipient, as
+/// `mx` answered `reply`. An inbox gone since, or a mail server turned off, gets nothing.
+pub async fn tell(store: &MailStore, db: &Db, outgoing: &Outgoing, reply: &str, mx: &str) -> Result<(), String> {
+    let Ok(Some(server)) = MailServer::get_in(db).await else {
+        return Ok(());
+    };
+    let Some(inbox) = inbox_of(db, &server.host, &outgoing.mail_from).await.map_err(|error| error.to_string())? else {
+        return Ok(());
+    };
+    let notice = notice(&server.host, &inbox, outgoing, reply, mx, crate::features::project::now());
+    store.keep(notice).await.map(|_| ())
+}
 
 /// What a notice oxploy wrote itself holds in place of the address of the server that
 /// sent it.
@@ -213,6 +356,82 @@ mod tests {
         }
     }
 
+    /// A notice that a message to ana@example.net failed, as Gmail writes one.
+    const REPORT: &str = concat!(
+        "From: Mail Delivery Subsystem <mailer-daemon@googlemail.com>\r\n",
+        "To: bounce+0123456789abcdef0123@example.com\r\n",
+        "Subject: Delivery Status Notification (Failure)\r\n",
+        "Auto-Submitted: auto-replied\r\n",
+        "MIME-Version: 1.0\r\n",
+        "Content-Type: multipart/report; boundary=\"b1\"; report-type=delivery-status\r\n",
+        "\r\n",
+        "--b1\r\n",
+        "Content-Type: text/plain; charset=UTF-8\r\n",
+        "\r\n",
+        "Address not found\r\n",
+        "--b1\r\n",
+        "Content-Type: message/delivery-status\r\n",
+        "\r\n",
+        "Reporting-MTA: dns; googlemail.com\r\n",
+        "Received-From-MTA: dns; mail.example.com\r\n",
+        "\r\n",
+        "Final-Recipient: rfc822; ana@example.net\r\n",
+        "Action: failed\r\n",
+        "Status: 5.1.1\r\n",
+        "Remote-MTA: dns; mx.example.net. (192.0.2.7)\r\n",
+        "Diagnostic-Code: smtp; 550-5.1.1 The email account that you tried to reach does\r\n",
+        " not exist.\r\n",
+        "--b1--\r\n",
+    );
+
+    #[test]
+    fn a_notice_of_failure_is_read_and_anything_else_is_not() {
+        let report = read_report(REPORT.as_bytes()).unwrap();
+        assert_eq!(report.reply, "550-5.1.1 The email account that you tried to reach does not exist.");
+        assert_eq!(report.mx, "mx.example.net. (192.0.2.7)");
+        assert_eq!(Failure::of(&report.reply), Failure::NoSuchAddress);
+
+        // Only delayed, or no report at all, as an automatic reply.
+        let delayed = REPORT.replace("Action: failed", "Action: delayed");
+        assert_eq!(read_report(delayed.as_bytes()), None);
+        let vacation = "From: ana@example.net\r\nSubject: Out of office\r\nAuto-Submitted: auto-replied\r\n\r\nBack Monday.\r\n";
+        assert_eq!(read_report(vacation.as_bytes()), None);
+
+        // Without a Diagnostic-Code, the status says why.
+        let bare = REPORT.replace("Diagnostic-Code: smtp; 550-5.1.1 The email account that you tried to reach does\r\n not exist.\r\n", "");
+        assert_eq!(read_report(bare.as_bytes()).unwrap().reply, "Status 5.1.1");
+    }
+
+    #[test]
+    fn a_return_path_names_its_message_at_the_mailboxs_domain() {
+        let token = new_token();
+        assert_eq!(token.len(), TOKEN_LEN);
+        assert_ne!(token, new_token());
+        let outgoing = |token: &str| Outgoing {
+            queued_at: 0,
+            mail_from: "contato@example.com".to_owned(),
+            rcpt_to: "ana@example.net".to_owned(),
+            message: Vec::new(),
+            state: OutgoingState::Queued,
+            attempts: 0,
+            next_attempt_at: 0,
+            finished_at: None,
+            reply: String::new(),
+            mx: String::new(),
+            tls: None,
+            token: token.to_owned(),
+        };
+        let path = return_path(&outgoing(&token));
+        assert_eq!(path, format!("bounce+{token}@example.com"));
+        assert_eq!(token_of(&path.to_uppercase()), Some(token));
+        // A message queued before return paths keeps its mailbox.
+        assert_eq!(return_path(&outgoing("")), "contato@example.com");
+        for not_one in ["bounce+short@example.com", "bounce+0123456789abcdef012z@example.com", "contato@example.com"] {
+            assert_eq!(token_of(not_one), None, "{not_one}");
+        }
+        assert!(is_reserved("Bounce+anything") && !is_reserved("bounces"));
+    }
+
     #[test]
     fn a_notice_answers_the_message_in_the_inbox_it_came_from() {
         let sent = concat!(
@@ -235,6 +454,7 @@ mod tests {
             reply: String::new(),
             mx: String::new(),
             tls: None,
+            token: new_token(),
         };
         let reply = "550-5.1.1 The email account that you tried to reach does not exist.";
         let email = notice("mail.example.com", "contato@example.com", &outgoing, reply, "gmail-smtp-in.l.google.com", 1_796_000_100);

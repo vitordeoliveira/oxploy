@@ -33,7 +33,6 @@ use super::client::{self, Attempt};
 use super::dkim::DkimKey;
 use super::store::{Attempted, MailStore, Outgoing};
 use super::{MailServer, bounce, compose, records};
-use crate::features::email::{self, Delivery};
 use crate::features::project::now;
 
 pub use super::store::OutgoingState;
@@ -292,16 +291,7 @@ async fn work(shared: Arc<Shared>) {
 /// receiving server at `mx` answered `reply`. An inbox gone since, or a mail server
 /// turned off, gets nothing.
 async fn tell_sender(shared: &Shared, outgoing: &Outgoing, reply: &str, mx: &str) -> Result<(), String> {
-    let Ok(Some(server)) = MailServer::get_in(&shared.db).await else {
-        return Ok(());
-    };
-    let inbox = match email::delivery(&shared.db, &server.host, &outgoing.mail_from).await {
-        Ok(Delivery::Mailbox(inbox) | Delivery::Server(inbox) | Delivery::CatchAll(inbox)) => inbox,
-        Ok(_) => return Ok(()),
-        Err(error) => return Err(error.to_string()),
-    };
-    let notice = bounce::notice(&server.host, &inbox, outgoing, reply, mx, now());
-    shared.store.keep(notice).await.map(|_| ())
+    bounce::tell(&shared.store, &shared.db, outgoing, reply, mx).await
 }
 
 /// Where a message goes after an attempt that ended in `outcome`, at `now`.
@@ -430,7 +420,7 @@ async fn converse(
         helo,
         name,
         tls.then_some(&shared.tls),
-        &outgoing.mail_from,
+        &bounce::return_path(outgoing),
         &outgoing.rcpt_to,
         &outgoing.message,
     )
@@ -626,6 +616,7 @@ mod tests {
             reply: String::new(),
             mx: String::new(),
             tls: None,
+            token: String::new(),
         }
     }
 
@@ -771,7 +762,9 @@ mod tests {
 
         let kept = receiver.received().await.unwrap();
         assert_eq!(kept.len(), 1);
-        assert_eq!(kept[0].from, "ana@sender.example");
+        // The envelope's sender is the return path of that message, at the mailbox's domain.
+        assert!(kept[0].from.starts_with("bounce+") && kept[0].from.ends_with("@sender.example"), "{}", kept[0].from);
+        assert!(bounce::token_of(&kept[0].from).is_some());
         assert_eq!(kept[0].helo, "mail.sender.example");
         let message = String::from_utf8_lossy(&kept[0].message);
         assert!(

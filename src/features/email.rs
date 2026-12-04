@@ -25,6 +25,7 @@ use super::app_email::AppEmail;
 use super::domain::normalize_host;
 use super::inbox;
 use super::mail_server::MailServer;
+use super::mail_server::bounce;
 use super::mail_server::dkim::DkimKey;
 use super::mail_server::sender::{self, Sender};
 use super::project::now;
@@ -488,6 +489,11 @@ impl Mailbox {
                 local_part.trim()
             )));
         };
+        if bounce::is_reserved(&local) {
+            return Ok(Err(format!(
+                "{local} is kept for the return paths of what oxploy sends: pick another"
+            )));
+        }
         let address = format!("{local}@{}", domain.name);
         let mut db = db.clone();
         if Mailbox::filter_by_address(&address)
@@ -704,6 +710,14 @@ mod tests {
             Delivery::NoSuchMailbox => "no such mailbox",
             Delivery::OtherDomain => "other domain",
         }
+    }
+
+    #[tokio::test]
+    async fn no_mailbox_takes_a_return_path() {
+        let test = TestDb::new().await;
+        let domain = EmailDomain::add(&test.db, 1, "example.com").await.unwrap().unwrap();
+        assert!(Mailbox::add(&test.db, 1, domain.id, "bounce+0123456789abcdef0123").await.unwrap().is_err());
+        assert!(Mailbox::add(&test.db, 1, domain.id, "bounces").await.unwrap().is_ok());
     }
 
     #[tokio::test]

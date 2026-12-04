@@ -17,6 +17,11 @@
 //! [`authentication`](super::authentication). One that fails DMARC is refused, or kept
 //! as spam, when the domain of its `From` field asks so.
 //!
+//! A message to a return path, `bounce+<token>@<domain>`, is about a message this server
+//! sent: a notice that it was not delivered marks it failed and tells the inbox it came
+//! from, and anything else, such as an automatic reply, goes to that inbox. See
+//! [`bounce`](super::bounce).
+//!
 //! Once whoever runs the server picks a blocklist, each sending server's address is
 //! looked up in it as it connects: one it lists is refused there, or its messages kept as
 //! spam, as the server is set. See [`blocklist`](super::blocklist).
@@ -42,6 +47,7 @@ use topcoat::context::{Cx, app_context};
 use super::MailServer;
 use super::authentication::{self, Authentication, Disposition};
 use super::blocklist::{self, Answer};
+use super::bounce;
 use super::certificate::{CertificateStatus, Certificates};
 use super::smtp::{self, Envelope, Kept, Recipient, Screening};
 use super::store::{Email, MailStore};
@@ -353,6 +359,21 @@ impl smtp::Server for Session {
     }
 
     async fn recipient(&self, address: &str) -> Recipient {
+        // A return path is taken only for a message this server sent from its domain, and
+        // never by a catch-all.
+        if address.rsplit_once('@').is_some_and(|(local, _)| bounce::is_reserved(local)) {
+            let Some(token) = bounce::token_of(address) else {
+                return Recipient::NoSuchAddress;
+            };
+            return match self.shared.store.by_token(token).await {
+                Ok(Some((_, sent))) if same_domain(address, &sent.mail_from) => Recipient::Here,
+                Ok(_) => Recipient::NoSuchAddress,
+                Err(error) => {
+                    eprintln!("oxploy: could not look up the return path {address}: {error}");
+                    Recipient::Unknown
+                }
+            };
+        }
         match email::delivery(&self.shared.db, &self.host, address).await {
             Ok(Delivery::Mailbox(_) | Delivery::Server(_) | Delivery::CatchAll(_)) => Recipient::Here,
             Ok(Delivery::NoSuchMailbox) => Recipient::NoSuchAddress,
@@ -395,14 +416,37 @@ impl smtp::Server for Session {
         let mut message =
             trace(&envelope, &self.host, received_at, authentication.as_ref()).into_bytes();
         message.extend_from_slice(&envelope.data);
-        // The inbox of each recipient, as when it was taken, each once.
+        // The inbox of each recipient, as when it was taken, each once, and the messages
+        // this server sent whose return path it went to.
         let mut delivered_to: Vec<String> = Vec::new();
+        let mut returned = Vec::new();
         for address in &envelope.to {
+            if let Some(token) = bounce::token_of(address) {
+                if let Ok(Some(found)) = self.shared.store.by_token(token).await
+                    && !returned.iter().any(|(id, _)| *id == found.0)
+                {
+                    returned.push(found);
+                }
+                continue;
+            }
             if let Ok(Delivery::Mailbox(inbox) | Delivery::Server(inbox) | Delivery::CatchAll(inbox)) =
                 email::delivery(&self.shared.db, &self.host, address).await
                 && !delivered_to.contains(&inbox)
             {
                 delivered_to.push(inbox);
+            }
+        }
+        let report = if returned.is_empty() { None } else { bounce::read_report(&envelope.data) };
+        // What comes back that is no notice of failure, such as an automatic reply, goes to
+        // the inbox the message came from. A notice stays out of it: the inbox hears of
+        // the failure in plain words instead.
+        if report.is_none() {
+            for (_, sent) in &returned {
+                if let Ok(Some(inbox)) = bounce::inbox_of(&self.shared.db, &self.host, &sent.mail_from).await
+                    && !delivered_to.contains(&inbox)
+                {
+                    delivered_to.push(inbox);
+                }
             }
         }
         let email = Email {
@@ -415,13 +459,27 @@ impl smtp::Server for Session {
             delivered_to,
             spam,
         };
-        match self.shared.store.keep(email).await {
-            Ok(_) => Kept::Yes,
-            Err(error) => {
-                eprintln!("oxploy: could not keep an email: {error}");
-                Kept::Later
+        if let Err(error) = self.shared.store.keep(email).await {
+            eprintln!("oxploy: could not keep an email: {error}");
+            return Kept::Later;
+        }
+        // Once it is kept, so that a sender trying again does not count it twice.
+        if let Some(report) = &report {
+            for (id, sent) in &returned {
+                match self.shared.store.fail(*id, report.reply.clone(), report.mx.clone(), now()).await {
+                    Ok(true) => {
+                        if let Err(error) =
+                            bounce::tell(&self.shared.store, &self.shared.db, sent, &report.reply, &report.mx).await
+                        {
+                            eprintln!("oxploy: could not tell the sender an email failed: {error}");
+                        }
+                    }
+                    Ok(false) => {}
+                    Err(error) => eprintln!("oxploy: could not mark an email failed: {error}"),
+                }
             }
         }
+        Kept::Yes
     }
 }
 
@@ -452,6 +510,12 @@ impl Receiver {
         };
         self.shared.store.keep(email).await.unwrap()
     }
+}
+
+/// Whether `address` is at the domain of `other`, whatever their case.
+fn same_domain(address: &str, other: &str) -> bool {
+    let domain = |address: &str| address.rsplit_once('@').map(|(_, domain)| domain.trim_end_matches('.').to_ascii_lowercase());
+    domain(address).is_some() && domain(address) == domain(other)
 }
 
 /// The fields this server puts on top of a message it received at `host`, at
@@ -583,7 +647,7 @@ mod tests {
     use super::*;
     use crate::db::TestDb;
     use crate::features::email::{EmailDomain, Mailbox};
-    use crate::features::mail_server::store::TestStore;
+    use crate::features::mail_server::store::{Outgoing, OutgoingState, TestStore};
 
     /// A receiver on a free port of this machine, for the mailbox `oi@example.com`.
     async fn receiver(
@@ -761,6 +825,70 @@ mod tests {
             spam[0].spam.as_deref(),
             Some("It failed DMARC, and apple.com asks to quarantine what fails")
         );
+    }
+
+    #[tokio::test]
+    async fn a_notice_to_a_return_path_fails_its_message_and_tells_its_inbox() {
+        let (test, db) = (TestStore::new(), TestDb::new().await);
+        toasty::create!(MailServer {
+            host: "mail.example.com".to_owned(),
+            created_at: now(),
+        })
+        .exec(&mut db.db.clone())
+        .await
+        .unwrap();
+        let (receiver, port) = receiver(&test.store, &db.db, None).await;
+        // oi@ has a catch-all, which must not take a return path.
+        let domain = EmailDomain::find_of(&db.db, 1, 1).await.unwrap().unwrap();
+        let oi = Mailbox::find_of(&db.db, 1, 1).await.unwrap().unwrap();
+        domain.set_catch_all(&db.db, Some(&oi)).await.unwrap().unwrap();
+        let sent = concat!("From: oi@example.com\r\nTo: ana@example.net\r\nSubject: Hello\r\n", "Message-ID: <hello@example.com>\r\n\r\nHi\r\n");
+        let ids = test
+            .store
+            .queue("oi@example.com".to_owned(), vec!["ana@example.net".to_owned(), "bia@example.net".to_owned()], sent.as_bytes().to_vec(), now())
+            .await
+            .unwrap();
+        let rows = test.store.latest_sent(10).await.unwrap();
+        let row = |id: u64| rows.iter().find(|(found, _)| *found == id).unwrap().1.clone();
+        let (ana, bia) = (row(ids[0]), row(ids[1]));
+        let path = |row: &Outgoing| bounce::return_path(row);
+
+        // Gmail's notice that ana@ does not exist, to her message's return path.
+        let report = format!(
+            "From: Mail Delivery Subsystem <mailer-daemon@googlemail.com>\r\nTo: {}\r\nSubject: Delivery Status Notification (Failure)\r\nMIME-Version: 1.0\r\nContent-Type: multipart/report; boundary=\"b1\"; report-type=delivery-status\r\n\r\n--b1\r\nContent-Type: text/plain\r\n\r\nAddress not found\r\n--b1\r\nContent-Type: message/delivery-status\r\n\r\nReporting-MTA: dns; googlemail.com\r\n\r\nFinal-Recipient: rfc822; ana@example.net\r\nAction: failed\r\nStatus: 5.1.1\r\nDiagnostic-Code: smtp; 550 5.1.1 The email account that you tried to reach does not exist.\r\n--b1--\r\n.",
+            path(&ana)
+        );
+        let codes = talk(
+            port,
+            &[
+                "HELO mail-sor-f41.google.com",
+                "MAIL FROM:<>",
+                &format!("RCPT TO:<{}>", path(&ana)),
+                "RCPT TO:<bounce+ffffffffffffffffffff@example.com>",
+                &format!("RCPT TO:<{}>", path(&ana).replace("@example.com", "@elsewhere.example")),
+                "DATA",
+                &report,
+            ],
+        )
+        .await;
+        assert_eq!(codes, ["220", "250", "250", "250", "550", "550", "354", "250"], "an unknown code, or the wrong domain, is refused");
+
+        // An automatic reply to bia@'s return path is no notice: it goes to oi@'s inbox.
+        let vacation = "From: bia@example.net\r\nSubject: Out of office\r\nAuto-Submitted: auto-replied\r\n\r\nBack Monday.\r\n.";
+        let codes = talk(port, &["HELO mx.example.net", "MAIL FROM:<>", &format!("RCPT TO:<{}>", path(&bia)), "DATA", vacation]).await;
+        assert_eq!(codes.last().map(String::as_str), Some("250"));
+        receiver.stop().await;
+
+        let (_, failed) = test.store.by_token(ana.token.clone()).await.unwrap().unwrap();
+        assert_eq!(failed.state, OutgoingState::Failed);
+        assert_eq!(failed.reply, "550 5.1.1 The email account that you tried to reach does not exist.");
+        let (_, still) = test.store.by_token(bia.token.clone()).await.unwrap().unwrap();
+        assert_eq!(still.state, OutgoingState::Queued, "an automatic reply fails nothing");
+        // oi@ reads the notice of the failure in plain words, and the automatic reply, but
+        // not the raw report.
+        let inbox = receiver.received_at("oi@example.com", Folder::Inbox).await.unwrap();
+        let subjects: Vec<&str> = inbox.iter().filter_map(|message| message.subject.as_deref()).collect();
+        assert_eq!(subjects, ["Out of office", "Undelivered: Hello"]);
     }
 
     #[tokio::test]
