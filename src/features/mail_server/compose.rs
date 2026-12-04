@@ -98,7 +98,7 @@ pub fn message(draft: &Draft, key: &DkimKey, at: i64) -> Result<Vec<u8>, String>
 /// it starts so already.
 pub fn reply_subject(subject: &str) -> String {
     let subject = subject.trim();
-    if subject.len() >= 3 && subject[..3].eq_ignore_ascii_case("re:") {
+    if subject.get(..3).is_some_and(|start| start.eq_ignore_ascii_case("re:")) {
         subject.to_owned()
     } else {
         format!("Re: {subject}")
@@ -249,6 +249,8 @@ mod tests {
         assert_eq!(encoded("Hi\r\nBcc: x@evil.example"), "Hi  Bcc: x@evil.example");
         assert_eq!(reply_subject("RE: hello"), "RE: hello");
         assert_eq!(reply_subject(" hello "), "Re: hello");
+        assert_eq!(reply_subject("Orçamento"), "Re: Orçamento", "no letter cut in two");
+        assert_eq!(reply_subject("Ré"), "Re: Ré");
         assert_eq!(quoted("line\n\nnext\n", "Ana", "2026-12-03"), "\n\nOn 2026-12-03, Ana wrote:\n> line\n>\n> next\n");
     }
 }
