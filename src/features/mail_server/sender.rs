@@ -6,7 +6,9 @@
 //!
 //! A receiving server that says to try later (4xx), or that cannot be reached, gets the
 //! message again later: 5 minutes after, then twice as long each time, up to 3 hours
-//! apart, for 5 days, as RFC 5321 suggests. A refusal (5xx) is final.
+//! apart, for 5 days, as RFC 5321 suggests. A refusal (5xx) is final. Either way, a
+//! message that fails for good gets a notice in the inbox it came from: see
+//! [`bounce`](super::bounce).
 //!
 //! The mail server sends from its IPv4 address, the one whose PTR record names its
 //! hostname, and greets with that hostname, so the two match where receiving servers
@@ -30,7 +32,8 @@ use topcoat::context::{Cx, app_context};
 use super::client::{self, Attempt};
 use super::dkim::DkimKey;
 use super::store::{Attempted, MailStore, Outgoing};
-use super::{MailServer, compose, records};
+use super::{MailServer, bounce, compose, records};
+use crate::features::email::{self, Delivery};
 use crate::features::project::now;
 
 pub use super::store::OutgoingState;
@@ -253,10 +256,17 @@ async fn work(shared: Arc<Shared>) {
                         tokio::spawn(async move {
                             let outcome = deliver(&shared, &outgoing).await;
                             let attempted = next_step(&outgoing, outcome, now());
+                            let failed = (attempted.state == OutgoingState::Failed)
+                                .then(|| (attempted.reply.clone(), attempted.mx.clone()));
                             if let Err(error) = shared.store.record(id, attempted, now()).await {
                                 eprintln!(
                                     "oxploy: could not keep how sending an email went: {error}"
                                 );
+                            }
+                            if let Some((reply, mx)) = failed
+                                && let Err(error) = tell_sender(&shared, &outgoing, &reply, &mx).await
+                            {
+                                eprintln!("oxploy: could not tell the sender an email failed: {error}");
                             }
                             lock(&sending).remove(&id);
                             drop(permit);
@@ -276,6 +286,22 @@ async fn work(shared: Arc<Shared>) {
             () = tokio::time::sleep(Duration::from_secs(wait as u64)) => {}
         }
     }
+}
+
+/// Writes into the inbox `outgoing` came from that it did not reach its recipient, as the
+/// receiving server at `mx` answered `reply`. An inbox gone since, or a mail server
+/// turned off, gets nothing.
+async fn tell_sender(shared: &Shared, outgoing: &Outgoing, reply: &str, mx: &str) -> Result<(), String> {
+    let Ok(Some(server)) = MailServer::get_in(&shared.db).await else {
+        return Ok(());
+    };
+    let inbox = match email::delivery(&shared.db, &server.host, &outgoing.mail_from).await {
+        Ok(Delivery::Mailbox(inbox) | Delivery::Server(inbox) | Delivery::CatchAll(inbox)) => inbox,
+        Ok(_) => return Ok(()),
+        Err(error) => return Err(error.to_string()),
+    };
+    let notice = bounce::notice(&server.host, &inbox, outgoing, reply, mx, now());
+    shared.store.keep(notice).await.map(|_| ())
 }
 
 /// Where a message goes after an attempt that ended in `outcome`, at `now`.
@@ -298,7 +324,7 @@ fn next_step(outgoing: &Outgoing, outcome: Outcome, now: i64) -> Attempted {
         Outcome::Deferred { mx, reply } if now - outgoing.queued_at >= GIVE_UP => Attempted {
             state: OutgoingState::Failed,
             next_attempt_at: now,
-            reply: format!("Gave up after 5 days. The last attempt: {reply}"),
+            reply: format!("{}. The last attempt: {reply}", bounce::GAVE_UP),
             mx,
             tls: None,
         },
@@ -585,7 +611,7 @@ mod tests {
     use crate::db::TestDb;
     use crate::features::email::{EmailDomain, Mailbox};
     use crate::features::mail_server::receiver::Receiver;
-    use crate::features::mail_server::store::TestStore;
+    use crate::features::mail_server::store::{Folder, TestStore};
 
     fn queued(attempts: u32, queued_at: i64) -> Outgoing {
         Outgoing {
@@ -669,6 +695,9 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
+        // The sending side's mailbox, which hears of what failed.
+        let sending = EmailDomain::add(&db.db, 1, "sender.example").await.unwrap().unwrap();
+        Mailbox::add(&db.db, 1, sending.id, "ana").await.unwrap().unwrap();
         let port = std::net::TcpListener::bind("127.0.0.1:0")
             .unwrap()
             .local_addr()
@@ -725,6 +754,20 @@ mod tests {
             refused.reply,
             "550 No such address here: nobody@example.com"
         );
+
+        // The mailbox that sent it hears that it failed, in its inbox.
+        let mut notices = Vec::new();
+        for _ in 0..100 {
+            notices = test.store.latest_for("ana@sender.example".to_owned(), Folder::Inbox, 10).await.unwrap();
+            if !notices.is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert_eq!(notices.len(), 1, "one notice, for the one that failed");
+        let notice = String::from_utf8_lossy(&notices[0].1.message).into_owned();
+        assert!(notice.contains("Subject: Undelivered: Test email from oxploy\r\n"), "{notice}");
+        assert!(notice.contains("From: Mail Delivery System <postmaster@mail.sender.example>\r\n"), "{notice}");
 
         let kept = receiver.received().await.unwrap();
         assert_eq!(kept.len(), 1);

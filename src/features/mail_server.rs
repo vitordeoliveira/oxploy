@@ -11,7 +11,8 @@
 //! for who sent it: see [`authentication`].
 //!
 //! It sends email too: see [`sender`]. Each domain signs what it sends with a key of its
-//! own, see [`dkim`], and publishes the records of [`records`].
+//! own, see [`dkim`], and publishes the records of [`records`]. A message that does not
+//! reach someone gets a notice in the inbox it came from: see [`bounce`].
 //!
 //! Whoever runs the server may have it ask a blocklist about each sending server as it
 //! connects: see [`blocklist`].
@@ -42,6 +43,7 @@ use crate::db::db;
 
 pub mod authentication;
 pub mod blocklist;
+pub mod bounce;
 pub mod certificate;
 mod client;
 pub mod compose;

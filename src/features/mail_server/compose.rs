@@ -123,7 +123,7 @@ fn one_line(text: &str) -> String {
 
 /// `text` as a header field's value: as it is when it is printable ASCII, and otherwise
 /// in encoded words of UTF-8 in base64, on folded lines.
-fn encoded(text: &str) -> String {
+pub(super) fn encoded(text: &str) -> String {
     let text = one_line(text);
     if text.bytes().all(|byte| (0x20..0x7f).contains(&byte)) {
         return text;
@@ -155,12 +155,12 @@ pub(super) fn phrase(name: &str) -> String {
 }
 
 /// The fields of a part of type `kind` in UTF-8, in base64.
-fn part_head(kind: &str) -> String {
+pub(super) fn part_head(kind: &str) -> String {
     format!("Content-Type: {kind}; charset=utf-8\r\nContent-Transfer-Encoding: base64\r\n")
 }
 
 /// `text`, with its lines ended by CRLF, in base64 on lines of [`LINE`] characters.
-fn body(text: &str) -> String {
+pub(super) fn body(text: &str) -> String {
     let text = text.replace("\r\n", "\n").replace('\r', "\n").replace('\n', "\r\n");
     let encoded = STANDARD.encode(text.as_bytes());
     let mut lines = String::new();

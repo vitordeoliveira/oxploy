@@ -33,6 +33,7 @@ use crate::features::domain::Resolution;
 use crate::features::email::{self, MAX_ADDRESS, ServerMailboxMember};
 use crate::features::mail_server::authentication::{Authentication, Verdict};
 use crate::features::mail_server::blocklist;
+use crate::features::mail_server::bounce::WRITTEN_HERE;
 use crate::features::mail_server::certificate::CertificateStatus;
 use crate::features::mail_server::dkim::DkimKey;
 use crate::features::mail_server::receiver::{self, Listening, Received, Receiver};
@@ -672,7 +673,15 @@ pub(crate) async fn received_list(messages: &[Received], #[default] error: &str,
 /// reads its mailbox reads it, in their inbox.
 #[component]
 async fn received_message(message: &Received) -> Result<impl View> {
-    let sender = if message.from.is_empty() { "A bounce" } else { message.from.as_str() };
+    // A notice oxploy wrote itself, that a message did not reach someone.
+    let notice = message.peer == WRITTEN_HERE;
+    let sender = if notice {
+        "A notice from this server"
+    } else if message.from.is_empty() {
+        "A bounce"
+    } else {
+        message.from.as_str()
+    };
     let to = message.to.join(", ");
     let envelope_from = if message.from.is_empty() { "<>".to_owned() } else { message.from.clone() };
     let sent_by = format!("{} ({})", message.helo, message.peer);
@@ -701,18 +710,25 @@ async fn received_message(message: &Received) -> Result<impl View> {
                         <dt class="font-medium">"Spam"</dt>
                         <dd class="break-all text-amber-700 dark:text-amber-400">(why)</dd>
                     }
-                    <dt class="font-medium">"MAIL FROM"</dt>
-                    <dd class="font-mono break-all text-muted-foreground">(&envelope_from)</dd>
-                    <dt class="font-medium">"RCPT TO"</dt>
-                    <dd class="font-mono break-all text-muted-foreground">(&to)</dd>
-                    <dt class="font-medium">"Sent by"</dt>
-                    <dd class="font-mono break-all text-muted-foreground">(&sent_by)</dd>
-                    <dt class="font-medium">"Encryption"</dt>
-                    <dd class="font-mono break-all text-muted-foreground">(encryption)</dd>
-                    #[key(index)]
-                    for (index, (name, text, color)) in checks.iter().enumerate() {
-                        <dt class="font-medium">(name)</dt>
-                        <dd class=(format!("font-mono break-all {color}"))>(text)</dd>
+                    if notice {
+                        <dt class="font-medium">"Written by"</dt>
+                        <dd class="text-muted-foreground">"This server, to tell the mailbox that a message it sent did not reach someone. It never left the server."</dd>
+                        <dt class="font-medium">"To"</dt>
+                        <dd class="font-mono break-all text-muted-foreground">(&to)</dd>
+                    } else {
+                        <dt class="font-medium">"MAIL FROM"</dt>
+                        <dd class="font-mono break-all text-muted-foreground">(&envelope_from)</dd>
+                        <dt class="font-medium">"RCPT TO"</dt>
+                        <dd class="font-mono break-all text-muted-foreground">(&to)</dd>
+                        <dt class="font-medium">"Sent by"</dt>
+                        <dd class="font-mono break-all text-muted-foreground">(&sent_by)</dd>
+                        <dt class="font-medium">"Encryption"</dt>
+                        <dd class="font-mono break-all text-muted-foreground">(encryption)</dd>
+                        #[key(index)]
+                        for (index, (name, text, color)) in checks.iter().enumerate() {
+                            <dt class="font-medium">(name)</dt>
+                            <dd class=(format!("font-mono break-all {color}"))>(text)</dd>
+                        }
                     }
                     <dt class="font-medium">"Size"</dt>
                     <dd class="text-muted-foreground">(&size)</dd>
