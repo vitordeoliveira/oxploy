@@ -25,6 +25,10 @@
 //! Once whoever runs the server picks a blocklist, each sending server's address is
 //! looked up in it as it connects: one it lists is refused there, or its messages kept as
 //! spam, as the server is set. See [`blocklist`](super::blocklist).
+//!
+//! Once a message is kept, the members of each inbox it went to get a copy at their own
+//! address, and a member's reply to a copy, at `reply+<token>@<domain>`, is sent on to
+//! whoever wrote, as the inbox. See [`forward`](super::forward).
 
 use std::io;
 use std::net::{IpAddr, Ipv4Addr};
@@ -49,6 +53,8 @@ use super::authentication::{self, Authentication, Disposition};
 use super::blocklist::{self, Answer};
 use super::bounce;
 use super::certificate::{CertificateStatus, Certificates};
+use super::forward;
+use super::sender::Sender;
 use super::smtp::{self, Envelope, Kept, Recipient, Screening};
 use super::store::{Email, MailStore};
 pub use super::store::Folder;
@@ -135,6 +141,8 @@ struct Shared {
     /// Asks the blocklist, once one is picked. `None` when this server's DNS resolver
     /// cannot be set up.
     resolver: Option<TokioResolver>,
+    /// Sends the copies for the members of each inbox, and their replies.
+    sender: Sender,
     listening: Mutex<Listening>,
     /// The task that accepts connections, while it listens.
     task: tokio::sync::Mutex<Option<JoinHandle<()>>>,
@@ -142,9 +150,9 @@ struct Shared {
 
 impl Receiver {
     /// Listens for email when the mail server is on, as `db` says, with a certificate
-    /// from Let's Encrypt, whose checks `caddy` answers. The port is `OXPLOY_SMTP_PORT`,
-    /// or 25.
-    pub async fn start(db: &Db, caddy: Caddy) -> Receiver {
+    /// from Let's Encrypt, whose checks `caddy` answers, and has `sender` send the copies
+    /// for members. The port is `OXPLOY_SMTP_PORT`, or 25.
+    pub async fn start(db: &Db, caddy: Caddy, sender: Sender) -> Receiver {
         let port = std::env::var("OXPLOY_SMTP_PORT")
             .ok()
             .and_then(|value| value.parse().ok())
@@ -162,6 +170,7 @@ impl Receiver {
             db.clone(),
             Some(Certificates::start(caddy)),
             authenticator,
+            sender,
         );
         if let Ok(Some(server)) = MailServer::get_in(db).await {
             receiver.listen(&server.host).await;
@@ -169,14 +178,15 @@ impl Receiver {
         receiver
     }
 
-    /// A receiver that listens on `port` once told to, for the mailboxes in `db`, and
-    /// keeps messages in `store`.
+    /// A receiver that listens on `port` once told to, for the mailboxes in `db`, keeps
+    /// messages in `store`, and has `sender` send the copies for members.
     pub(super) fn new(
         port: u16,
         store: MailStore,
         db: Db,
         certificates: Option<Certificates>,
         authenticator: Option<MessageAuthenticator>,
+        sender: Sender,
     ) -> Receiver {
         Receiver {
             shared: Arc::new(Shared {
@@ -186,6 +196,7 @@ impl Receiver {
                 certificates,
                 authenticator,
                 resolver: super::resolver().ok(),
+                sender,
                 listening: Mutex::new(Listening::Off),
                 task: tokio::sync::Mutex::new(None),
             }),
@@ -359,14 +370,20 @@ impl smtp::Server for Session {
     }
 
     async fn recipient(&self, address: &str) -> Recipient {
-        // A return path is taken only for a message this server sent from its domain, and
-        // never by a catch-all.
+        // A return path is taken only for a message this server sent from its domain, the
+        // address members reply at only for a copy sent to one, and neither by a catch-all.
         if address.rsplit_once('@').is_some_and(|(local, _)| bounce::is_reserved(local)) {
-            let Some(token) = bounce::token_of(address) else {
-                return Recipient::NoSuchAddress;
+            let (token, of_copy) = match (bounce::token_of(address), forward::reply_token_of(address)) {
+                (Some(token), _) => (token, false),
+                (None, Some(token)) => (token, true),
+                (None, None) => return Recipient::NoSuchAddress,
             };
             return match self.shared.store.by_token(token).await {
-                Ok(Some((_, sent))) if same_domain(address, &sent.mail_from) => Recipient::Here,
+                Ok(Some((_, sent)))
+                    if same_domain(address, &sent.mail_from) && (!of_copy || sent.copy_of.is_some()) =>
+                {
+                    Recipient::Here
+                }
                 Ok(_) => Recipient::NoSuchAddress,
                 Err(error) => {
                     eprintln!("oxploy: could not look up the return path {address}: {error}");
@@ -392,6 +409,15 @@ impl smtp::Server for Session {
             }
             None => None,
         };
+        self.keep_checked(envelope, authentication).await
+    }
+}
+
+impl Session {
+    /// Keeps the message of `envelope`, of whose sender the checks found
+    /// `authentication`, unless its domain asks to reject it, or it is a reply to a copy
+    /// that its member did not send.
+    async fn keep_checked(&self, envelope: Envelope, authentication: Option<Authentication>) -> Kept {
         let disposition = authentication
             .as_ref()
             .map_or(Disposition::Deliver, Authentication::disposition);
@@ -416,16 +442,30 @@ impl smtp::Server for Session {
         let mut message =
             trace(&envelope, &self.host, received_at, authentication.as_ref()).into_bytes();
         message.extend_from_slice(&envelope.data);
-        // The inbox of each recipient, as when it was taken, each once, and the messages
-        // this server sent whose return path it went to.
+        // The inbox of each recipient, as when it was taken, each once, the messages this
+        // server sent whose return path it went to, and the copies it replies to.
         let mut delivered_to: Vec<String> = Vec::new();
         let mut returned = Vec::new();
+        let mut replied = Vec::new();
         for address in &envelope.to {
             if let Some(token) = bounce::token_of(address) {
                 if let Ok(Some(found)) = self.shared.store.by_token(token).await
                     && !returned.iter().any(|(id, _)| *id == found.0)
                 {
                     returned.push(found);
+                }
+                continue;
+            }
+            if let Some(token) = forward::reply_token_of(address) {
+                match self.shared.store.by_token(token).await {
+                    Ok(Some(found)) if found.1.copy_of.is_some() && !replied.iter().any(|(id, _)| *id == found.0) => {
+                        replied.push(found);
+                    }
+                    Ok(_) => {}
+                    Err(error) => {
+                        eprintln!("oxploy: could not look up the copy a reply answers: {error}");
+                        return Kept::Later;
+                    }
                 }
                 continue;
             }
@@ -436,6 +476,24 @@ impl smtp::Server for Session {
                 delivered_to.push(inbox);
             }
         }
+        // A member's reply to a copy goes on to whoever wrote, once the checks say the
+        // member sent it. Otherwise it is refused.
+        let mut answers = Vec::new();
+        for (_, copy) in &replied {
+            match forward::reply(&self.shared.sender, &self.host, copy, &envelope.data, authentication.as_ref()).await {
+                Ok(Some(answer)) => answers.push(answer),
+                Ok(None) => {}
+                Err(kept) => {
+                    if let Kept::Refused(why) = &kept {
+                        eprintln!("oxploy: refused a reply to a copy from {}: {why}", envelope.from);
+                    }
+                    return kept;
+                }
+            }
+        }
+        // What the members of each inbox get a copy of: what came for it, but not what
+        // comes back to a copy's return path, such as a member's out-of-office reply.
+        let mut copied_for = delivered_to.clone();
         let report = if returned.is_empty() { None } else { bounce::read_report(&envelope.data) };
         // What comes back that is no notice of failure, such as an automatic reply, goes to
         // the inbox the message came from. A notice stays out of it: the inbox hears of
@@ -445,7 +503,10 @@ impl smtp::Server for Session {
                 if let Ok(Some(inbox)) = bounce::inbox_of(&self.shared.db, &self.host, &sent.mail_from).await
                     && !delivered_to.contains(&inbox)
                 {
-                    delivered_to.push(inbox);
+                    delivered_to.push(inbox.clone());
+                    if sent.copy_of.is_none() && !copied_for.contains(&inbox) {
+                        copied_for.push(inbox);
+                    }
                 }
             }
         }
@@ -459,18 +520,31 @@ impl smtp::Server for Session {
             delivered_to,
             spam,
         };
-        if let Err(error) = self.shared.store.keep(email).await {
-            eprintln!("oxploy: could not keep an email: {error}");
-            return Kept::Later;
-        }
+        let copied = (email.spam.is_none() && !copied_for.is_empty()).then(|| email.clone());
+        let id = match self.shared.store.keep(email).await {
+            Ok(id) => id,
+            Err(error) => {
+                eprintln!("oxploy: could not keep an email: {error}");
+                return Kept::Later;
+            }
+        };
         // Once it is kept, so that a sender trying again does not count it twice.
+        for answer in answers {
+            if let Err(error) = self.shared.sender.send(&answer.from, vec![answer.to], answer.message).await {
+                eprintln!("oxploy: could not send on a member's reply: {error}");
+                return Kept::Later;
+            }
+        }
+        if let Some(copied) = copied
+            && let Err(error) = forward::copies(&self.shared.sender, &self.host, id, &copied, &copied_for).await
+        {
+            eprintln!("oxploy: could not send the members their copy of an email: {error}");
+        }
         if let Some(report) = &report {
             for (id, sent) in &returned {
                 match self.shared.store.fail(*id, report.reply.clone(), report.mx.clone(), now()).await {
                     Ok(true) => {
-                        if let Err(error) =
-                            bounce::tell(&self.shared.store, &self.shared.db, sent, &report.reply, &report.mx).await
-                        {
+                        if let Err(error) = bounce::tell(&self.shared.sender, sent, &report.reply, &report.mx).await {
                             eprintln!("oxploy: could not tell the sender an email failed: {error}");
                         }
                     }
@@ -489,9 +563,10 @@ pub use super::store::TestStore;
 #[cfg(test)]
 impl Receiver {
     /// A receiver that never listens and keeps messages in `store`, for the tests of
-    /// other modules.
+    /// other modules. The copies it queues for members wait, sent nowhere.
     pub fn for_tests(store: &TestStore, db: Db) -> Receiver {
-        Receiver::new(0, store.store.clone(), db, None, None)
+        let sender = Sender::nowhere(store.store.clone(), db.clone());
+        Receiver::new(0, store.store.clone(), db, None, None, sender)
     }
 
     /// Keeps `message` from `from`, as if received for the inboxes `to`, for the tests of
@@ -646,7 +721,7 @@ mod tests {
 
     use super::*;
     use crate::db::TestDb;
-    use crate::features::email::{EmailDomain, Mailbox};
+    use crate::features::email::{EmailDomain, Mailbox, MailboxMember};
     use crate::features::mail_server::store::{Outgoing, OutgoingState, TestStore};
     use crate::features::suppression::Suppression;
 
@@ -666,7 +741,7 @@ mod tests {
             .local_addr()
             .unwrap()
             .port();
-        let receiver = Receiver::new(port, store.clone(), db.clone(), None, authenticator);
+        let receiver = Receiver::new(port, store.clone(), db.clone(), None, authenticator, Sender::nowhere(store.clone(), db.clone()));
         receiver.listen("mail.example.com").await;
         assert_eq!(receiver.listening(), Listening::On);
         (receiver, port)
@@ -719,7 +794,7 @@ mod tests {
         assert!(TcpStream::connect(("127.0.0.1", port)).await.is_err());
 
         // A receiver started again, as after a restart, finds it in mail.db.
-        let again = Receiver::new(port, test.store.clone(), db.db.clone(), None, None);
+        let again = Receiver::new(port, test.store.clone(), db.db.clone(), None, None, Sender::nowhere(test.store.clone(), db.db.clone()));
         let received = again.received().await.unwrap();
         assert_eq!(received.len(), 1);
         assert_eq!(received[0].from, "ana@sender.example");
@@ -899,7 +974,7 @@ mod tests {
         let (test, db) = (TestStore::new(), TestDb::new().await);
         let domain = EmailDomain::add(&db.db, 1, "example.com").await.unwrap().unwrap();
         Mailbox::add(&db.db, 1, domain.id, "oi").await.unwrap().unwrap();
-        let receiver = Receiver::new(0, test.store.clone(), db.db.clone(), None, None);
+        let receiver = Receiver::new(0, test.store.clone(), db.db.clone(), None, None, Sender::nowhere(test.store.clone(), db.db.clone()));
         let session = Session {
             host: Arc::from("mail.example.com"),
             shared: receiver.shared.clone(),
@@ -915,6 +990,160 @@ mod tests {
         assert!(receiver.received_at("oi@example.com", Folder::Inbox).await.unwrap().is_empty());
         let spam = receiver.received_at("oi@example.com", Folder::Spam).await.unwrap();
         assert_eq!(spam[0].spam.as_deref(), Some("Listed in Spamhaus ZEN as an infected machine (XBL)"));
+    }
+
+    /// Every message queued, the oldest first.
+    async fn queued(store: &MailStore) -> Vec<Outgoing> {
+        let mut rows: Vec<Outgoing> = store.latest_sent(100).await.unwrap().into_iter().map(|(_, row)| row).collect();
+        rows.reverse();
+        rows
+    }
+
+    #[tokio::test]
+    async fn the_members_get_a_copy_and_their_replies_go_out_as_the_mailbox() {
+        let (test, db) = (TestStore::new(), TestDb::new().await);
+        toasty::create!(MailServer {
+            host: "mail.example.com".to_owned(),
+            created_at: now(),
+        })
+        .exec(&mut db.db.clone())
+        .await
+        .unwrap();
+        let domain = EmailDomain::add(&db.db, 1, "example.com").await.unwrap().unwrap();
+        let mut contato = Mailbox::add(&db.db, 1, domain.id, "contato").await.unwrap().unwrap();
+        contato.set_display_name(&db.db, "Porta Global").await.unwrap().unwrap();
+        let vitor = MailboxMember::add(&db.db, &contato, "Vitor@Gmail.com").await.unwrap().unwrap();
+        MailboxMember::add(&db.db, &contato, "bia@outlook.com").await.unwrap().unwrap();
+        MailboxMember::add(&db.db, &contato, "gone@outlook.com").await.unwrap().unwrap();
+        Suppression::add(&db.db, "contato@example.com", "gone@outlook.com", "550 5.1.1 Gone").await.unwrap();
+        let sender = Sender::nowhere(test.store.clone(), db.db.clone());
+        let receiver = Receiver::new(0, test.store.clone(), db.db.clone(), None, None, sender.clone());
+        let session = Session {
+            host: Arc::from("mail.example.com"),
+            shared: receiver.shared.clone(),
+        };
+
+        // Ana writes to contato@: each member gets a copy, but not the one whose address is
+        // on the suppression list.
+        let asked = concat!(
+            "From: Ana Souza <ana@cliente.example>\r\n",
+            "To: contato@example.com\r\n",
+            "Subject: Hello\r\n",
+            "Message-ID: <first@cliente.example>\r\n",
+            "\r\n",
+            "How much?\r\n",
+        );
+        let from_ana = |data: &str| Envelope {
+            from: "ana@cliente.example".to_owned(),
+            to: vec!["contato@example.com".to_owned()],
+            data: data.as_bytes().to_vec(),
+            ..gmail()
+        };
+        assert_eq!(session.keep_checked(from_ana(asked), None).await, Kept::Yes);
+        let rows = queued(&test.store).await;
+        let members: Vec<&str> = rows.iter().map(|row| row.rcpt_to.as_str()).collect();
+        assert_eq!(members, ["bia@outlook.com", "vitor@gmail.com"]);
+        let copy = rows[1].clone();
+        assert_eq!(copy.mail_from, "contato@example.com");
+        assert!(copy.copy_of.is_some());
+        let reply_to = forward::reply_address(&copy.token, "contato@example.com");
+        let text = String::from_utf8_lossy(&copy.message).into_owned();
+        assert!(text.contains("From: \"Ana Souza via Porta Global\" <contato@example.com>\r\n"), "{text}");
+        assert!(text.contains(&format!("Reply-To: \"Ana Souza\" <{reply_to}>\r\n")), "{text}");
+        assert!(sender.sent_by("contato@example.com").await.unwrap().is_empty(), "no copy shows under Sent");
+
+        // Nothing kept as spam, nothing that comes back marked as a copy from contato@, and
+        // nothing to whoever wrote it.
+        let spam = Envelope {
+            listed: Some("Listed in a blocklist".to_owned()),
+            ..from_ana(asked)
+        };
+        assert_eq!(session.keep_checked(spam, None).await, Kept::Yes);
+        let looped = format!("X-Oxploy-Forwarded: contato@example.com\r\n{asked}");
+        assert_eq!(session.keep_checked(from_ana(&looped), None).await, Kept::Yes);
+        let own = Envelope {
+            from: "vitor@gmail.com".to_owned(),
+            ..from_ana("From: vitor@gmail.com\r\nSubject: A note\r\n\r\nHi\r\n")
+        };
+        assert_eq!(session.keep_checked(own, None).await, Kept::Yes);
+        let members: Vec<String> = queued(&test.store).await[2..].iter().map(|row| row.rcpt_to.clone()).collect();
+        assert_eq!(members, ["bia@outlook.com"], "only bia gets what vitor wrote");
+
+        // The address to reply at is taken only for that copy, at its domain.
+        assert_eq!(smtp::Server::recipient(&session, &reply_to.to_uppercase()).await, Recipient::Here);
+        let elsewhere = reply_to.replace("@example.com", "@elsewhere.example");
+        assert_eq!(smtp::Server::recipient(&session, &elsewhere).await, Recipient::NoSuchAddress);
+        let unknown = "reply+ffffffffffffffffffff@example.com";
+        assert_eq!(smtp::Server::recipient(&session, unknown).await, Recipient::NoSuchAddress);
+
+        // Vitor replies in Gmail. Someone else's reply, one Gmail did not sign, or one that
+        // cannot be checked now, does not go out; nor does an out-of-office reply.
+        let replied = |from: &str| {
+            format!(
+                "From: Vitor <{from}>\r\nTo: \"Ana Souza\" <{reply_to}>\r\nSubject: Re: Hello\r\nIn-Reply-To: <first@cliente.example>\r\nReferences: <first@cliente.example>\r\n\r\nUS$ 100.\r\n"
+            )
+        };
+        let from_vitor = |data: String| Envelope {
+            from: "vitor@gmail.com".to_owned(),
+            to: vec![reply_to.clone()],
+            data: data.into_bytes(),
+            ..gmail()
+        };
+        let signed = |domain: &str| {
+            Some(Authentication {
+                spf: passed("gmail.com"),
+                dkim: vec![authentication::Signature {
+                    verdict: passed(domain),
+                    selector: "20230601".to_owned(),
+                }],
+                dmarc: passed("gmail.com"),
+                policy: "none".to_owned(),
+            })
+        };
+        let before = queued(&test.store).await.len();
+        let eve = session.keep_checked(from_vitor(replied("eve@gmail.com")), signed("gmail.com")).await;
+        assert!(matches!(eve, Kept::Refused(_)), "{eve:?}");
+        let unsigned = session.keep_checked(from_vitor(replied("vitor@gmail.com")), signed("evil.example")).await;
+        assert!(matches!(unsigned, Kept::Refused(_)), "{unsigned:?}");
+        assert_eq!(session.keep_checked(from_vitor(replied("vitor@gmail.com")), None).await, Kept::Later);
+        let away = format!("Auto-Submitted: auto-replied\r\n{}", replied("vitor@gmail.com"));
+        assert_eq!(session.keep_checked(from_vitor(away), signed("gmail.com")).await, Kept::Yes);
+        assert_eq!(queued(&test.store).await.len(), before);
+
+        // His own, signed by Gmail, goes to Ana from contato@, in the same conversation.
+        assert_eq!(session.keep_checked(from_vitor(replied("vitor@gmail.com")), signed("gmail.com")).await, Kept::Yes);
+        let rows = queued(&test.store).await;
+        assert_eq!(rows.len(), before + 1);
+        let answer = rows[before].clone();
+        assert_eq!(
+            (answer.mail_from.as_str(), answer.rcpt_to.as_str(), answer.copy_of),
+            ("contato@example.com", "ana@cliente.example", None)
+        );
+        let text = String::from_utf8_lossy(&answer.message).into_owned();
+        assert!(text.contains("From: \"Porta Global\" <contato@example.com>\r\n"), "{text}");
+        assert!(text.contains("To: \"Ana Souza\" <ana@cliente.example>\r\n"), "{text}");
+        assert!(text.contains("In-Reply-To: <first@cliente.example>\r\n"), "{text}");
+        assert!(!text.contains("vitor@gmail.com"), "{text}");
+        assert_eq!(sender.sent_by("contato@example.com").await.unwrap().len(), 1, "it shows under Sent");
+        let inbox = receiver.received_at("contato@example.com", Folder::Inbox).await.unwrap();
+        assert!(inbox.iter().all(|message| message.subject.as_deref() != Some("Re: Hello")), "the reply itself is in no inbox");
+
+        // Should it not reach Ana, the members hear of it too, but nobody hears of a copy
+        // that did not reach its member.
+        bounce::tell(&sender, &answer, "550 5.1.1 No such user", "mx.cliente.example").await.unwrap();
+        let rows = queued(&test.store).await;
+        let told: Vec<&str> = rows[before + 1..].iter().map(|row| row.rcpt_to.as_str()).collect();
+        assert_eq!(told, ["bia@outlook.com", "vitor@gmail.com"]);
+        let notice = String::from_utf8_lossy(&rows[before + 1].message).into_owned();
+        assert!(notice.contains("Subject: Undelivered: Re: Hello\r\n"), "{notice}");
+        assert!(!notice.contains("\r\nReply-To:"), "a notice has nobody to answer: {notice}");
+        bounce::tell(&sender, &copy, "550 5.1.1 No such user", "gmail-smtp-in.l.google.com").await.unwrap();
+        assert_eq!(queued(&test.store).await.len(), rows.len());
+
+        // Once he is no longer a member, his replies are refused.
+        vitor.remove(&db.db).await.unwrap();
+        let removed = session.keep_checked(from_vitor(replied("vitor@gmail.com")), signed("gmail.com")).await;
+        assert!(matches!(removed, Kept::Refused(_)), "{removed:?}");
     }
 
     fn gmail() -> Envelope {

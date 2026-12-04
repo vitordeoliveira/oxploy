@@ -32,7 +32,9 @@ use toasty::Db;
 
 use super::MailServer;
 use super::compose;
-use super::store::{Email, MailStore, Outgoing};
+use super::forward;
+use super::sender::Sender;
+use super::store::{Email, Outgoing};
 use crate::features::email::{self, Delivery};
 use crate::features::suppression::Suppression;
 
@@ -62,15 +64,23 @@ pub fn return_path(outgoing: &Outgoing) -> String {
 
 /// The code of `address`, when it is a return path: `bounce+<token>@<domain>`.
 pub fn token_of(address: &str) -> Option<String> {
+    code_after(address, RETURN_PREFIX)
+}
+
+/// The code of `address`, when the part before its `@` is `prefix` followed by one, as
+/// [`new_token`] makes them.
+pub(super) fn code_after(address: &str, prefix: &str) -> Option<String> {
     let (local, _) = address.rsplit_once('@')?;
-    let token = local.to_ascii_lowercase().strip_prefix(RETURN_PREFIX)?.to_owned();
+    let token = local.to_ascii_lowercase().strip_prefix(prefix)?.to_owned();
     (token.len() == TOKEN_LEN && token.chars().all(|c| c.is_ascii_hexdigit())).then_some(token)
 }
 
 /// Whether `local_part`, the part of an address before the `@`, is kept for return
-/// paths, so that no mailbox takes it.
+/// paths, or for the addresses members reply to copies at (see
+/// [`forward`](super::forward)), so that no mailbox takes it.
 pub fn is_reserved(local_part: &str) -> bool {
-    local_part.to_ascii_lowercase().starts_with(RETURN_PREFIX)
+    let local = local_part.to_ascii_lowercase();
+    local.starts_with(RETURN_PREFIX) || local.starts_with(forward::REPLY_PREFIX)
 }
 
 /// What a delivery status notification says of a recipient it failed for good.
@@ -156,8 +166,11 @@ pub async fn inbox_of(db: &Db, host: &str, address: &str) -> toasty::Result<Opti
 
 /// Writes into the inbox `outgoing` came from that it did not reach its recipient, as
 /// `mx` answered `reply`, and puts the recipient on the suppression list when it is gone.
-/// An inbox gone since, or a mail server turned off, gets nothing.
-pub async fn tell(store: &MailStore, db: &Db, outgoing: &Outgoing, reply: &str, mx: &str) -> Result<(), String> {
+/// The inbox's members get a copy of the notice, unless `outgoing` was itself a copy for
+/// one of them, which would only fail again. An inbox gone since, or a mail server
+/// turned off, gets nothing.
+pub async fn tell(sender: &Sender, outgoing: &Outgoing, reply: &str, mx: &str) -> Result<(), String> {
+    let db = sender.db();
     let Ok(Some(server)) = MailServer::get_in(db).await else {
         return Ok(());
     };
@@ -170,7 +183,11 @@ pub async fn tell(store: &MailStore, db: &Db, outgoing: &Outgoing, reply: &str, 
         return Ok(());
     };
     let notice = notice(&server.host, &inbox, outgoing, reply, mx, crate::features::project::now());
-    store.keep(notice).await.map(|_| ())
+    let id = sender.store().keep(notice.clone()).await?;
+    if outgoing.copy_of.is_none() {
+        forward::copies(sender, &server.host, id, &notice, &notice.delivered_to).await?;
+    }
+    Ok(())
 }
 
 /// What a notice oxploy wrote itself holds in place of the address of the server that
@@ -444,6 +461,7 @@ mod tests {
             mx: String::new(),
             tls: None,
             token: token.to_owned(),
+            copy_of: None,
         };
         let path = return_path(&outgoing(&token));
         assert_eq!(path, format!("bounce+{token}@example.com"));
@@ -479,6 +497,7 @@ mod tests {
             mx: String::new(),
             tls: None,
             token: new_token(),
+            copy_of: None,
         };
         let reply = "550-5.1.1 The email account that you tried to reach does not exist.";
         let email = notice("mail.example.com", "contato@example.com", &outgoing, reply, "gmail-smtp-in.l.google.com", 1_796_000_100);

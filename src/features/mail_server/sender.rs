@@ -92,6 +92,9 @@ pub struct Sent {
     pub tls: Option<String>,
     /// The message as it went out, which only an inbox shows.
     pub message: Vec<u8>,
+    /// Whether it is a copy of a message received, for a member of the inbox it went
+    /// to: see [`forward`](super::forward).
+    pub copy: bool,
 }
 
 /// The part of the mail server that sends email, shared by every request.
@@ -182,7 +185,39 @@ impl Sender {
     /// modules: what it queues waits, since port 9 of this machine takes nothing.
     #[cfg(test)]
     pub fn for_tests(store: &super::store::TestStore, db: Db) -> Sender {
-        Sender::new(store.store.clone(), db, None, Route::To(SocketAddr::from(([127, 0, 0, 1], 9))), None)
+        Sender::nowhere(store.store.clone(), db)
+    }
+
+    /// A sender that queues in `store` and delivers nowhere, for tests.
+    #[cfg(test)]
+    pub(super) fn nowhere(store: MailStore, db: Db) -> Sender {
+        Sender::new(store, db, None, Route::To(SocketAddr::from(([127, 0, 0, 1], 9))), None)
+    }
+
+    /// Where the messages to send wait.
+    pub(super) fn store(&self) -> &MailStore {
+        &self.shared.store
+    }
+
+    /// Where the mailboxes are.
+    pub(super) fn db(&self) -> &Db {
+        &self.shared.db
+    }
+
+    /// Has what was queued straight in the store sent at once.
+    pub(super) fn wake(&self) {
+        self.shared.wake.notify_one();
+    }
+
+    /// The DKIM key `domain` signs with, once its DKIM record holds it, as
+    /// [`may_send`] checks. A sender of a test, which delivers to a receiver of its own,
+    /// takes the key as published.
+    pub(super) async fn signing_key(&self, domain: &str) -> toasty::Result<Result<DkimKey, String>> {
+        match &self.shared.route {
+            Route::Mx => may_send(&self.shared.db, domain).await,
+            #[cfg(test)]
+            Route::To(_) => DkimKey::of(&self.shared.db, domain).await.map(Ok),
+        }
     }
 
     /// Returns the sender as registered on the router.
@@ -208,7 +243,8 @@ impl Sender {
     }
 
     /// The latest messages queued from `address`, a row for each recipient, the newest
-    /// first, or why they cannot be read.
+    /// first, without the copies of what it received for its members, or why they cannot
+    /// be read.
     pub async fn sent_by(&self, address: &str) -> Result<Vec<Sent>, String> {
         let rows = self.shared.store.latest_sent_by(address.to_owned(), super::receiver::INBOX).await?;
         Ok(rows.into_iter().map(|(id, row)| read(id, row)).collect())
@@ -237,6 +273,7 @@ fn read(id: u64, row: Outgoing) -> Sent {
         mx: row.mx,
         tls: row.tls,
         message: row.message,
+        copy: row.copy_of.is_some(),
     }
 }
 
@@ -303,8 +340,9 @@ async fn work(shared: Arc<Shared>) {
 /// Writes into the inbox `outgoing` came from that it did not reach its recipient, as the
 /// receiving server at `mx` answered `reply`. An inbox gone since, or a mail server
 /// turned off, gets nothing.
-async fn tell_sender(shared: &Shared, outgoing: &Outgoing, reply: &str, mx: &str) -> Result<(), String> {
-    bounce::tell(&shared.store, &shared.db, outgoing, reply, mx).await
+async fn tell_sender(shared: &Arc<Shared>, outgoing: &Outgoing, reply: &str, mx: &str) -> Result<(), String> {
+    let sender = Sender { shared: shared.clone() };
+    bounce::tell(&sender, outgoing, reply, mx).await
 }
 
 /// Where a message goes after an attempt that ended in `outcome`, at `now`.
@@ -630,6 +668,7 @@ mod tests {
             mx: String::new(),
             tls: None,
             token: String::new(),
+            copy_of: None,
         }
     }
 
@@ -709,7 +748,7 @@ mod tests {
             .local_addr()
             .unwrap()
             .port();
-        let receiver = Receiver::new(port, received.store.clone(), db.db.clone(), None, None);
+        let receiver = Receiver::new(port, received.store.clone(), db.db.clone(), None, None, Sender::nowhere(received.store.clone(), db.db.clone()));
         receiver.listen("mail.example.com").await;
 
         let sender = Sender::new(

@@ -4,8 +4,9 @@
 //! server's: see [`mail_server`](super::mail_server).
 //!
 //! A mailbox is an address that receives email, such as `sales@example.com`. Its
-//! members are people's addresses elsewhere, such as their Gmail, which will get a copy
-//! of what it receives and may reply as it, once oxploy forwards email.
+//! members are people's addresses elsewhere, such as their Gmail, which get a copy of
+//! what it receives and may reply from there as it: see
+//! [`forward`](super::mail_server::forward).
 //!
 //! Email comes in only for these mailboxes, and for `postmaster` at each domain, which
 //! RFC 5321 asks every mail server to take. A domain may also have a catch-all: one of
@@ -491,7 +492,7 @@ impl Mailbox {
         };
         if bounce::is_reserved(&local) {
             return Ok(Err(format!(
-                "{local} is kept for the return paths of what oxploy sends: pick another"
+                "{local} is kept for the return and reply addresses of what oxploy sends: pick another"
             )));
         }
         let address = format!("{local}@{}", domain.name);

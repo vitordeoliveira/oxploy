@@ -203,7 +203,7 @@ pub async fn page(cx: &Cx) -> Result<impl View> {
             }
             settings_card(
                 title: "Mailboxes",
-                text: "The addresses that receive email. Their members will get a copy of what each receives at their own address, such as a Gmail one, and reply from there, once oxploy forwards email. Until then, read it below.",
+                text: "The addresses that receive email. Their members get a copy of what each receives, except spam, at their own address, such as a Gmail or Outlook one. A member's reply from there goes out as the mailbox, so whoever wrote never sees the member's own address.",
                 if manages {
                 <form method="post" action=(&add_mailbox_url) class="flex flex-col gap-3 sm:flex-row sm:items-end">
                     field(

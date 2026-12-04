@@ -14,6 +14,9 @@
 //! own, see [`dkim`], and publishes the records of [`records`]. A message that does not
 //! reach someone gets a notice in the inbox it came from: see [`bounce`].
 //!
+//! The members of a mailbox get a copy of what it receives at their own address, and may
+//! reply from there as the mailbox: see [`forward`].
+//!
 //! Whoever runs the server may have it ask a blocklist about each sending server as it
 //! connects: see [`blocklist`].
 //!
@@ -48,6 +51,7 @@ pub mod certificate;
 mod client;
 pub mod compose;
 pub mod dkim;
+pub mod forward;
 pub mod receiver;
 pub mod records;
 pub mod sender;

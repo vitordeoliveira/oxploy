@@ -107,6 +107,16 @@ message, and an address a receiving server says does not exist goes on the suppr
 list, which nothing is sent to anymore until it is taken off on the Email or Mail server
 page, or a message to it is taken. The list holds for the whole server, or for the
 organization whose message bounced, as the Mail server page sets.
+The members of a mailbox, people's own addresses such as their Gmail or Outlook one, get a
+copy of what it receives, once its domain publishes its DKIM key: a message of its own,
+from the mailbox and signed by its domain, such as `"Ana Souza via Porta Global"
+<contato@example.com>`, with what the message said, its attachments and its Message-ID.
+Nothing in the Spam folder is copied. A member who replies from their own address writes to
+the copy's `Reply-To`, `reply+<token>@<domain>`, and oxploy sends the reply on to whoever
+wrote, as the mailbox and in the same conversation, so that they never see the member's
+address. oxploy takes such a reply only from the member the copy went to, while they still
+are one, signed by their provider with DKIM, as Gmail, Outlook, Yahoo and iCloud do. A
+notice that a reply did not arrive goes to the members too.
 A service without a domain the first time it deploys gets one at the server's public
 IPv4 address through [sslip.io](https://sslip.io), such as
 `shop-api.203-0-113-7.sslip.io`, over HTTPS, so it opens without a DNS record. oxploy

@@ -36,13 +36,16 @@ const BITS: usize = 2048;
 
 /// The fields a signature covers, when the message has them. Any of them changed on the
 /// way fails the signature, and one added later does too.
-const SIGNED: [&str; 8] = [
+const SIGNED: [&str; 11] = [
     "From",
     "To",
     "Cc",
+    "Reply-To",
     "Subject",
     "Date",
     "Message-ID",
+    "In-Reply-To",
+    "References",
     "MIME-Version",
     "Content-Type",
 ];

@@ -65,7 +65,10 @@ CREATE TABLE IF NOT EXISTS outgoing (
     tls TEXT,
     -- The code of its return path, bounce+<token>@<domain of mail_from>, which a notice
     -- that it was not delivered comes back to. Empty for a message queued before.
-    token TEXT NOT NULL DEFAULT ''
+    token TEXT NOT NULL DEFAULT '',
+    -- For a copy of a message received, sent to a member of the inbox it went to, the ID
+    -- of that message in emails. A reply to it comes back to reply+<token>.
+    copy_of INTEGER
 );
 
 CREATE INDEX IF NOT EXISTS outgoing_due ON outgoing (state, next_attempt_at);
@@ -132,6 +135,9 @@ pub struct Outgoing {
     /// The code of its return path, `bounce+<token>@<domain>`: see
     /// [`bounce`](super::bounce). Empty for a message queued before there were any.
     pub token: String,
+    /// For a copy of a message received, sent to a member of the inbox it went to, the
+    /// ID of that message: see [`forward`](super::forward).
+    pub copy_of: Option<u64>,
 }
 
 /// Where a message to send is.
@@ -324,6 +330,30 @@ impl MailStore {
         .await
     }
 
+    /// Queues `message`, a copy of the message of `copy_of` in `emails`, from the inbox at
+    /// `mail_from` to `rcpt_to`, one of its members, with `token` for its return path and
+    /// the address replies come back to. Returns its ID once it is on disk.
+    pub async fn queue_copy(
+        &self,
+        mail_from: String,
+        rcpt_to: String,
+        message: Vec<u8>,
+        token: String,
+        copy_of: u64,
+        queued_at: i64,
+    ) -> Result<u64, String> {
+        self.run(move |connection| {
+            connection.execute(
+                "INSERT INTO outgoing (queued_at, mail_from, rcpt_to, message, state, attempts,
+                     next_attempt_at, reply, mx, token, copy_of)
+                 VALUES (?1, ?2, ?3, ?4, 'queued', 0, ?1, '', '', ?5, ?6)",
+                params![queued_at, mail_from, rcpt_to, message, token, copy_of as i64],
+            )?;
+            Ok(connection.last_insert_rowid() as u64)
+        })
+        .await
+    }
+
     /// Takes up to `count` queued messages whose time came at `now`, the longest waiting
     /// first, and puts their next attempt `lease` seconds away meanwhile. Should oxploy
     /// stop while sending one, it is sent again then.
@@ -433,11 +463,13 @@ impl MailStore {
     }
 
     /// The latest `count` messages queued from `address`, a row for each recipient, the
-    /// newest first, each with its ID.
+    /// newest first, each with its ID. The copies of what it received, for its members,
+    /// are left out.
     pub async fn latest_sent_by(&self, address: String, count: usize) -> Result<Vec<(u64, Outgoing)>, String> {
         self.run(move |connection| {
             let mut statement = connection.prepare(&format!(
-                "SELECT {OUTGOING} FROM outgoing WHERE mail_from = ?1 COLLATE NOCASE ORDER BY id DESC LIMIT ?2"
+                "SELECT {OUTGOING} FROM outgoing WHERE mail_from = ?1 COLLATE NOCASE AND copy_of IS NULL
+                 ORDER BY id DESC LIMIT ?2"
             ))?;
             let rows = statement.query_map(params![address, count as i64], outgoing)?;
             rows.collect()
@@ -560,7 +592,7 @@ fn email(row: &rusqlite::Row) -> rusqlite::Result<(u64, Email)> {
 
 /// The columns [`outgoing`] reads, in its order.
 const OUTGOING: &str = "id, queued_at, mail_from, rcpt_to, message, state, attempts,
-    next_attempt_at, finished_at, reply, mx, tls, token";
+    next_attempt_at, finished_at, reply, mx, tls, token, copy_of";
 
 /// A message to send with its ID, from a row of [`OUTGOING`].
 fn outgoing(row: &rusqlite::Row) -> rusqlite::Result<(u64, Outgoing)> {
@@ -579,6 +611,7 @@ fn outgoing(row: &rusqlite::Row) -> rusqlite::Result<(u64, Outgoing)> {
             mx: row.get(10)?,
             tls: row.get(11)?,
             token: row.get(12)?,
+            copy_of: row.get::<_, Option<i64>>(13)?.map(|id| id as u64),
         },
     ))
 }
@@ -614,11 +647,12 @@ fn connect(path: &Path) -> rusqlite::Result<Connection> {
     connection.pragma_update(None, "synchronous", "FULL")?;
     connection.execute_batch(SCHEMA)?;
     // A database made before oxploy kept the inboxes a message went to, whether it is
-    // spam, or the code of a return path, gets the column.
+    // spam, the code of a return path, or what a copy is of, gets the column.
     for (table, column, kind) in [
         ("emails", "delivered_to", "TEXT NOT NULL DEFAULT ''"),
         ("emails", "spam", "TEXT"),
         ("outgoing", "token", "TEXT NOT NULL DEFAULT ''"),
+        ("outgoing", "copy_of", "INTEGER"),
     ] {
         let has = connection
             .prepare(&format!("SELECT 1 FROM pragma_table_info('{table}') WHERE name = ?1"))?

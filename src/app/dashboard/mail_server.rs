@@ -53,7 +53,7 @@ const BLOCKLIST_TEXT: &str = "A list of the addresses that send spam, which the 
 const SUPPRESSION_TEXT: &str = "The addresses a receiving server said do not exist, or whose domain receives no email. oxploy sends them nothing more: an app's message skips them, and the Inbox asks before writing to one. Sending to addresses that are gone is what bought lists do, and it costs the server's address its name with the big providers. An address leaves the list once a message to it is taken, or when you take it off.";
 
 /// What the server's own mailboxes are for, as their card says.
-const MAILBOXES_TEXT: &str = "They always receive email, with no domain or mailbox to make: other mail servers write to postmaster about a problem with this one, and people report spam sent from it to abuse. Their members will get a copy of what each receives, once oxploy forwards email. Send one an email to try the mail server, and it shows under Received.";
+const MAILBOXES_TEXT: &str = "They always receive email, with no domain or mailbox to make: other mail servers write to postmaster about a problem with this one, and people report spam sent from it to abuse. Their members get a copy of what each receives at their own address, and may reply from there as it. Send one an email to try the mail server, and it shows under Received.";
 
 #[page]
 pub async fn page(cx: &Cx) -> Result<impl View> {
@@ -697,6 +697,7 @@ async fn sent_message(message: &Sent) -> Result<impl View> {
         OutgoingState::Failed => ("Failed".to_owned(), "text-destructive"),
     };
     let when = message.finished_at.unwrap_or(message.queued_at);
+    let to = if message.copy { "copy for the member " } else { "to " };
     let none_yet = |text: &str| if text.is_empty() { "None yet".to_owned() } else { text.to_owned() };
     let server = none_yet(&message.mx);
     let reply = none_yet(&message.reply);
@@ -712,7 +713,7 @@ async fn sent_message(message: &Sent) -> Result<impl View> {
                 icon(data: iconify_icon!("lucide:chevron-right"), size: 14, attrs: attributes! { class="mt-1 shrink-0 transition-transform group-open:rotate-90" })
                 <div class="flex min-w-0 flex-1 flex-col gap-0.5">
                     <span class="truncate font-mono text-sm">(&message.from)</span>
-                    <span class="truncate font-mono text-xs text-muted-foreground">"to " (&message.to)</span>
+                    <span class="truncate font-mono text-xs text-muted-foreground">(to) (&message.to)</span>
                 </div>
                 <div class="flex shrink-0 flex-col items-end gap-0.5 text-xs">
                     <span class=(color)>(&status)</span>
