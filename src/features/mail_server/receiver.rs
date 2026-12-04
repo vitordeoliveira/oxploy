@@ -38,6 +38,7 @@ use super::authentication::{self, Authentication};
 use super::certificate::{CertificateStatus, Certificates};
 use super::smtp::{self, Envelope, Recipient};
 use super::store::{Email, MailStore};
+pub use super::store::Folder;
 use crate::features::caddy::Caddy;
 use crate::features::email::{self, Delivery};
 use crate::features::project::now;
@@ -98,6 +99,8 @@ pub struct Received {
     pub text: String,
     /// The message as it was kept.
     pub message: Vec<u8>,
+    /// Why it is spam, such as who marked it so, or `None` while it is not.
+    pub spam: Option<String>,
 }
 
 /// The part of the mail server that receives email, shared by every request.
@@ -213,10 +216,10 @@ impl Receiver {
             .collect())
     }
 
-    /// The latest messages received for `address`, the newest first, or why they cannot
-    /// be read.
-    pub async fn received_at(&self, address: &str) -> Result<Vec<Received>, String> {
-        let emails = self.shared.store.latest_for(address.to_owned(), INBOX).await?;
+    /// The latest messages in `folder` of the inbox at `address`, the newest first, or
+    /// why they cannot be read.
+    pub async fn received_at(&self, address: &str, folder: Folder) -> Result<Vec<Received>, String> {
+        let emails = self.shared.store.latest_for(address.to_owned(), folder, INBOX).await?;
         Ok(emails
             .into_iter()
             .map(|(id, email)| read(id, email))
@@ -228,6 +231,12 @@ impl Receiver {
     pub async fn received_in(&self, address: &str, id: u64) -> Result<Option<Received>, String> {
         let email = self.shared.store.one_for(address.to_owned(), id).await?;
         Ok(email.map(|email| read(id, email)))
+    }
+
+    /// Marks the message of `id` as spam, saying why, or as not spam with `None`, if it
+    /// went to the inbox at `address`. Returns whether it did, or why it cannot.
+    pub async fn set_spam(&self, address: &str, id: u64, spam: Option<String>) -> Result<bool, String> {
+        self.shared.store.set_spam(address.to_owned(), id, spam).await
     }
 
     /// Listens for email for the mail server at `host`, in place of any earlier listener,
@@ -355,6 +364,7 @@ impl smtp::Server for Session {
             rcpt_to: envelope.to,
             message,
             delivered_to,
+            spam: None,
         };
         match self.shared.store.keep(email).await {
             Ok(_) => true,
@@ -363,6 +373,35 @@ impl smtp::Server for Session {
                 false
             }
         }
+    }
+}
+
+#[cfg(test)]
+pub use super::store::TestStore;
+
+#[cfg(test)]
+impl Receiver {
+    /// A receiver that never listens and keeps messages in `store`, for the tests of
+    /// other modules.
+    pub fn for_tests(store: &TestStore, db: Db) -> Receiver {
+        Receiver::new(0, store.store.clone(), db, None, None)
+    }
+
+    /// Keeps `message` from `from`, as if received for the inboxes `to`, for the tests of
+    /// other modules. Returns its ID.
+    pub async fn keep_for_tests(&self, from: &str, to: &[&str], message: &str) -> u64 {
+        let to: Vec<String> = to.iter().map(|address| (*address).to_owned()).collect();
+        let email = Email {
+            received_at: now(),
+            peer: "192.0.2.1".to_owned(),
+            helo: "sender.example".to_owned(),
+            mail_from: from.to_owned(),
+            rcpt_to: to.clone(),
+            message: message.as_bytes().to_vec(),
+            delivered_to: to,
+            spam: None,
+        };
+        self.shared.store.keep(email).await.unwrap()
     }
 }
 
@@ -430,6 +469,7 @@ fn read(id: u64, email: Email) -> Received {
         sender,
         text,
         message: email.message,
+        spam: email.spam,
     }
 }
 
@@ -745,6 +785,7 @@ mod tests {
                 mail_from: "ana@example.com".to_owned(),
                 rcpt_to: vec!["oi@test.example.com".to_owned()],
                 delivered_to: Vec::new(),
+                spam: None,
                 message: concat!(
                     "Return-Path: <ana@example.com>\r\n",
                     "From: =?UTF-8?Q?Ana_Concei=C3=A7=C3=A3o?= <ana@example.com>\r\n",

@@ -183,6 +183,28 @@ pub async fn inboxes_of(db: &Db, user: &User) -> toasty::Result<Vec<Inbox>> {
     Ok(inboxes)
 }
 
+/// Moves the message of `id` in the inbox of `key`, which `user` reads, to its spam, or
+/// back with `spam` false. Spam holds for every inbox the message went to. Returns what is
+/// wrong instead: they do not read that inbox, or the message is not in it.
+pub async fn mark_spam(
+    db: &Db,
+    receiver: &Receiver,
+    user: &User,
+    key: &str,
+    id: u64,
+    spam: bool,
+) -> toasty::Result<Result<(), String>> {
+    let Some(inbox) = inboxes_of(db, user).await?.into_iter().find(|inbox| inbox.key() == key) else {
+        return Ok(Err("You do not read this mailbox".to_owned()));
+    };
+    let why = spam.then(|| format!("Marked as spam by {} {}", user.first_name, user.last_name));
+    Ok(match receiver.set_spam(&inbox.address, id, why).await {
+        Ok(true) => Ok(()),
+        Ok(false) => Err("The message is not in this mailbox".to_owned()),
+        Err(problem) => Err(format!("The message could not be moved: {problem}")),
+    })
+}
+
 /// The most people a message from the panel goes to, To and Cc together.
 pub const MAX_RECIPIENTS: usize = 20;
 
@@ -415,6 +437,7 @@ mod tests {
 
     use super::*;
     use crate::db::TestDb;
+    use crate::features::mail_server::receiver::{Folder, TestStore};
     use crate::features::user::{NewMember, NewUser};
 
     #[test]
@@ -548,5 +571,50 @@ mod tests {
         let aline_id = aline.id;
         assert!(aline.remove(&cx).await.unwrap());
         assert!(grants_of(db, aline_id).await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_reader_moves_a_message_to_spam_and_back() {
+        let test = TestDb::new().await;
+        let cx = CxTestBuilder::new().app_context(test.db.clone()).build();
+        let db = &test.db;
+        let member = NewMember {
+            first_name: "Aline",
+            last_name: "Oliveira",
+            email: "aline@example.com",
+            inbox: true,
+        };
+        let (aline, _) = User::add(&cx, &member).await.unwrap().unwrap();
+        let domain = EmailDomain::add(db, 1, "example.com").await.unwrap().unwrap();
+        let own = Mailbox::add(db, 1, domain.id, "aline").await.unwrap().unwrap();
+        let sales = Mailbox::add(db, 1, domain.id, "sales").await.unwrap().unwrap();
+        let store = TestStore::new();
+        let receiver = Receiver::for_tests(&store, db.clone());
+        let mine = receiver.keep_for_tests("bot@spam.example", &["aline@example.com"], "Subject: Win\r\n\r\nWin\r\n").await;
+        let theirs = receiver.keep_for_tests("ana@gmail.com", &["sales@example.com"], "Subject: Hi\r\n\r\nHi\r\n").await;
+        let own_key = format!("m{}", own.id);
+        let ids = async |folder: Folder| {
+            receiver
+                .received_at("aline@example.com", folder)
+                .await
+                .unwrap()
+                .into_iter()
+                .map(|message| (message.id, message.spam))
+                .collect::<Vec<_>>()
+        };
+
+        mark_spam(db, &receiver, &aline, &own_key, mine, true).await.unwrap().unwrap();
+        assert!(ids(Folder::Inbox).await.is_empty());
+        assert_eq!(ids(Folder::Spam).await, [(mine, Some("Marked as spam by Aline Oliveira".to_owned()))]);
+        mark_spam(db, &receiver, &aline, &own_key, mine, false).await.unwrap().unwrap();
+        assert_eq!(ids(Folder::Inbox).await, [(mine, None)]);
+
+        // Not in a mailbox she does not read, nor a message of another mailbox through hers.
+        let sales_key = format!("m{}", sales.id);
+        assert!(mark_spam(db, &receiver, &aline, &sales_key, theirs, true).await.unwrap().is_err());
+        assert!(mark_spam(db, &receiver, &aline, &own_key, theirs, true).await.unwrap().is_err());
+        give_mailbox(db, aline.id, &sales, Some(MailboxAccess::Read)).await.unwrap();
+        mark_spam(db, &receiver, &aline, &sales_key, theirs, true).await.unwrap().unwrap();
+        assert_eq!(receiver.received_at("sales@example.com", Folder::Spam).await.unwrap().len(), 1);
     }
 }

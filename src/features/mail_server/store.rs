@@ -34,7 +34,10 @@ CREATE TABLE IF NOT EXISTS emails (
     message BLOB NOT NULL,
     -- The inboxes it went to, one per line: the address of a mailbox, or of one of the
     -- mail server's own. Empty for a message kept before oxploy said.
-    delivered_to TEXT NOT NULL DEFAULT ''
+    delivered_to TEXT NOT NULL DEFAULT '',
+    -- Why it is spam, such as who marked it so, or NULL while it is not. It holds for
+    -- every inbox the message went to.
+    spam TEXT
 );
 
 CREATE TABLE IF NOT EXISTS outgoing (
@@ -84,6 +87,18 @@ pub struct Email {
     /// may be for an address without one, or of one of the mail server's own. Empty for
     /// a message kept before oxploy said, whose recipients name them.
     pub delivered_to: Vec<String>,
+    /// Why it is spam, such as who marked it so, or `None` while it is not. It holds for
+    /// every inbox it went to.
+    pub spam: Option<String>,
+}
+
+/// Where a message shows in the inboxes it went to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Folder {
+    /// With what they received.
+    Inbox,
+    /// Apart, as spam.
+    Spam,
 }
 
 /// A message to send, to one recipient, with how its delivery goes.
@@ -177,8 +192,8 @@ impl MailStore {
     pub async fn keep(&self, email: Email) -> Result<u64, String> {
         self.run(move |connection| {
             connection.execute(
-                "INSERT INTO emails (received_at, peer, helo, mail_from, rcpt_to, message, delivered_to)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                "INSERT INTO emails (received_at, peer, helo, mail_from, rcpt_to, message, delivered_to, spam)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
                 params![
                     email.received_at,
                     email.peer,
@@ -187,6 +202,7 @@ impl MailStore {
                     email.rcpt_to.join("\n"),
                     email.message,
                     email.delivered_to.join("\n"),
+                    email.spam,
                 ],
             )?;
             Ok(connection.last_insert_rowid() as u64)
@@ -237,14 +253,24 @@ impl MailStore {
         .await
     }
 
-    /// The latest `count` messages that went to the inbox at `address`, the newest
+    /// The latest `count` messages in `folder` of the inbox at `address`, the newest
     /// first, each with its ID. A message kept before oxploy said which inboxes it went
     /// to counts when one of its recipients is `address`.
-    pub async fn latest_for(&self, address: String, count: usize) -> Result<Vec<(u64, Email)>, String> {
+    pub async fn latest_for(
+        &self,
+        address: String,
+        folder: Folder,
+        count: usize,
+    ) -> Result<Vec<(u64, Email)>, String> {
         self.run(move |connection| {
             let mut ids = Vec::new();
-            let mut recipients = connection
-                .prepare("SELECT id, rcpt_to, delivered_to FROM emails ORDER BY id DESC")?;
+            let spam = match folder {
+                Folder::Inbox => "spam IS NULL",
+                Folder::Spam => "spam IS NOT NULL",
+            };
+            let mut recipients = connection.prepare(&format!(
+                "SELECT id, rcpt_to, delivered_to FROM emails WHERE {spam} ORDER BY id DESC"
+            ))?;
             let mut rows = recipients.query([])?;
             while ids.len() < count
                 && let Some(row) = rows.next()?
@@ -432,6 +458,34 @@ impl MailStore {
         .await
     }
 
+    /// Marks the message of `id` as spam, saying why, or as not spam with `None`, if it
+    /// went to the inbox at `address`, as [`latest_for`](Self::latest_for) counts it.
+    /// Returns whether it did.
+    pub async fn set_spam(&self, address: String, id: u64, spam: Option<String>) -> Result<bool, String> {
+        self.run(move |connection| {
+            let inboxes = connection
+                .query_row(
+                    "SELECT rcpt_to, delivered_to FROM emails WHERE id = ?1",
+                    [id as i64],
+                    |row| {
+                        let (to, delivered): (String, String) = (row.get(0)?, row.get(1)?);
+                        Ok(if delivered.is_empty() { to } else { delivered })
+                    },
+                )
+                .map(Some)
+                .or_else(|error| match error {
+                    rusqlite::Error::QueryReturnedNoRows => Ok(None),
+                    error => Err(error),
+                })?;
+            if !inboxes.is_some_and(|inboxes| inboxes.lines().any(|inbox| same_address(inbox, &address))) {
+                return Ok(false);
+            }
+            connection.execute("UPDATE emails SET spam = ?2 WHERE id = ?1", params![id as i64, spam])?;
+            Ok(true)
+        })
+        .await
+    }
+
     /// Runs `work` on a connection, off the async threads, since SQLite blocks.
     async fn run<T: Send + 'static>(
         &self,
@@ -446,7 +500,7 @@ impl MailStore {
 }
 
 /// The columns [`email`] reads, in its order.
-const COLUMNS: &str = "id, received_at, peer, helo, mail_from, rcpt_to, message, delivered_to";
+const COLUMNS: &str = "id, received_at, peer, helo, mail_from, rcpt_to, message, delivered_to, spam";
 
 /// A message with its ID, from a row of [`COLUMNS`].
 fn email(row: &rusqlite::Row) -> rusqlite::Result<(u64, Email)> {
@@ -468,6 +522,7 @@ fn email(row: &rusqlite::Row) -> rusqlite::Result<(u64, Email)> {
                 .lines()
                 .map(str::to_owned)
                 .collect(),
+            spam: row.get(8)?,
         },
     ))
 }
@@ -526,12 +581,15 @@ fn connect(path: &Path) -> rusqlite::Result<Connection> {
     // A write is on the disk before it returns, since the 250 that follows is a promise.
     connection.pragma_update(None, "synchronous", "FULL")?;
     connection.execute_batch(SCHEMA)?;
-    // A database made before oxploy kept the inboxes a message went to gets the column.
-    let has_delivered_to = connection
-        .prepare("SELECT 1 FROM pragma_table_info('emails') WHERE name = 'delivered_to'")?
-        .exists([])?;
-    if !has_delivered_to {
-        connection.execute_batch("ALTER TABLE emails ADD COLUMN delivered_to TEXT NOT NULL DEFAULT ''")?;
+    // A database made before oxploy kept the inboxes a message went to, or whether it is
+    // spam, gets the column.
+    for (column, kind) in [("delivered_to", "TEXT NOT NULL DEFAULT ''"), ("spam", "TEXT")] {
+        let has = connection
+            .prepare("SELECT 1 FROM pragma_table_info('emails') WHERE name = ?1")?
+            .exists([column])?;
+        if !has {
+            connection.execute_batch(&format!("ALTER TABLE emails ADD COLUMN {column} {kind}"))?;
+        }
     }
     Ok(connection)
 }
@@ -583,6 +641,7 @@ mod tests {
             rcpt_to: vec!["oi@example.com".to_owned(), "vendas@example.com".to_owned()],
             message: format!("Subject: {subject}\r\n\r\nHi\r\n").into_bytes(),
             delivered_to: Vec::new(),
+            spam: None,
         }
     }
 
@@ -602,7 +661,7 @@ mod tests {
         let older = test.store.keep(email("Older")).await.unwrap();
         let ids = async |address: &str| {
             test.store
-                .latest_for(address.to_owned(), 10)
+                .latest_for(address.to_owned(), Folder::Inbox, 10)
                 .await
                 .unwrap()
                 .into_iter()
@@ -612,6 +671,38 @@ mod tests {
         assert_eq!(ids("oi@example.com").await, [older, caught]);
         assert_eq!(ids("nobody@example.com").await, Vec::<u64>::new());
         assert_eq!(ids("vendas@example.com").await, [older]);
+    }
+
+    #[tokio::test]
+    async fn spam_shows_apart_in_the_inboxes_it_went_to() {
+        let test = TestStore::new();
+        let first = test.store.keep(email("First")).await.unwrap();
+        let second = test.store.keep(email("Second")).await.unwrap();
+        let ids = async |address: &str, folder: Folder| {
+            test.store
+                .latest_for(address.to_owned(), folder, 10)
+                .await
+                .unwrap()
+                .into_iter()
+                .map(|(id, email)| (id, email.spam))
+                .collect::<Vec<_>>()
+        };
+
+        let why = Some("Marked as spam by Ana".to_owned());
+        assert!(test.store.set_spam("oi@example.com".to_owned(), first, why.clone()).await.unwrap());
+        assert_eq!(ids("oi@example.com", Folder::Inbox).await, [(second, None)]);
+        assert_eq!(ids("oi@example.com", Folder::Spam).await, [(first, why.clone())]);
+        // The message is spam in every inbox it went to.
+        assert_eq!(ids("vendas@example.com", Folder::Spam).await, [(first, why)]);
+
+        // Only for an inbox it went to, and only a message that exists.
+        assert!(!test.store.set_spam("other@example.com".to_owned(), second, Some("No".to_owned())).await.unwrap());
+        assert!(!test.store.set_spam("oi@example.com".to_owned(), 999, Some("No".to_owned())).await.unwrap());
+        assert_eq!(ids("oi@example.com", Folder::Spam).await.len(), 1);
+
+        assert!(test.store.set_spam("vendas@example.com".to_owned(), first, None).await.unwrap());
+        assert_eq!(ids("oi@example.com", Folder::Inbox).await, [(second, None), (first, None)]);
+        assert!(ids("oi@example.com", Folder::Spam).await.is_empty());
     }
 
     #[test]
@@ -625,10 +716,10 @@ mod tests {
         .unwrap();
         drop(old);
         let connection = connect(&path).unwrap();
-        let delivered: String = connection
-            .query_row("SELECT delivered_to FROM emails", [], |row| row.get(0))
+        let (delivered, spam): (String, Option<String>) = connection
+            .query_row("SELECT delivered_to, spam FROM emails", [], |row| Ok((row.get(0)?, row.get(1)?)))
             .unwrap();
-        assert_eq!(delivered, "");
+        assert_eq!((delivered.as_str(), spam), ("", None));
         drop(connection);
         for suffix in ["", "-wal", "-shm"] {
             let _ = std::fs::remove_file(format!("{}{suffix}", path.display()));
@@ -691,7 +782,7 @@ mod tests {
                 .is_empty()
         );
 
-        let for_oi = test.store.latest_for("oi@example.com".to_owned(), 10).await.unwrap();
+        let for_oi = test.store.latest_for("oi@example.com".to_owned(), Folder::Inbox, 10).await.unwrap();
         assert_eq!(for_oi.iter().map(|(id, _)| *id).collect::<Vec<_>>(), [first]);
     }
 

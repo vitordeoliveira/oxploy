@@ -595,9 +595,9 @@ pub(crate) async fn received_list(messages: &[Received], #[default] error: &str,
     })
 }
 
-/// A message received, which opens to how it came in and whether its sender passed SPF,
-/// DKIM and DMARC. What it says is not shown: only whoever reads its mailbox reads it,
-/// in their inbox.
+/// A message received, which opens to how it came in, whether its sender passed SPF,
+/// DKIM and DMARC, and why it is spam if it is. What it says is not shown: only whoever
+/// reads its mailbox reads it, in their inbox.
 #[component]
 async fn received_message(message: &Received) -> Result<impl View> {
     let sender = if message.from.is_empty() { "A bounce" } else { message.from.as_str() };
@@ -616,10 +616,19 @@ async fn received_message(message: &Received) -> Result<impl View> {
                     <span class="truncate font-mono text-sm">(sender)</span>
                     <span class="truncate font-mono text-xs text-muted-foreground">"to " (&to)</span>
                 </div>
-                <span class="shrink-0 text-xs text-muted-foreground">created_at(seconds: message.at)</span>
+                <div class="flex shrink-0 flex-col items-end gap-0.5 text-xs">
+                    if message.spam.is_some() {
+                        <span class="rounded-full bg-amber-500/15 px-2 py-0.5 font-medium text-amber-700 dark:text-amber-400">"Spam"</span>
+                    }
+                    <span class="text-muted-foreground">created_at(seconds: message.at)</span>
+                </div>
             </summary>
             <div class="flex flex-col gap-3 border-t border-border px-4 py-3">
                 <dl class="grid grid-cols-1 gap-x-4 gap-y-1 text-xs sm:grid-cols-[8rem_minmax(0,1fr)]">
+                    if let Some(why) = &message.spam {
+                        <dt class="font-medium">"Spam"</dt>
+                        <dd class="break-all text-amber-700 dark:text-amber-400">(why)</dd>
+                    }
                     <dt class="font-medium">"MAIL FROM"</dt>
                     <dd class="font-mono break-all text-muted-foreground">(&envelope_from)</dd>
                     <dt class="font-medium">"RCPT TO"</dt>

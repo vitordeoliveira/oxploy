@@ -12,7 +12,7 @@ use topcoat::{
     icon::{icon, iconify::iconify_icon},
     router::{
         content::Form,
-        error::{RouterErrorExt, SeeOther, see_other},
+        error::{RouterErrorExt, SeeOther, bad_request, see_other},
         href, page, query_params, route,
     },
     view::{View, attributes, component, element_id, view},
@@ -30,14 +30,14 @@ use crate::features::inbox::{self, MAX_TEXT, MailboxAccess, Written, inboxes_of}
 use crate::features::mail_server::compose;
 use crate::features::mail_server::dkim::DkimKey;
 use crate::features::mail_server::records::{self, Dkim};
-use crate::features::mail_server::receiver::{INBOX, Received, Receiver};
+use crate::features::mail_server::receiver::{Folder, INBOX, Received, Receiver};
 use crate::features::mail_server::sender::{OutgoingState, Sender, Sent};
 use crate::features::time_zone;
 
 /// The page's address: the inbox it opens, by its key, such as `m12` or `postmaster`,
-/// the first without one; `sent` as the folder for what it sent; `new`, or the ID of a
-/// message to answer, to write; and a message that could not be sent, left by
-/// [`send`].
+/// the first without one; `sent` as the folder for what it sent, or `spam` for its spam;
+/// `new`, or the ID of a message to answer, to write; and a message that could not be
+/// sent, left by [`send`].
 #[query_params]
 struct InboxQuery {
     mailbox: Option<String>,
@@ -102,7 +102,9 @@ pub async fn page(cx: &Cx) -> Result<impl View> {
     let writes = sends && blocked.is_none();
     let sender_name = inbox.sender_name(&signed_in.user);
     let waiting = blocked.map(Check::Bad);
-    let sent_folder = param(|query| &query.folder).as_deref() == Some("sent");
+    let folder = param(|query| &query.folder);
+    let sent_folder = folder.as_deref() == Some("sent");
+    let spam_folder = folder.as_deref() == Some("spam");
     let here = href!(page).resolve(cx);
     let inbox_url = format!("{here}?mailbox={}", inbox.key());
 
@@ -143,7 +145,8 @@ pub async fn page(cx: &Cx) -> Result<impl View> {
             Err(error) => (Vec::new(), Vec::new(), error),
         }
     } else {
-        match Receiver::get(cx).received_at(&inbox.address).await {
+        let shown = if spam_folder { Folder::Spam } else { Folder::Inbox };
+        match Receiver::get(cx).received_at(&inbox.address, shown).await {
             Ok(messages) => (messages, Vec::new(), String::new()),
             Err(error) => (Vec::new(), Vec::new(), error),
         }
@@ -165,6 +168,9 @@ pub async fn page(cx: &Cx) -> Result<impl View> {
         .collect();
     let received_url = inbox_url.clone();
     let sent_url = format!("{inbox_url}&folder=sent");
+    let spam_url = format!("{inbox_url}&folder=spam");
+    let received_tab = !sent_folder && !spam_folder;
+    let mailbox_key = inbox.key();
     let new_url = format!("{inbox_url}&write=new");
     let (to_id, cc_id, subject_id, text_id) = (element_id(cx), element_id(cx), element_id(cx), element_id(cx));
     let tab = |active: bool| {
@@ -212,7 +218,8 @@ pub async fn page(cx: &Cx) -> Result<impl View> {
                         </div>
                         <div class="flex items-center gap-2">
                             <nav aria-label="Folder" class="flex items-center gap-1">
-                                <a href=(&received_url) class=(tab(!sent_folder)) aria-current=((!sent_folder).then_some("page"))>"Received"</a>
+                                <a href=(&received_url) class=(tab(received_tab)) aria-current=(received_tab.then_some("page"))>"Received"</a>
+                                <a href=(&spam_url) class=(tab(spam_folder)) aria-current=(spam_folder.then_some("page"))>"Spam"</a>
                                 <a href=(&sent_url) class=(tab(sent_folder)) aria-current=(sent_folder.then_some("page"))>"Sent"</a>
                             </nav>
                             if writes && writing.is_none() {
@@ -290,6 +297,10 @@ pub async fn page(cx: &Cx) -> Result<impl View> {
                                 sent_message(group: group)
                             }
                         </ul>
+                    } else if spam_folder && messages.is_empty() {
+                        <p class="rounded-xl border border-dashed border-border p-10 text-center text-sm text-muted-foreground">
+                            "No spam. What you mark as spam in " (&inbox.address) " shows here, apart from what it received."
+                        </p>
                     } else if messages.is_empty() {
                         <div class="flex flex-col items-center justify-center gap-3 rounded-xl border border-dashed border-border p-10 text-center">
                             <span class="flex size-12 items-center justify-center rounded-xl bg-primary/10 text-primary">
@@ -306,8 +317,9 @@ pub async fn page(cx: &Cx) -> Result<impl View> {
                             for message in &messages {
                                 inbox_message(
                                     message: message,
-                                    reply_url: if writes { format!("{inbox_url}&write={}", message.id) } else { String::new() },
-                                    waits: sends && !writes
+                                    mailbox: &mailbox_key,
+                                    reply_url: if writes && !spam_folder { format!("{inbox_url}&write={}", message.id) } else { String::new() },
+                                    waits: sends && !writes && !spam_folder
                                 )
                             }
                         </ul>
@@ -449,11 +461,12 @@ async fn sent_message(group: &SentGroup) -> Result<impl View> {
     })
 }
 
-/// A message, which opens to who sent it, when, and its text, with the message as it
-/// arrived under that, and the link that answers it when `reply_url` is one, shown but
-/// off while the mailbox `waits` to send.
+/// A message of the inbox of `mailbox`, which opens to who sent it, when, and its text,
+/// with the message as it arrived under that, the button that moves it to spam or back,
+/// and the link that answers it when `reply_url` is one, shown but off while the mailbox
+/// `waits` to send.
 #[component]
-async fn inbox_message(message: &Received, reply_url: String, waits: bool) -> Result<impl View> {
+async fn inbox_message(message: &Received, mailbox: &str, reply_url: String, waits: bool) -> Result<impl View> {
     let subject = message
         .subject
         .as_deref()
@@ -472,6 +485,10 @@ async fn inbox_message(message: &Received, reply_url: String, waits: bool) -> Re
         .to_string();
     let to = message.to.join(", ");
     let original: String = String::from_utf8_lossy(&message.message).chars().take(64 * 1024).collect();
+    let (spam_value, spam_label, spam_icon) = match message.spam {
+        Some(_) => ("no", "Not spam", iconify_icon!("lucide:inbox")),
+        None => ("yes", "Mark as spam", iconify_icon!("lucide:shield-alert")),
+    };
 
     Ok(view! {
         <li>
@@ -493,7 +510,18 @@ async fn inbox_message(message: &Received, reply_url: String, waits: bool) -> Re
                             <dd class="break-all text-muted-foreground">(&to)</dd>
                             <dt class="font-medium">"Date"</dt>
                             <dd class="text-muted-foreground">(&when)</dd>
+                            if let Some(why) = &message.spam {
+                                <dt class="font-medium">"Spam"</dt>
+                                <dd class="text-amber-700 dark:text-amber-400">(why)</dd>
+                            }
                         </dl>
+                        <div class="flex items-center gap-2">
+                        <form method="post" action=(href!(mark_spam))>
+                            <input type="hidden" name="mailbox" value=(mailbox)>
+                            <input type="hidden" name="id" value=(message.id.to_string())>
+                            <input type="hidden" name="spam" value=(spam_value)>
+                            button(variant: ButtonVariant::Ghost, size: ButtonSize::Sm, attrs: attributes! { type="submit" }, icon(data: spam_icon) (spam_label))
+                        </form>
                         if !reply_url.is_empty() {
                             <a href=(&reply_url) class=(button_variants(ButtonVariant::Outline, ButtonSize::Sm))>
                                 icon(data: iconify_icon!("lucide:reply"))
@@ -508,6 +536,7 @@ async fn inbox_message(message: &Received, reply_url: String, waits: bool) -> Re
                                 "Reply"
                             )
                         }
+                        </div>
                     </div>
                     <pre class="max-h-[32rem] overflow-y-auto rounded-md bg-muted/40 px-3 py-2 font-sans text-sm whitespace-pre-wrap break-words">(&message.text)</pre>
                     <details class="group/original rounded-md border border-border">
@@ -521,6 +550,29 @@ async fn inbox_message(message: &Received, reply_url: String, waits: bool) -> Re
             </details>
         </li>
     })
+}
+
+/// The form that moves a message of an inbox to its spam, or back.
+#[derive(Deserialize)]
+struct SpamForm {
+    mailbox: String,
+    id: u64,
+    /// `yes` to move it to spam, `no` to move it back.
+    spam: String,
+}
+
+/// Moves a message of one of the signed-in user's inboxes to its spam, or back, and
+/// shows the folder it came from.
+#[route(POST "./mark-spam")]
+async fn mark_spam(cx: &Cx, Form(form): Form<SpamForm>) -> Result<SeeOther> {
+    let (signed_in, _, _) = require_panel(cx).await?;
+    let spam = form.spam == "yes";
+    let marked = inbox::mark_spam(&db(cx), Receiver::get(cx), &signed_in.user, &form.mailbox, form.id, spam).await?;
+    if let Err(problem) = marked {
+        return Err(bad_request(problem).into());
+    }
+    let back = if spam { "" } else { "&folder=spam" };
+    Ok(see_other(format!("{}?mailbox={}{back}", href!(page).resolve(cx), form.mailbox)))
 }
 
 /// The form that sends a message from an inbox.
