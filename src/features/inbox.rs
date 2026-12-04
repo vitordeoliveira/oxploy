@@ -15,7 +15,7 @@ use super::email::{self, EmailDomain, Mailbox, SERVER_MAILBOXES};
 use super::mail_server::MailServer;
 use super::mail_server::compose::{self, Draft};
 use super::mail_server::receiver::Receiver;
-use super::mail_server::sender::{self, Sender};
+use super::mail_server::sender::{self, Author, Sender};
 use super::project::now;
 use super::suppression::Suppression;
 use super::user::User;
@@ -313,8 +313,12 @@ pub async fn send(
         Err(problem) => return Ok(Err(format!("The message could not be signed: {problem}"))),
     };
     let everyone: Vec<String> = to.into_iter().chain(cc).collect();
+    let author = Author {
+        answers: answered.as_ref().map(|answered| answered.id),
+        by: user.email.clone(),
+    };
     Ok(sender
-        .send(&inbox.address, everyone, message)
+        .send_by(&inbox.address, everyone, message, author)
         .await
         .map_err(|problem| format!("The message could not be queued: {problem}")))
 }

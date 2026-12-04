@@ -68,9 +68,6 @@ const DEFAULT_PORT: u16 = 25;
 /// How many of the latest messages are listed.
 pub const LISTED: usize = 20;
 
-/// How many messages an inbox lists.
-pub const INBOX: usize = 50;
-
 /// How many sending servers may talk to this one at once.
 const MAX_SESSIONS: usize = 32;
 
@@ -120,6 +117,16 @@ pub struct Received {
     pub message: Vec<u8>,
     /// Why it is spam, such as who marked it so, or `None` while it is not.
     pub spam: Option<String>,
+    /// Whether it carries files.
+    pub has_files: bool,
+}
+
+/// A page of an inbox's folder: its messages, the newest first, and how many it holds in
+/// all.
+#[derive(Debug)]
+pub struct Page {
+    pub messages: Vec<Received>,
+    pub total: usize,
 }
 
 /// The part of the mail server that receives email, shared by every request.
@@ -244,14 +251,59 @@ impl Receiver {
             .collect())
     }
 
-    /// The latest messages in `folder` of the inbox at `address`, the newest first, or
-    /// why they cannot be read.
+    /// The latest messages in `folder` of the inbox at `address`, the newest first, for
+    /// tests.
+    #[cfg(test)]
     pub async fn received_at(&self, address: &str, folder: Folder) -> Result<Vec<Received>, String> {
-        let emails = self.shared.store.latest_for(address.to_owned(), folder, INBOX).await?;
-        Ok(emails
-            .into_iter()
-            .map(|(id, email)| read(id, email))
-            .collect())
+        Ok(self.page_at(address, folder, 0, 50).await?.messages)
+    }
+
+    /// The messages of page `page` of `folder` of the inbox at `address`, `per_page` a
+    /// page, the first page 0, or why they cannot be read.
+    pub async fn page_at(&self, address: &str, folder: Folder, page: usize, per_page: usize) -> Result<Page, String> {
+        let ids = self.shared.store.inbox_ids(vec![address.to_owned()], folder).await?.remove(0);
+        let total = ids.len();
+        let shown: Vec<u64> = ids.into_iter().skip(page * per_page).take(per_page).collect();
+        let emails = self.shared.store.emails(shown).await?;
+        Ok(Page {
+            messages: emails.into_iter().map(|(id, email)| read(id, email)).collect(),
+            total,
+        })
+    }
+
+    /// How many messages of each inbox of `addresses` the person of `user_id` has not
+    /// read: in its inbox, and in its spam. Or why they cannot be counted.
+    pub async fn unread(&self, addresses: Vec<String>, user_id: u64) -> Result<Vec<(usize, usize)>, String> {
+        let read = self.shared.store.read_by(user_id).await?;
+        let inbox = self.shared.store.inbox_ids(addresses.clone(), Folder::Inbox).await?;
+        let spam = self.shared.store.inbox_ids(addresses, Folder::Spam).await?;
+        let count = |ids: &Vec<u64>| ids.iter().filter(|id| !read.contains(id)).count();
+        Ok(inbox.iter().zip(&spam).map(|(inbox, spam)| (count(inbox), count(spam))).collect())
+    }
+
+    /// The IDs of the messages the person of `user_id` read, or why they cannot be read.
+    pub async fn read_by(&self, user_id: u64) -> Result<std::collections::HashSet<u64>, String> {
+        self.shared.store.read_by(user_id).await
+    }
+
+    /// Marks the message of `id` read, or unread, for the person of `user_id`, if it went
+    /// to the inbox at `address`. Returns whether it did, or why it cannot.
+    pub async fn set_read(&self, address: &str, id: u64, user_id: u64, read: bool) -> Result<bool, String> {
+        if self.shared.store.one_for(address.to_owned(), id).await?.is_none() {
+            return Ok(false);
+        }
+        if read {
+            self.shared.store.mark_read(id, user_id, now()).await?;
+        } else {
+            self.shared.store.mark_unread(id, user_id).await?;
+        }
+        Ok(true)
+    }
+
+    /// Who read the message of `id` in the panel, by user ID, with when, the first first,
+    /// or why it cannot be read.
+    pub async fn readers(&self, id: u64) -> Result<Vec<(u64, i64)>, String> {
+        self.shared.store.readers(id).await
     }
 
     /// The message of `id`, if it went to the inbox at `address`, or why it cannot be
@@ -530,7 +582,7 @@ impl Session {
         };
         // Once it is kept, so that a sender trying again does not count it twice.
         for answer in answers {
-            if let Err(error) = self.shared.sender.send(&answer.from, vec![answer.to], answer.message).await {
+            if let Err(error) = self.shared.sender.send_by(&answer.from, vec![answer.to], answer.message, answer.author).await {
                 eprintln!("oxploy: could not send on a member's reply: {error}");
                 return Kept::Later;
             }
@@ -644,6 +696,9 @@ fn read(id: u64, email: Email) -> Received {
         .map(|text| text.chars().take(MAX_TEXT).collect())
         .unwrap_or_default();
     let trace = trace_of(&email.message);
+    let has_files = message
+        .as_ref()
+        .is_some_and(|message| message.attachments().any(|part| !(part.is_inline() && part.content_id().is_some())));
     Received {
         id,
         at: email.received_at,
@@ -658,6 +713,7 @@ fn read(id: u64, email: Email) -> Received {
         text,
         message: email.message,
         spam: email.spam,
+        has_files,
     }
 }
 

@@ -50,6 +50,7 @@ pub mod bounce;
 pub mod certificate;
 mod client;
 pub mod compose;
+pub mod content;
 pub mod dkim;
 pub mod forward;
 pub mod receiver;

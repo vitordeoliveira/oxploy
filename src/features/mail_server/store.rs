@@ -68,10 +68,24 @@ CREATE TABLE IF NOT EXISTS outgoing (
     token TEXT NOT NULL DEFAULT '',
     -- For a copy of a message received, sent to a member of the inbox it went to, the ID
     -- of that message in emails. A reply to it comes back to reply+<token>.
-    copy_of INTEGER
+    copy_of INTEGER,
+    -- For an answer, the ID in emails of the message it answers.
+    answers INTEGER,
+    -- Who wrote it: the email whoever sent it from the panel signs in with, or the
+    -- address of the member who answered a copy from their own. Empty for an app's.
+    sent_by TEXT NOT NULL DEFAULT ''
 );
 
 CREATE INDEX IF NOT EXISTS outgoing_due ON outgoing (state, next_attempt_at);
+
+-- Who read each message in the panel: a row for each person, by their user ID in the
+-- panel's database. Marking it unread takes the row away.
+CREATE TABLE IF NOT EXISTS reads (
+    email_id INTEGER NOT NULL,
+    user_id INTEGER NOT NULL,
+    read_at INTEGER NOT NULL,
+    PRIMARY KEY (email_id, user_id)
+);
 ";
 
 /// A message received, with what the sending server said of it.
@@ -138,6 +152,32 @@ pub struct Outgoing {
     /// For a copy of a message received, sent to a member of the inbox it went to, the
     /// ID of that message: see [`forward`](super::forward).
     pub copy_of: Option<u64>,
+    /// For an answer, the ID of the message it answers.
+    pub answers: Option<u64>,
+    /// Who wrote it: the email whoever sent it from the panel signs in with, or the
+    /// address of the member who answered a copy from their own. Empty for an app's.
+    pub sent_by: String,
+}
+
+/// Who wrote a message to send, and what it answers.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Author {
+    /// The message it answers, by its ID in `emails`.
+    pub answers: Option<u64>,
+    /// The email whoever sent it from the panel signs in with, or the address of the
+    /// member who answered a copy from their own. Empty for an app's.
+    pub by: String,
+}
+
+/// An answer to a message received, as the Inbox tells it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Answered {
+    /// The message it answers, by its ID in `emails`.
+    pub email_id: u64,
+    /// Who wrote it: see [`Author::by`].
+    pub by: String,
+    /// When it was queued, in seconds since the Unix epoch.
+    pub at: i64,
 }
 
 /// Where a message to send is.
@@ -266,41 +306,11 @@ impl MailStore {
     }
 
     /// The latest `count` messages in `folder` of the inbox at `address`, the newest
-    /// first, each with its ID. A message kept before oxploy said which inboxes it went
-    /// to counts when one of its recipients is `address`.
-    pub async fn latest_for(
-        &self,
-        address: String,
-        folder: Folder,
-        count: usize,
-    ) -> Result<Vec<(u64, Email)>, String> {
-        self.run(move |connection| {
-            let mut ids = Vec::new();
-            let spam = match folder {
-                Folder::Inbox => "spam IS NULL",
-                Folder::Spam => "spam IS NOT NULL",
-            };
-            let mut recipients = connection.prepare(&format!(
-                "SELECT id, rcpt_to, delivered_to FROM emails WHERE {spam} ORDER BY id DESC"
-            ))?;
-            let mut rows = recipients.query([])?;
-            while ids.len() < count
-                && let Some(row) = rows.next()?
-            {
-                let to: String = row.get(1)?;
-                let delivered: String = row.get(2)?;
-                let inboxes = if delivered.is_empty() { to } else { delivered };
-                if inboxes.lines().any(|inbox| same_address(inbox, &address)) {
-                    ids.push(row.get::<_, i64>(0)?);
-                }
-            }
-            let mut message =
-                connection.prepare(&format!("SELECT {COLUMNS} FROM emails WHERE id = ?1"))?;
-            ids.into_iter()
-                .map(|id| message.query_row([id], email))
-                .collect()
-        })
-        .await
+    /// first, each with its ID, as [`inbox_ids`](Self::inbox_ids) counts them.
+    #[cfg(test)]
+    pub async fn latest_for(&self, address: String, folder: Folder, count: usize) -> Result<Vec<(u64, Email)>, String> {
+        let ids = self.inbox_ids(vec![address], folder).await?.remove(0);
+        self.emails(ids.into_iter().take(count).collect()).await
     }
 
     /// Queues `message` from `mail_from` to each of `rcpt_to`, to be sent at once, and
@@ -312,15 +322,28 @@ impl MailStore {
         message: Vec<u8>,
         queued_at: i64,
     ) -> Result<Vec<u64>, String> {
+        self.queue_by(mail_from, rcpt_to, message, queued_at, Author::default()).await
+    }
+
+    /// Queues `message` as [`queue`](Self::queue) does, written by `author`.
+    pub async fn queue_by(
+        &self,
+        mail_from: String,
+        rcpt_to: Vec<String>,
+        message: Vec<u8>,
+        queued_at: i64,
+        author: Author,
+    ) -> Result<Vec<u64>, String> {
         self.run(move |connection| {
             let transaction = connection.unchecked_transaction()?;
             let mut ids = Vec::new();
+            let answers = author.answers.map(|id| id as i64);
             for recipient in rcpt_to {
                 transaction.execute(
                     "INSERT INTO outgoing (queued_at, mail_from, rcpt_to, message, state, attempts,
-                         next_attempt_at, reply, mx, token)
-                     VALUES (?1, ?2, ?3, ?4, 'queued', 0, ?1, '', '', ?5)",
-                    params![queued_at, mail_from, recipient, message, super::bounce::new_token()],
+                         next_attempt_at, reply, mx, token, answers, sent_by)
+                     VALUES (?1, ?2, ?3, ?4, 'queued', 0, ?1, '', '', ?5, ?6, ?7)",
+                    params![queued_at, mail_from, recipient, message, super::bounce::new_token(), answers, author.by],
                 )?;
                 ids.push(transaction.last_insert_rowid() as u64);
             }
@@ -462,21 +485,6 @@ impl MailStore {
         .await
     }
 
-    /// The latest `count` messages queued from `address`, a row for each recipient, the
-    /// newest first, each with its ID. The copies of what it received, for its members,
-    /// are left out.
-    pub async fn latest_sent_by(&self, address: String, count: usize) -> Result<Vec<(u64, Outgoing)>, String> {
-        self.run(move |connection| {
-            let mut statement = connection.prepare(&format!(
-                "SELECT {OUTGOING} FROM outgoing WHERE mail_from = ?1 COLLATE NOCASE AND copy_of IS NULL
-                 ORDER BY id DESC LIMIT ?2"
-            ))?;
-            let rows = statement.query_map(params![address, count as i64], outgoing)?;
-            rows.collect()
-        })
-        .await
-    }
-
     /// The message of `id`, if it went to the inbox at `address`, as
     /// [`latest_for`](Self::latest_for) counts it.
     pub async fn one_for(&self, address: String, id: u64) -> Result<Option<Email>, String> {
@@ -520,6 +528,167 @@ impl MailStore {
             }
             connection.execute("UPDATE emails SET spam = ?2 WHERE id = ?1", params![id as i64, spam])?;
             Ok(true)
+        })
+        .await
+    }
+
+    /// The IDs of the messages in `folder` of each inbox of `addresses`, in their order,
+    /// the newest first. A message kept before oxploy said which inboxes it went to counts
+    /// when one of its recipients is the inbox's address.
+    pub async fn inbox_ids(&self, addresses: Vec<String>, folder: Folder) -> Result<Vec<Vec<u64>>, String> {
+        self.run(move |connection| {
+            let spam = match folder {
+                Folder::Inbox => "spam IS NULL",
+                Folder::Spam => "spam IS NOT NULL",
+            };
+            let mut found = vec![Vec::new(); addresses.len()];
+            let mut recipients = connection.prepare(&format!(
+                "SELECT id, rcpt_to, delivered_to FROM emails WHERE {spam} ORDER BY id DESC"
+            ))?;
+            let mut rows = recipients.query([])?;
+            while let Some(row) = rows.next()? {
+                let to: String = row.get(1)?;
+                let delivered: String = row.get(2)?;
+                let inboxes = if delivered.is_empty() { to } else { delivered };
+                for (index, address) in addresses.iter().enumerate() {
+                    if inboxes.lines().any(|inbox| same_address(inbox, address)) {
+                        found[index].push(row.get::<_, i64>(0)? as u64);
+                    }
+                }
+            }
+            Ok(found)
+        })
+        .await
+    }
+
+    /// The messages of `ids`, in their order, each with its ID. One gone is left out.
+    pub async fn emails(&self, ids: Vec<u64>) -> Result<Vec<(u64, Email)>, String> {
+        self.run(move |connection| {
+            let mut statement = connection.prepare(&format!("SELECT {COLUMNS} FROM emails WHERE id = ?1"))?;
+            let mut found = Vec::new();
+            for id in ids {
+                if let Some(email) = statement.query_map([id as i64], email)?.next().transpose()? {
+                    found.push(email);
+                }
+            }
+            Ok(found)
+        })
+        .await
+    }
+
+    /// The IDs of the messages the person of `user_id` read.
+    pub async fn read_by(&self, user_id: u64) -> Result<std::collections::HashSet<u64>, String> {
+        self.run(move |connection| {
+            let mut statement = connection.prepare("SELECT email_id FROM reads WHERE user_id = ?1")?;
+            let ids = statement.query_map([user_id as i64], |row| Ok(row.get::<_, i64>(0)? as u64))?;
+            ids.collect()
+        })
+        .await
+    }
+
+    /// Notes that the person of `user_id` read the message of `email_id` at `at`, unless
+    /// they had already.
+    pub async fn mark_read(&self, email_id: u64, user_id: u64, at: i64) -> Result<(), String> {
+        self.run(move |connection| {
+            connection.execute(
+                "INSERT OR IGNORE INTO reads (email_id, user_id, read_at) VALUES (?1, ?2, ?3)",
+                params![email_id as i64, user_id as i64, at],
+            )?;
+            Ok(())
+        })
+        .await
+    }
+
+    /// Marks the message of `email_id` unread for the person of `user_id`.
+    pub async fn mark_unread(&self, email_id: u64, user_id: u64) -> Result<(), String> {
+        self.run(move |connection| {
+            connection.execute(
+                "DELETE FROM reads WHERE email_id = ?1 AND user_id = ?2",
+                params![email_id as i64, user_id as i64],
+            )?;
+            Ok(())
+        })
+        .await
+    }
+
+    /// Who read the message of `email_id`, by user ID, with when, the first first.
+    pub async fn readers(&self, email_id: u64) -> Result<Vec<(u64, i64)>, String> {
+        self.run(move |connection| {
+            let mut statement =
+                connection.prepare("SELECT user_id, read_at FROM reads WHERE email_id = ?1 ORDER BY read_at")?;
+            let readers = statement.query_map([email_id as i64], |row| Ok((row.get::<_, i64>(0)? as u64, row.get(1)?)))?;
+            readers.collect()
+        })
+        .await
+    }
+
+    /// The answers to the messages of `ids`, each once for all its recipients, the
+    /// oldest first.
+    pub async fn answers_to(&self, ids: Vec<u64>) -> Result<Vec<Answered>, String> {
+        self.run(move |connection| {
+            let mut statement = connection.prepare(
+                "SELECT DISTINCT answers, sent_by, queued_at FROM outgoing WHERE answers = ?1 ORDER BY queued_at",
+            )?;
+            let mut found = Vec::new();
+            for id in ids {
+                let rows = statement.query_map([id as i64], |row| {
+                    Ok(Answered {
+                        email_id: row.get::<_, i64>(0)? as u64,
+                        by: row.get(1)?,
+                        at: row.get(2)?,
+                    })
+                })?;
+                for row in rows {
+                    found.push(row?);
+                }
+            }
+            Ok(found)
+        })
+        .await
+    }
+
+    /// The `count` messages queued from `address` after the first `skip`, a row for each
+    /// recipient, the newest first, each with its ID, without the copies of what it
+    /// received for its members, and how many rows there are in all.
+    pub async fn sent_page_by(
+        &self,
+        address: String,
+        skip: usize,
+        count: usize,
+    ) -> Result<(Vec<(u64, Outgoing)>, usize), String> {
+        self.run(move |connection| {
+            let total: i64 = connection.query_row(
+                "SELECT COUNT(*) FROM outgoing WHERE mail_from = ?1 COLLATE NOCASE AND copy_of IS NULL",
+                [&address],
+                |row| row.get(0),
+            )?;
+            let mut statement = connection.prepare(&format!(
+                "SELECT {OUTGOING} FROM outgoing WHERE mail_from = ?1 COLLATE NOCASE AND copy_of IS NULL
+                 ORDER BY id DESC LIMIT ?2 OFFSET ?3"
+            ))?;
+            let rows = statement.query_map(params![address, count as i64, skip as i64], outgoing)?;
+            Ok((rows.collect::<rusqlite::Result<_>>()?, total as usize))
+        })
+        .await
+    }
+
+    /// The rows queued from `address` with the one of `id`: the same message, a row for
+    /// each recipient, the first first. Empty when `address` did not send it, or it is a
+    /// copy for a member.
+    pub async fn sent_group(&self, address: String, id: u64) -> Result<Vec<(u64, Outgoing)>, String> {
+        self.run(move |connection| {
+            let mut one = connection.prepare(&format!(
+                "SELECT {OUTGOING} FROM outgoing WHERE id = ?1 AND mail_from = ?2 COLLATE NOCASE AND copy_of IS NULL"
+            ))?;
+            let Some((_, first)) = one.query_map(params![id as i64, address], outgoing)?.next().transpose()? else {
+                return Ok(Vec::new());
+            };
+            let mut together = connection.prepare(&format!(
+                "SELECT {OUTGOING} FROM outgoing
+                 WHERE mail_from = ?1 COLLATE NOCASE AND queued_at = ?2 AND message = ?3 AND copy_of IS NULL ORDER BY id"
+            ))?;
+            let rows = together.query_map(params![address, first.queued_at, first.message], outgoing)?;
+            rows.collect()
         })
         .await
     }
@@ -592,7 +761,7 @@ fn email(row: &rusqlite::Row) -> rusqlite::Result<(u64, Email)> {
 
 /// The columns [`outgoing`] reads, in its order.
 const OUTGOING: &str = "id, queued_at, mail_from, rcpt_to, message, state, attempts,
-    next_attempt_at, finished_at, reply, mx, tls, token, copy_of";
+    next_attempt_at, finished_at, reply, mx, tls, token, copy_of, answers, sent_by";
 
 /// A message to send with its ID, from a row of [`OUTGOING`].
 fn outgoing(row: &rusqlite::Row) -> rusqlite::Result<(u64, Outgoing)> {
@@ -612,6 +781,8 @@ fn outgoing(row: &rusqlite::Row) -> rusqlite::Result<(u64, Outgoing)> {
             tls: row.get(11)?,
             token: row.get(12)?,
             copy_of: row.get::<_, Option<i64>>(13)?.map(|id| id as u64),
+            answers: row.get::<_, Option<i64>>(14)?.map(|id| id as u64),
+            sent_by: row.get(15)?,
         },
     ))
 }
@@ -647,12 +818,15 @@ fn connect(path: &Path) -> rusqlite::Result<Connection> {
     connection.pragma_update(None, "synchronous", "FULL")?;
     connection.execute_batch(SCHEMA)?;
     // A database made before oxploy kept the inboxes a message went to, whether it is
-    // spam, the code of a return path, or what a copy is of, gets the column.
+    // spam, the code of a return path, what a copy is of, or what an answer answers and
+    // who wrote it, gets the column.
     for (table, column, kind) in [
         ("emails", "delivered_to", "TEXT NOT NULL DEFAULT ''"),
         ("emails", "spam", "TEXT"),
         ("outgoing", "token", "TEXT NOT NULL DEFAULT ''"),
         ("outgoing", "copy_of", "INTEGER"),
+        ("outgoing", "answers", "INTEGER"),
+        ("outgoing", "sent_by", "TEXT NOT NULL DEFAULT ''"),
     ] {
         let has = connection
             .prepare(&format!("SELECT 1 FROM pragma_table_info('{table}') WHERE name = ?1"))?
@@ -661,7 +835,10 @@ fn connect(path: &Path) -> rusqlite::Result<Connection> {
             connection.execute_batch(&format!("ALTER TABLE {table} ADD COLUMN {column} {kind}"))?;
         }
     }
-    connection.execute_batch("CREATE INDEX IF NOT EXISTS outgoing_token ON outgoing (token)")?;
+    connection.execute_batch(
+        "CREATE INDEX IF NOT EXISTS outgoing_token ON outgoing (token);
+         CREATE INDEX IF NOT EXISTS outgoing_answers ON outgoing (answers);",
+    )?;
     Ok(connection)
 }
 
@@ -714,6 +891,51 @@ mod tests {
             delivered_to: Vec::new(),
             spam: None,
         }
+    }
+
+    #[tokio::test]
+    async fn each_person_reads_on_their_own_and_sees_who_answered() {
+        let test = TestStore::new();
+        let to_oi = |subject: &str| Email {
+            delivered_to: vec!["oi@example.com".to_owned()],
+            ..email(subject)
+        };
+        let first = test.store.keep(to_oi("One")).await.unwrap();
+        let second = test.store.keep(to_oi("Two")).await.unwrap();
+        let ids = test
+            .store
+            .inbox_ids(vec!["oi@example.com".to_owned(), "vendas@example.com".to_owned()], Folder::Inbox)
+            .await
+            .unwrap();
+        assert_eq!(ids, [vec![second, first], vec![]]);
+
+        test.store.mark_read(first, 7, 100).await.unwrap();
+        test.store.mark_read(first, 7, 200).await.unwrap();
+        test.store.mark_read(first, 8, 150).await.unwrap();
+        assert_eq!(test.store.read_by(7).await.unwrap(), std::collections::HashSet::from([first]));
+        assert_eq!(test.store.readers(first).await.unwrap(), [(7, 100), (8, 150)], "once each, when first read");
+        test.store.mark_unread(first, 7).await.unwrap();
+        assert!(test.store.read_by(7).await.unwrap().is_empty());
+        assert_eq!(test.store.readers(first).await.unwrap(), [(8, 150)], "unread for 7 alone");
+
+        let author = Author {
+            answers: Some(first),
+            by: "vitor@example.com".to_owned(),
+        };
+        let everyone = vec!["ana@example.net".to_owned(), "bia@example.net".to_owned()];
+        test.store.queue_by("oi@example.com".to_owned(), everyone, b"Re: One".to_vec(), 300, author).await.unwrap();
+        let answered = test.store.answers_to(vec![first, second]).await.unwrap();
+        let once = Answered {
+            email_id: first,
+            by: "vitor@example.com".to_owned(),
+            at: 300,
+        };
+        assert_eq!(answered, [once], "once for all its recipients");
+
+        let (rows, total) = test.store.sent_page_by("OI@example.com".to_owned(), 0, 1).await.unwrap();
+        assert_eq!((rows.len(), total), (1, 2));
+        assert_eq!(test.store.sent_group("oi@example.com".to_owned(), rows[0].0).await.unwrap().len(), 2);
+        assert!(test.store.sent_group("vendas@example.com".to_owned(), rows[0].0).await.unwrap().is_empty());
     }
 
     #[tokio::test]

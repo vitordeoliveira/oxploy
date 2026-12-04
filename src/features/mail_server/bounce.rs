@@ -462,6 +462,8 @@ mod tests {
             tls: None,
             token: token.to_owned(),
             copy_of: None,
+            answers: None,
+            sent_by: String::new(),
         };
         let path = return_path(&outgoing(&token));
         assert_eq!(path, format!("bounce+{token}@example.com"));
@@ -498,6 +500,8 @@ mod tests {
             tls: None,
             token: new_token(),
             copy_of: None,
+            answers: None,
+            sent_by: String::new(),
         };
         let reply = "550-5.1.1 The email account that you tried to reach does not exist.";
         let email = notice("mail.example.com", "contato@example.com", &outgoing, reply, "gmail-smtp-in.l.google.com", 1_796_000_100);

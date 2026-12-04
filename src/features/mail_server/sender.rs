@@ -32,6 +32,7 @@ use topcoat::context::{Cx, app_context};
 use super::client::{self, Attempt};
 use super::dkim::DkimKey;
 use super::store::{Attempted, MailStore, Outgoing};
+pub use super::store::{Answered, Author};
 use super::{MailServer, bounce, compose, records};
 use crate::features::suppression::Suppression;
 use crate::features::project::now;
@@ -95,6 +96,8 @@ pub struct Sent {
     /// Whether it is a copy of a message received, for a member of the inbox it went
     /// to: see [`forward`](super::forward).
     pub copy: bool,
+    /// Who wrote it: see [`Author::by`].
+    pub sent_by: String,
 }
 
 /// The part of the mail server that sends email, shared by every request.
@@ -236,6 +239,38 @@ impl Sender {
         Ok(())
     }
 
+    /// Queues `message`, signed already, from `from` to each of `to`, written by
+    /// `author`, and has it sent at once. Returns why it could not be queued, if so.
+    pub async fn send_by(&self, from: &str, to: Vec<String>, message: Vec<u8>, author: Author) -> Result<(), String> {
+        self.shared
+            .store
+            .queue_by(from.to_owned(), to, message, now(), author)
+            .await?;
+        self.shared.wake.notify_one();
+        Ok(())
+    }
+
+    /// The answers to the messages of `ids`, each once for all its recipients, the
+    /// oldest first, or why they cannot be read.
+    pub async fn answers_to(&self, ids: Vec<u64>) -> Result<Vec<Answered>, String> {
+        self.shared.store.answers_to(ids).await
+    }
+
+    /// The messages of page `page` of what `address` sent, `per_page` rows a page, a row
+    /// for each recipient, the newest first, without the copies of what it received for
+    /// its members, and how many rows there are in all. Or why they cannot be read.
+    pub async fn sent_page(&self, address: &str, page: usize, per_page: usize) -> Result<(Vec<Sent>, usize), String> {
+        let (rows, total) = self.shared.store.sent_page_by(address.to_owned(), page * per_page, per_page).await?;
+        Ok((rows.into_iter().map(|(id, row)| read(id, row)).collect(), total))
+    }
+
+    /// The message `address` sent with the row of `id`, a row for each recipient, the
+    /// first first. Empty when `address` did not send it. Or why it cannot be read.
+    pub async fn sent_group(&self, address: &str, id: u64) -> Result<Vec<Sent>, String> {
+        let rows = self.shared.store.sent_group(address.to_owned(), id).await?;
+        Ok(rows.into_iter().map(|(id, row)| read(id, row)).collect())
+    }
+
     /// The latest messages queued, the newest first, or why they cannot be read.
     pub async fn sent(&self) -> Result<Vec<Sent>, String> {
         let rows = self.shared.store.latest_sent(LISTED).await?;
@@ -243,11 +278,10 @@ impl Sender {
     }
 
     /// The latest messages queued from `address`, a row for each recipient, the newest
-    /// first, without the copies of what it received for its members, or why they cannot
-    /// be read.
+    /// first, without the copies of what it received for its members, for tests.
+    #[cfg(test)]
     pub async fn sent_by(&self, address: &str) -> Result<Vec<Sent>, String> {
-        let rows = self.shared.store.latest_sent_by(address.to_owned(), super::receiver::INBOX).await?;
-        Ok(rows.into_iter().map(|(id, row)| read(id, row)).collect())
+        Ok(self.sent_page(address, 0, 50).await?.0)
     }
 
     /// The latest messages queued from an address at one of `domains`, the newest first,
@@ -274,6 +308,7 @@ fn read(id: u64, row: Outgoing) -> Sent {
         tls: row.tls,
         message: row.message,
         copy: row.copy_of.is_some(),
+        sent_by: row.sent_by,
     }
 }
 
@@ -669,6 +704,8 @@ mod tests {
             tls: None,
             token: String::new(),
             copy_of: None,
+            answers: None,
+            sent_by: String::new(),
         }
     }
 

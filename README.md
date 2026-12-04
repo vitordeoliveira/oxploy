@@ -117,6 +117,12 @@ wrote, as the mailbox and in the same conversation, so that they never see the m
 address. oxploy takes such a reply only from the member the copy went to, while they still
 are one, signed by their provider with DKIM, as Gmail, Outlook, Yahoo and iCloud do. A
 notice that a reply did not arrive goes to the members too.
+The Inbox shows the HTML of a message in a frame of its own, without its scripts, forms and
+event handlers, and served with a policy that runs nothing and loads no image from
+elsewhere until the reader asks, since such an image tells the sender the message was
+opened. Its files always download, and never open in the panel. Each person reads on their
+own, and sees who else read a message and who answered it, from the panel or, as a member,
+from their own email.
 A service without a domain the first time it deploys gets one at the server's public
 IPv4 address through [sslip.io](https://sslip.io), such as
 `shop-api.203-0-113-7.sslip.io`, over HTTPS, so it opens without a DNS record. oxploy

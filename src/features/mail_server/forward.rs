@@ -239,6 +239,8 @@ pub(super) struct Answer {
     pub to: String,
     /// The answer as it goes out, signed.
     pub message: Vec<u8>,
+    /// The member who wrote it, and the message it answers.
+    pub author: super::store::Author,
 }
 
 /// What to send on of `data`, which came to the address members reply to `copy` at, with
@@ -314,6 +316,10 @@ pub(super) async fn reply(
             from: inbox.clone(),
             to: client.1,
             message,
+            author: super::store::Author {
+                answers: copy.copy_of,
+                by: member.clone(),
+            },
         })),
         Err(problem) => refused(format!("The answer could not be signed: {problem}")),
     }
