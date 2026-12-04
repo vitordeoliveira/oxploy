@@ -17,12 +17,15 @@
 //! server's resolver. A resolver keeps an answer for as long as its TTL says, a day for
 //! many PTR records, and keeps "no such name" too, for half an hour at Cloudflare: asked
 //! before a record was made, it would go on saying it is missing.
+//!
+//! Every lookup asks one DNS server at a time: see [`resolver`].
 
 use std::net::{IpAddr, Ipv4Addr};
 use std::time::Duration;
 
 use hickory_resolver::TokioResolver;
-use hickory_resolver::config::{NameServerConfig, ResolverConfig};
+use hickory_resolver::config::{NameServerConfig, ResolverConfig, ResolverOpts};
+use mail_auth::MessageAuthenticator;
 use hickory_resolver::net::runtime::TokioRuntimeProvider;
 use hickory_resolver::proto::rr::{Name, RData, RecordType};
 use tokio::net::TcpStream;
@@ -203,12 +206,38 @@ pub async fn mx(domain: &str, host: &str) -> Mx {
     Mx::Elsewhere(exchanges.into_iter().map(|(_, exchange)| exchange).collect())
 }
 
+/// This server's resolver, asking one DNS server at a time, or why it cannot be made.
+///
+/// hickory asks two at once by default. An answer too big for UDP, such as the TXT records
+/// of apple.com, comes back cut short from both, and the second one makes it give up
+/// rather than ask again over TCP, so the lookup fails. The SPF check of such a domain
+/// then ends in `temperror`, and its DMARC policy is never applied.
+pub(crate) fn resolver() -> std::result::Result<TokioResolver, String> {
+    let mut builder = TokioResolver::builder_tokio().map_err(|error| error.to_string())?;
+    one_at_a_time(builder.options_mut());
+    builder.build().map_err(|error| error.to_string())
+}
+
+/// What checks who sent a message, through this server's resolver as [`resolver`] sets
+/// it, or why it cannot be made.
+pub(crate) fn authenticator() -> std::result::Result<MessageAuthenticator, String> {
+    let (config, mut options) =
+        hickory_resolver::system_conf::read_system_conf().map_err(|error| error.to_string())?;
+    one_at_a_time(&mut options);
+    MessageAuthenticator::new(config, options).map_err(|error| error.to_string())
+}
+
+/// Has a resolver ask one DNS server at a time: see [`resolver`].
+fn one_at_a_time(options: &mut ResolverOpts) {
+    options.num_concurrent_reqs = 1;
+}
+
 /// The records of type `kind` at `name`, asked of the DNS servers in charge of it, so
 /// the answer is what they hold now. When those cannot be found or reached, this
 /// server's own resolver answers instead. Empty when the name has none, and `None` when
 /// neither answers in time.
 async fn lookup(name: Name, kind: RecordType) -> Option<Vec<RData>> {
-    let system = TokioResolver::builder_tokio().ok()?.build().ok()?;
+    let system = resolver().ok()?;
     let servers = servers_in_charge(&system, &name).await;
     if let Some(authoritative) = resolver_asking(&servers) {
         match tokio::time::timeout(CHECK_TIMEOUT, authoritative.lookup(name.clone(), kind)).await {
@@ -262,6 +291,7 @@ fn resolver_asking(servers: &[IpAddr]) -> Option<TokioResolver> {
     );
     let mut builder = TokioResolver::builder_with_config(config, TokioRuntimeProvider::default());
     builder.options_mut().recursion_desired = false;
+    one_at_a_time(builder.options_mut());
     builder.build().ok()
 }
 
@@ -287,6 +317,16 @@ pub async fn port_25_open() -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    #[ignore = "needs the internet"]
+    async fn an_answer_too_big_for_udp_is_asked_again_over_tcp() {
+        // apple.com has TXT records of some 2 KB, more than a UDP answer holds.
+        let found = authenticator().unwrap().txt_raw_lookup("apple.com").await;
+        assert!(found.is_ok_and(|text| text.len() > 1232));
+        let found = resolver().unwrap().txt_lookup("apple.com.").await.unwrap();
+        assert!(found.answers().len() > 10);
+    }
 
     #[test]
     fn the_reverse_name_is_compared_without_its_dot_or_case() {

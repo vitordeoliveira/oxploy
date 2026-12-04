@@ -165,9 +165,7 @@ mod tests {
 
     use mail_auth::dkim::DomainKey;
     use mail_auth::dns::TxtRecordParser;
-    use mail_auth::{
-        AuthenticatedMessage, DkimResult, MessageAuthenticator, Parameters, TxtRecord,
-    };
+    use mail_auth::{AuthenticatedMessage, DkimResult, Parameters, TxtRecord};
 
     use super::*;
     use crate::db::TestDb;
@@ -213,7 +211,7 @@ mod tests {
             "oxploy._domainkey.example.com.".to_owned(),
             TxtRecord::DomainKey(Arc::new(DomainKey::parse(key.record().as_bytes()).unwrap())),
         );
-        let authenticator = MessageAuthenticator::new_system_conf().unwrap();
+        let authenticator = super::super::authenticator().unwrap();
         let verify = async |message: &str| {
             let parsed = AuthenticatedMessage::parse(message.as_bytes()).unwrap();
             let found = authenticator

@@ -504,7 +504,7 @@ mod tests {
     async fn a_message_from_its_own_domain_passes_all_three() {
         let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ED25519).unwrap();
         let dns = example_dns(key.public_key_raw());
-        let authenticator = MessageAuthenticator::new_system_conf().unwrap();
+        let authenticator = super::super::authenticator().unwrap();
 
         let sent = envelope("192.0.2.1", "ana@example.com", signed(&key, MESSAGE));
         let found = check_with(&authenticator, &dns, &sent, "mail.example.net").await;
@@ -524,7 +524,7 @@ mod tests {
     async fn a_forged_or_changed_message_fails() {
         let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ED25519).unwrap();
         let dns = example_dns(key.public_key_raw());
-        let authenticator = MessageAuthenticator::new_system_conf().unwrap();
+        let authenticator = super::super::authenticator().unwrap();
 
         // Sent by a server example.com never named, with no signature.
         let forged = envelope(
@@ -561,7 +561,7 @@ mod tests {
     #[tokio::test]
     #[ignore = "needs the internet"]
     async fn the_checks_ask_this_servers_dns() {
-        let authenticator = MessageAuthenticator::new_system_conf().unwrap();
+        let authenticator = super::super::authenticator().unwrap();
         let unsigned = "From: ana@gmail.com\r\nSubject: Hi\r\n\r\nHello.\r\n";
 
         // One of Gmail's servers, which gmail.com's SPF record names.

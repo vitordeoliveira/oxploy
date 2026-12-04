@@ -26,7 +26,7 @@ use mail_auth::dns::TxtRecordParser;
 use mail_auth::spf::SpfRecord;
 use mail_auth::spf::verify::SpfParameters;
 use mail_auth::{
-    DnsCache, MessageAuthenticator, NoCache, Parameters, ResolverCache, SpfResult, TxtRecord,
+    DnsCache, NoCache, Parameters, ResolverCache, SpfResult, TxtRecord,
 };
 
 use super::dkim::DkimKey;
@@ -97,7 +97,7 @@ pub async fn spf(domain: &str, address: Ipv4Addr, host: &str) -> Spf {
     let Ok(parsed) = SpfRecord::parse(record.as_bytes()) else {
         return Spf::Fails(record);
     };
-    let Ok(authenticator) = MessageAuthenticator::new_system_conf() else {
+    let Ok(authenticator) = super::authenticator() else {
         return Spf::Unknown;
     };
     // The record just found, rather than what the resolver may have kept from before.

@@ -139,9 +139,9 @@ impl Sender {
     /// Starts sending the messages queued in `mail.db`, from the first public IPv4
     /// address in `public_ips`.
     pub fn start(db: &Db, public_ips: &[IpAddr]) -> Sender {
-        let resolver = match TokioResolver::builder_tokio().map(|builder| builder.build()) {
-            Ok(Ok(resolver)) => Some(resolver),
-            Ok(Err(error)) | Err(error) => {
+        let resolver = match super::resolver() {
+            Ok(resolver) => Some(resolver),
+            Err(error) => {
                 eprintln!("oxploy: cannot look up where to send email: {error}");
                 None
             }

@@ -133,7 +133,7 @@ impl Receiver {
             .ok()
             .and_then(|value| value.parse().ok())
             .unwrap_or(DEFAULT_PORT);
-        let authenticator = match MessageAuthenticator::new_system_conf() {
+        let authenticator = match super::authenticator() {
             Ok(authenticator) => Some(authenticator),
             Err(error) => {
                 eprintln!("oxploy: cannot check who sends email: {error}");
@@ -650,7 +650,7 @@ mod tests {
         let (receiver, port) = receiver(
             &test.store,
             &db.db,
-            MessageAuthenticator::new_system_conf().ok(),
+            super::super::authenticator().ok(),
         )
         .await;
         talk(port, &MESSAGE).await;
