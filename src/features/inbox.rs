@@ -17,6 +17,7 @@ use super::mail_server::compose::{self, Draft};
 use super::mail_server::receiver::Receiver;
 use super::mail_server::sender::{self, Sender};
 use super::project::now;
+use super::suppression::Suppression;
 use super::user::User;
 
 /// What someone may do with a mailbox, each level allowing what the one before does.
@@ -221,6 +222,31 @@ pub struct Written<'a> {
     pub text: &'a str,
     /// The message of the inbox it answers, by its ID in `mail.db`.
     pub answering: Option<u64>,
+}
+
+/// What the suppression list says of the people `written` goes to from the inbox of
+/// `key`, which `user` may send from: a line naming those on it, each with what its
+/// server answered when last written to, or `None` when none is, or the message cannot
+/// go anyway, which [`send`] says. The panel asks before sending to them.
+pub async fn suppressed(db: &Db, user: &User, key: &str, written: &Written<'_>) -> toasty::Result<Option<String>> {
+    let inbox = inboxes_of(db, user)
+        .await?
+        .into_iter()
+        .find(|inbox| inbox.key() == key && inbox.access >= MailboxAccess::Send);
+    let (Some(inbox), Ok(to), Ok(cc)) = (inbox, recipients(written.to), recipients(written.cc)) else {
+        return Ok(None);
+    };
+    let named: Vec<String> = to.into_iter().chain(cc).collect();
+    let found = Suppression::among(db, &inbox.address, &named).await?;
+    let each: Vec<String> = found.iter().map(|entry| format!("{} ({})", entry.address, entry.reason)).collect();
+    Ok(match each.as_slice() {
+        [] => None,
+        [one] => Some(format!("{one} did not exist when last written to. Take it out, or send anyway.")),
+        many => Some(format!(
+            "These did not exist when last written to: {}. Take them out, or send anyway.",
+            many.join("; ")
+        )),
+    })
 }
 
 /// Sends `written` from the inbox of `key`, which `user` may send from, signed with the
@@ -438,6 +464,7 @@ mod tests {
     use super::*;
     use crate::db::TestDb;
     use crate::features::mail_server::receiver::{Folder, TestStore};
+    use crate::features::suppression::Suppression;
     use crate::features::user::{NewMember, NewUser};
 
     #[test]
@@ -571,6 +598,33 @@ mod tests {
         let aline_id = aline.id;
         assert!(aline.remove(&cx).await.unwrap());
         assert!(grants_of(db, aline_id).await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn the_inbox_asks_before_writing_to_an_address_that_is_gone() {
+        let test = TestDb::new().await;
+        let cx = CxTestBuilder::new().app_context(test.db.clone()).build();
+        let db = &test.db;
+        let member = NewMember {
+            first_name: "Aline",
+            last_name: "Oliveira",
+            email: "aline@example.com",
+            inbox: true,
+        };
+        let (aline, _) = User::add(&cx, &member).await.unwrap().unwrap();
+        let domain = EmailDomain::add(db, 1, "example.com").await.unwrap().unwrap();
+        let own = Mailbox::add(db, 1, domain.id, "aline").await.unwrap().unwrap();
+        let key = format!("m{}", own.id);
+        let written = |to: &'static str| Written { to, cc: "", subject: "Hi", text: "Hi", answering: None };
+
+        assert_eq!(suppressed(db, &aline, &key, &written("bob@example.net")).await.unwrap(), None);
+        Suppression::add(db, "aline@example.com", "bob@example.net", "550 5.1.1 Gone").await.unwrap();
+        assert_eq!(
+            suppressed(db, &aline, &key, &written("ana@example.net, Bob@example.net")).await.unwrap().as_deref(),
+            Some("bob@example.net (550 5.1.1 Gone) did not exist when last written to. Take it out, or send anyway.")
+        );
+        // A mailbox she does not send from says nothing: sending it fails for its own reason.
+        assert_eq!(suppressed(db, &aline, "m999", &written("bob@example.net")).await.unwrap(), None);
     }
 
     #[tokio::test]

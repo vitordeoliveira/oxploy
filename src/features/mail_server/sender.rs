@@ -33,6 +33,7 @@ use super::client::{self, Attempt};
 use super::dkim::DkimKey;
 use super::store::{Attempted, MailStore, Outgoing};
 use super::{MailServer, bounce, compose, records};
+use crate::features::suppression::Suppression;
 use crate::features::project::now;
 
 pub use super::store::OutgoingState;
@@ -177,6 +178,13 @@ impl Sender {
         Sender { shared }
     }
 
+    /// A sender that queues in `store` and delivers nowhere, for the tests of other
+    /// modules: what it queues waits, since port 9 of this machine takes nothing.
+    #[cfg(test)]
+    pub fn for_tests(store: &super::store::TestStore, db: Db) -> Sender {
+        Sender::new(store.store.clone(), db, None, Route::To(SocketAddr::from(([127, 0, 0, 1], 9))), None)
+    }
+
     /// Returns the sender as registered on the router.
     pub fn get(cx: &Cx) -> &Sender {
         app_context::<Sender>(cx)
@@ -257,6 +265,7 @@ async fn work(shared: Arc<Shared>) {
                             let attempted = next_step(&outgoing, outcome, now());
                             let failed = (attempted.state == OutgoingState::Failed)
                                 .then(|| (attempted.reply.clone(), attempted.mx.clone()));
+                            let sent = attempted.state == OutgoingState::Sent;
                             if let Err(error) = shared.store.record(id, attempted, now()).await {
                                 eprintln!(
                                     "oxploy: could not keep how sending an email went: {error}"
@@ -266,6 +275,10 @@ async fn work(shared: Arc<Shared>) {
                                 && let Err(error) = tell_sender(&shared, &outgoing, &reply, &mx).await
                             {
                                 eprintln!("oxploy: could not tell the sender an email failed: {error}");
+                            }
+                            // Taken, so the address exists, whatever the suppression list said.
+                            if sent && let Err(error) = Suppression::forget(&shared.db, &outgoing.rcpt_to).await {
+                                eprintln!("oxploy: could not take an address off the suppression list: {error}");
                             }
                             lock(&sending).remove(&id);
                             drop(permit);
@@ -689,6 +702,8 @@ mod tests {
         // The sending side's mailbox, which hears of what failed.
         let sending = EmailDomain::add(&db.db, 1, "sender.example").await.unwrap().unwrap();
         Mailbox::add(&db.db, 1, sending.id, "ana").await.unwrap().unwrap();
+        // oi@ bounced once, on a day its mailbox was not there.
+        Suppression::add(&db.db, "ana@sender.example", "oi@example.com", "550 5.1.1 Gone").await.unwrap();
         let port = std::net::TcpListener::bind("127.0.0.1:0")
             .unwrap()
             .local_addr()
@@ -756,6 +771,17 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
         assert_eq!(notices.len(), 1, "one notice, for the one that failed");
+        // The address that does not exist goes on the suppression list, and the one taken
+        // comes off it.
+        let mut listed = Vec::new();
+        for _ in 0..100 {
+            listed = Suppression::all_in(&db.db).await.unwrap().into_iter().map(|entry| entry.address).collect();
+            if listed == ["nobody@example.com"] {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert_eq!(listed, ["nobody@example.com"]);
         let notice = String::from_utf8_lossy(&notices[0].1.message).into_owned();
         assert!(notice.contains("Subject: Undelivered: Test email from oxploy\r\n"), "{notice}");
         assert!(notice.contains("From: Mail Delivery System <postmaster@mail.sender.example>\r\n"), "{notice}");

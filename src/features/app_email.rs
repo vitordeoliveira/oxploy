@@ -5,7 +5,9 @@
 //! each message with the DKIM key of the mailbox's domain and sends it as it sends the
 //! panel's, so it shows in the mailbox's Sent folder, and answers come back to its
 //! inbox. An app sends to at most so many people an hour, as set with it, so that one
-//! sending in a loop does not ruin the server's name with the receiving servers.
+//! sending in a loop does not ruin the server's name with the receiving servers. A
+//! message skips the addresses on the suppression list, which did not exist when last
+//! written to, and says which: see [`suppression`](super::suppression).
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::{LazyLock, Mutex};
@@ -20,6 +22,7 @@ use super::mail_server::compose::{self, Draft};
 use super::mail_server::sender::{self, Sender};
 use super::project::{Project, now};
 use super::service::Service;
+use super::suppression::Suppression;
 
 /// How many people an app sends to in an hour unless set otherwise.
 pub const DEFAULT_PER_HOUR: u64 = 200;
@@ -180,6 +183,21 @@ impl Addresses {
     }
 }
 
+/// A message from an app on its way: how many people it went to, and those it skipped.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Queued {
+    pub people: usize,
+    pub skipped: Vec<Skipped>,
+}
+
+/// An address a message skipped, as it is on the suppression list, with what its server
+/// answered when it was last written to.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Skipped {
+    pub address: String,
+    pub reason: String,
+}
+
 /// Why a message from an app was not sent.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Refusal {
@@ -191,16 +209,19 @@ pub enum Refusal {
     /// The mail server cannot send it now, as the text says: it is off, or the domain
     /// does not publish its DKIM key.
     Unavailable(String),
+    /// Every address it names is on the suppression list.
+    Suppressed(Vec<Skipped>),
 }
 
-/// Sends `message` from the app of `sending`, as its mailbox. Returns how many people
-/// it went to, or why it was not sent.
+/// Sends `message` from the app of `sending`, as its mailbox, to the people it names but
+/// those on the suppression list. Returns how many it went to and whom it skipped, or why
+/// it was not sent.
 pub async fn send(
     db: &Db,
     sender: &Sender,
     sending: &AppEmail,
     message: &Message,
-) -> toasty::Result<Result<usize, Refusal>> {
+) -> toasty::Result<Result<Queued, Refusal>> {
     let Some(mailbox) = sending.mailbox(db).await? else {
         return Ok(Err(Refusal::Unavailable("The mailbox the app sends as is gone".to_owned())));
     };
@@ -233,12 +254,26 @@ pub async fn send(
         },
         None => None,
     };
+    // The header fields keep everyone named; only the envelope leaves the skipped out.
+    let named: Vec<String> = to.iter().chain(&cc).cloned().collect();
+    let skipped: Vec<Skipped> = Suppression::among(db, &mailbox.address, &named)
+        .await?
+        .into_iter()
+        .map(|entry| Skipped { address: entry.address, reason: entry.reason })
+        .collect();
+    let everyone: Vec<String> = named
+        .into_iter()
+        .filter(|address| !skipped.iter().any(|skipped| skipped.address == *address))
+        .collect();
+    if everyone.is_empty() {
+        return Ok(Err(Refusal::Suppressed(skipped)));
+    }
     let domain = mailbox.address.rsplit_once('@').map_or("", |(_, domain)| domain);
     let key = match sender::may_send(db, domain).await? {
         Ok(key) => key,
         Err(problem) => return Ok(Err(Refusal::Unavailable(problem))),
     };
-    let count = to.len() + cc.len();
+    let count = everyone.len();
     if let Err(retry_after) = take(sending.service_id, count as u64, sending.per_hour, now()) {
         return Ok(Err(Refusal::TooMany { retry_after }));
     }
@@ -262,9 +297,8 @@ pub async fn send(
         Ok(signed) => signed,
         Err(problem) => return Ok(Err(Refusal::Unavailable(format!("The message could not be signed: {problem}")))),
     };
-    let everyone: Vec<String> = to.into_iter().chain(cc).collect();
     Ok(match sender.send(&mailbox.address, everyone, signed).await {
-        Ok(()) => Ok(count),
+        Ok(()) => Ok(Queued { people: count, skipped }),
         Err(problem) => Err(Refusal::Unavailable(format!("The message could not be queued: {problem}"))),
     })
 }
@@ -309,6 +343,42 @@ fn take(service_id: u64, count: u64, per_hour: u64, at: i64) -> Result<(), u64> 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::db::TestDb;
+    use crate::features::email::EmailDomain;
+    use crate::features::mail_server::receiver::TestStore;
+
+    #[tokio::test]
+    async fn a_message_to_none_but_gone_addresses_goes_nowhere() {
+        let (test, store) = (TestDb::new().await, TestStore::new());
+        let db = &test.db;
+        let domain = EmailDomain::add(db, 1, "example.com").await.unwrap().unwrap();
+        let mailbox = Mailbox::add(db, 1, domain.id, "noreply").await.unwrap().unwrap();
+        let sending = toasty::create!(AppEmail {
+            service_id: 1,
+            mailbox_id: mailbox.id,
+            token: "token".to_owned(),
+            per_hour: DEFAULT_PER_HOUR,
+            created_at: 0,
+        })
+        .exec(&mut db.clone())
+        .await
+        .unwrap();
+        Suppression::add(db, "noreply@example.com", "bob@example.net", "550 5.1.1 Gone").await.unwrap();
+        let message: Message = serde_json::from_value(serde_json::json!({
+            "to": "Bob@example.net",
+            "subject": "Your booking",
+            "text": "Confirmed.",
+        }))
+        .unwrap();
+
+        let sender = Sender::for_tests(&store, db.clone());
+        let refused = send(db, &sender, &sending, &message).await.unwrap();
+        assert_eq!(
+            refused,
+            Err(Refusal::Suppressed(vec![Skipped { address: "bob@example.net".to_owned(), reason: "550 5.1.1 Gone".to_owned() }]))
+        );
+        assert!(sender.sent().await.unwrap().is_empty(), "nothing queued");
+    }
 
     #[test]
     fn an_app_sends_to_so_many_people_an_hour() {

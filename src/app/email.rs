@@ -8,9 +8,11 @@
 //! `to` and `cc` take an address or a list of them; `text`, `html` or both are the
 //! message; `reply_to` and `from_name` are optional, the name falling back to the
 //! mailbox's display name. It answers `202` with how many people it goes to once
-//! queued, `400` with why when the body is wrong, `401` for an unknown token, `429` with
-//! `Retry-After` when the app sent to as many people as it may this hour, and `503` when
-//! the mail server cannot send it now. See [`app_email`](crate::features::app_email).
+//! queued, and the addresses it skipped as the suppression list holds them, `400` with
+//! why when the body is wrong, `401` for an unknown token, `422` when every address is
+//! on the suppression list, `429` with `Retry-After` when the app sent to as many people
+//! as it may this hour, and `503` when the mail server cannot send it now. See
+//! [`app_email`](crate::features::app_email).
 
 use std::time::Duration;
 
@@ -29,7 +31,7 @@ use topcoat::{
 };
 
 use crate::db::db;
-use crate::features::app_email::{self, AppEmail, Message, Refusal};
+use crate::features::app_email::{self, AppEmail, Message, Refusal, Skipped};
 use crate::features::mail_server::sender::Sender;
 use crate::features::mcp::bearer;
 
@@ -69,7 +71,19 @@ async fn send(cx: &Cx, body: Bytes) -> Result<Response> {
         }
     };
     match app_email::send(&db(cx), Sender::get(cx), &sending, &message).await? {
-        Ok(people) => (StatusCode::ACCEPTED, Json(json!({ "queued": people }))).into_response(cx),
+        Ok(queued) => (
+            StatusCode::ACCEPTED,
+            Json(json!({ "queued": queued.people, "skipped": skipped(&queued.skipped) })),
+        )
+            .into_response(cx),
+        Err(Refusal::Suppressed(all)) => (
+            StatusCode::UNPROCESSABLE_ENTITY,
+            Json(json!({
+                "error": "Every address is on the suppression list: each did not exist when last written to",
+                "skipped": skipped(&all),
+            })),
+        )
+            .into_response(cx),
         Err(Refusal::Invalid(problem)) => {
             (StatusCode::BAD_REQUEST, Json(json!({ "error": problem }))).into_response(cx)
         }
@@ -86,4 +100,12 @@ async fn send(cx: &Cx, body: Bytes) -> Result<Response> {
             (StatusCode::SERVICE_UNAVAILABLE, Json(json!({ "error": problem }))).into_response(cx)
         }
     }
+}
+
+/// The addresses a message skipped, each with what its server answered, as JSON.
+fn skipped(skipped: &[Skipped]) -> serde_json::Value {
+    skipped
+        .iter()
+        .map(|skipped| json!({ "address": skipped.address, "reason": skipped.reason }))
+        .collect()
 }

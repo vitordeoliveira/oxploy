@@ -194,3 +194,8 @@ snapshot_name = "0037_snapshot.toml"
 id = 792455981550547956
 name = "0038_add_mail_server_blocklist.sql"
 snapshot_name = "0038_snapshot.toml"
+
+[[migrations]]
+id = 714468885129937346
+name = "0039_add_suppressions.sql"
+snapshot_name = "0039_snapshot.toml"

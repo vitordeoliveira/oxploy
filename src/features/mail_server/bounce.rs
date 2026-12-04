@@ -34,6 +34,7 @@ use super::MailServer;
 use super::compose;
 use super::store::{Email, MailStore, Outgoing};
 use crate::features::email::{self, Delivery};
+use crate::features::suppression::Suppression;
 
 /// What the part before the `@` of a return path starts with, which no mailbox may.
 pub const RETURN_PREFIX: &str = "bounce+";
@@ -154,11 +155,17 @@ pub async fn inbox_of(db: &Db, host: &str, address: &str) -> toasty::Result<Opti
 }
 
 /// Writes into the inbox `outgoing` came from that it did not reach its recipient, as
-/// `mx` answered `reply`. An inbox gone since, or a mail server turned off, gets nothing.
+/// `mx` answered `reply`, and puts the recipient on the suppression list when it is gone.
+/// An inbox gone since, or a mail server turned off, gets nothing.
 pub async fn tell(store: &MailStore, db: &Db, outgoing: &Outgoing, reply: &str, mx: &str) -> Result<(), String> {
     let Ok(Some(server)) = MailServer::get_in(db).await else {
         return Ok(());
     };
+    if Failure::of(reply).is_gone() {
+        Suppression::add(db, &outgoing.mail_from, &outgoing.rcpt_to, reply)
+            .await
+            .map_err(|error| error.to_string())?;
+    }
     let Some(inbox) = inbox_of(db, &server.host, &outgoing.mail_from).await.map_err(|error| error.to_string())? else {
         return Ok(());
     };
@@ -196,6 +203,12 @@ pub enum Failure {
 pub(super) const GAVE_UP: &str = "Gave up after 5 days";
 
 impl Failure {
+    /// Whether the address is gone: it does not exist, or its domain receives no email.
+    /// Such an address goes on the suppression list.
+    pub fn is_gone(self) -> bool {
+        matches!(self, Failure::NoSuchAddress | Failure::NoSuchDomain)
+    }
+
     /// Why a delivery failed, from `reply`, what the receiving server answered last.
     pub fn of(reply: &str) -> Failure {
         if reply.starts_with(GAVE_UP) {
@@ -230,10 +243,12 @@ impl Failure {
     pub fn explained(self, to: &str) -> String {
         let domain = to.rsplit_once('@').map_or(to, |(_, domain)| domain);
         match self {
-            Failure::NoSuchAddress => format!("The address {to} does not exist. Check it for a typo."),
-            Failure::NoSuchDomain => {
-                format!("{domain} does not receive email. Check the part of the address after the @.")
-            }
+            Failure::NoSuchAddress => format!(
+                "The address {to} does not exist. Check it for a typo. oxploy sends nothing more to it, unless someone takes it off the suppression list in the panel."
+            ),
+            Failure::NoSuchDomain => format!(
+                "{domain} does not receive email. Check the part of the address after the @. oxploy sends nothing more to it, unless someone takes it off the suppression list in the panel."
+            ),
             Failure::MailboxFull => format!("The mailbox of {to} is full. Try again later, or reach them another way."),
             Failure::MailboxDisabled => format!("The mailbox of {to} is turned off, so it receives nothing."),
             Failure::TooBig => "The message is too big for the receiving server.".to_owned(),
@@ -354,6 +369,15 @@ mod tests {
         ] {
             assert_eq!(Failure::of(reply), failure, "{reply}");
         }
+        // Only an address that is gone goes on the suppression list.
+        let gone: Vec<Failure> = [
+            Failure::NoSuchAddress, Failure::NoSuchDomain, Failure::MailboxFull, Failure::MailboxDisabled,
+            Failure::TooBig, Failure::Policy, Failure::GaveUp, Failure::Other,
+        ]
+        .into_iter()
+        .filter(|failure| failure.is_gone())
+        .collect();
+        assert_eq!(gone, [Failure::NoSuchAddress, Failure::NoSuchDomain]);
     }
 
     /// A notice that a message to ana@example.net failed, as Gmail writes one.

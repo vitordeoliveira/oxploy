@@ -83,6 +83,11 @@ pub struct MailServer {
     /// Whether a sending server the blocklist lists is refused as it connects, rather
     /// than its messages kept as spam. `None` counts as not.
     pub blocklist_refuses: Option<bool>,
+
+    /// Whether an address on the suppression list holds only for the organization whose
+    /// message bounced, rather than for the whole server: see
+    /// [`suppression`](crate::features::suppression). `None` counts as not.
+    pub suppression_per_organization: Option<bool>,
 }
 
 impl MailServer {
@@ -97,7 +102,7 @@ impl MailServer {
         let Some(host) = domain::normalize_host(host) else {
             return Ok(Err(format!("{} is not a hostname, such as mail.example.com", host.trim())));
         };
-        // A new hostname keeps the blocklist the server had.
+        // A new hostname keeps the blocklist and the suppression list's scope it had.
         let before = Self::get_in(&db(cx)).await?;
         Self::turn_off(cx).await?;
         let mut server = toasty::create!(MailServer {
@@ -106,13 +111,12 @@ impl MailServer {
         })
         .exec(&mut db(cx))
         .await?;
-        if let Some(before) = before
-            && before.blocklist.is_some()
-        {
+        if let Some(before) = before {
             server
                 .update()
                 .blocklist(before.blocklist)
                 .blocklist_refuses(before.blocklist_refuses)
+                .suppression_per_organization(before.suppression_per_organization)
                 .exec(&mut db(cx))
                 .await?;
         }
@@ -145,6 +149,21 @@ impl MailServer {
     /// Whether a sending server the blocklist lists is refused as it connects.
     pub fn refuses_listed(&self) -> bool {
         self.blocklist_refuses == Some(true)
+    }
+
+    /// Whether an address on the suppression list holds only for the organization whose
+    /// message bounced.
+    pub fn suppresses_per_organization(&self) -> bool {
+        self.suppression_per_organization == Some(true)
+    }
+
+    /// Has an address on the suppression list hold only for the organization whose
+    /// message bounced when `per_organization`, or for the whole server.
+    pub async fn set_suppression_scope(&mut self, db: &Db, per_organization: bool) -> toasty::Result<()> {
+        self.update()
+            .suppression_per_organization(Some(per_organization))
+            .exec(&mut db.clone())
+            .await
     }
 
     /// Turns the mail server off, which forgets its hostname and the DKIM key of it.

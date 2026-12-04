@@ -46,7 +46,8 @@ struct InboxQuery {
     shown: Option<String>,
 }
 
-/// A message that could not be sent, to fill the form in again, with why.
+/// A message that could not be sent, to fill the form in again, with why, and whether
+/// it may be sent anyway, as only the suppression list held it back.
 struct Unsent {
     to: String,
     cc: String,
@@ -54,6 +55,7 @@ struct Unsent {
     text: String,
     answering: Option<u64>,
     problem: String,
+    confirm: bool,
 }
 
 /// What the form starts with.
@@ -66,6 +68,8 @@ struct Prefill {
     /// The message it answers, by its ID.
     answering: Option<u64>,
     problem: Option<String>,
+    /// Whether it may be sent anyway: only the suppression list held it back.
+    confirm: bool,
 }
 
 #[page]
@@ -121,6 +125,7 @@ pub async fn page(cx: &Cx) -> Result<impl View> {
             text: unsent.text,
             answering: unsent.answering,
             problem: Some(unsent.problem),
+            confirm: unsent.confirm,
         })
     } else {
         match param(|query| &query.write).as_deref().filter(|_| writes) {
@@ -280,6 +285,13 @@ pub async fn page(cx: &Cx) -> Result<impl View> {
                             }
                             <div class="flex items-center justify-end gap-2">
                                 <a href=(&inbox_url) class=(button_variants(ButtonVariant::Ghost, ButtonSize::Md))>"Cancel"</a>
+                                if prefill.confirm {
+                                    button(
+                                        variant: ButtonVariant::Outline,
+                                        attrs: attributes! { type="submit" name="anyway" value="yes" disabled=((!writes).then_some("")) },
+                                        "Send anyway"
+                                    )
+                                }
                                 button(attrs: attributes! { type="submit" disabled=((!writes).then_some("")) }, icon(data: iconify_icon!("lucide:send")) "Send")
                             </div>
                         </form>
@@ -590,6 +602,9 @@ struct SendForm {
     /// The ID of the message it answers, or nothing.
     #[serde(default)]
     answering: String,
+    /// `yes` to send it to the addresses on the suppression list too.
+    #[serde(default)]
+    anyway: String,
 }
 
 /// Sends a message from one of the inboxes the signed-in user may send from, and shows
@@ -606,10 +621,21 @@ async fn send(cx: &Cx, Form(form): Form<SendForm>) -> Result<SeeOther> {
         answering,
     };
     let inbox_url = format!("{}?mailbox={}", href!(page).resolve(cx), form.mailbox);
-    let sent = inbox::send(&db(cx), Receiver::get(cx), Sender::get(cx), &signed_in.user, &form.mailbox, &written).await?;
+    // An address on the suppression list is written to only once confirmed.
+    let held = if form.anyway == "yes" {
+        None
+    } else {
+        inbox::suppressed(&db(cx), &signed_in.user, &form.mailbox, &written).await?
+    };
+    let sent = match held {
+        Some(problem) => Err((problem, true)),
+        None => inbox::send(&db(cx), Receiver::get(cx), Sender::get(cx), &signed_in.user, &form.mailbox, &written)
+            .await?
+            .map_err(|problem| (problem, false)),
+    };
     match sent {
         Ok(()) => Ok(see_other(format!("{inbox_url}&folder=sent"))),
-        Err(problem) => {
+        Err((problem, confirm)) => {
             let unsent = Unsent {
                 to: form.to,
                 cc: form.cc,
@@ -617,6 +643,7 @@ async fn send(cx: &Cx, Form(form): Form<SendForm>) -> Result<SeeOther> {
                 text: form.text,
                 answering,
                 problem,
+                confirm,
             };
             let id = once::leave(signed_in.user.id, unsent);
             Ok(see_other(format!("{inbox_url}&shown={id}")))

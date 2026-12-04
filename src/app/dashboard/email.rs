@@ -1,6 +1,7 @@
 //! The active organization's email: the domains it receives and sends email at, on this
-//! server's mail server, each with whether its DNS records are in place. Any of its
-//! projects may use them. Each domain has a page of its own, with its mailboxes. See
+//! server's mail server, each with whether its DNS records are in place, and the
+//! addresses its messages found gone, on the suppression list. Any of its projects may
+//! use them. Each domain has a page of its own, with its mailboxes. See
 //! [`email`](crate::features::email).
 
 pub mod domain_id;
@@ -19,7 +20,7 @@ use topcoat::{
     view::{View, attributes, component, element_id, view},
 };
 
-use super::mail_server::{Check, dkim_check, dmarc_check, spf_check};
+use super::mail_server::{Check, SuppressedRow, dkim_check, dmarc_check, spf_check, suppression_list};
 use super::projects::project_id::services::service_id::settings_card;
 use super::{allows, require_access, require_sign_in, settings};
 use crate::features::permission::{Access, Area};
@@ -31,6 +32,7 @@ use crate::features::caddy::Caddy;
 use crate::features::email::{EmailDomain, MAX_ADDRESS, Mail};
 use crate::features::mail_server::dkim::DkimKey;
 use crate::features::mail_server::{self, MailServer, Mx, records};
+use crate::features::suppression::Suppression;
 use crate::features::user::Role;
 use domain_id::DomainId;
 
@@ -45,6 +47,24 @@ pub async fn page(cx: &Cx) -> Result<impl View> {
     let server = MailServer::get_in(&db(cx)).await?;
     let action = href!(add_domain).resolve(cx);
     let domain_id = element_id(cx);
+    let suppressed: Vec<SuppressedRow> = Suppression::of_organization(&db(cx), organization.id)
+        .await?
+        .into_iter()
+        .map(|entry| SuppressedRow {
+            id: entry.id,
+            address: entry.address,
+            who: organization.name.clone(),
+            reason: entry.reason,
+            at: entry.created_at,
+        })
+        .collect();
+    let per_organization = server.as_ref().is_some_and(MailServer::suppresses_per_organization);
+    let suppression_text = if per_organization {
+        "The addresses a receiving server said do not exist when this organization wrote to them. Its mailboxes send them nothing more: an app's message skips them, and the Inbox asks first. One leaves the list once a message to it is taken, or when taken off."
+    } else {
+        "The addresses a receiving server said do not exist when this organization wrote to them. No mailbox of the server sends them anything more, as the super admin keeps the list for the whole server: an app's message skips them, and the Inbox asks first. One leaves the list once a message to it is taken, or when taken off."
+    };
+    let remove_url = href!(remove_suppression).resolve(cx);
     let domains: Vec<(u64, String, String, String)> = mail
         .domains
         .iter()
@@ -120,8 +140,31 @@ pub async fn page(cx: &Cx) -> Result<impl View> {
                     </ul>
                 }
             )
+            settings_card(
+                title: "Suppression list",
+                text: suppression_text,
+                suppression_list(rows: &suppressed, remove_url: &remove_url, removes: manages, empty: "No address yet. One goes on it when a receiving server says it does not exist.")
+            )
         </div>
     })
+}
+
+/// A form that names an address on the suppression list.
+#[derive(Deserialize)]
+struct SuppressionForm {
+    id: u64,
+}
+
+/// Takes one of the organization's addresses off the suppression list.
+#[route(POST "./remove-suppression")]
+async fn remove_suppression(cx: &Cx, Form(form): Form<SuppressionForm>) -> Result<SeeOther> {
+    let organization = require_access(cx, Area::Email, Access::Manage).await?;
+    let entry = Suppression::find(&db(cx), form.id)
+        .await?
+        .filter(|entry| entry.organization_id == Some(organization.id))
+        .ok_or_not_found()?;
+    entry.remove(&db(cx)).await?;
+    Ok(see_other(href!(page).resolve(cx)))
 }
 
 /// What the email pages say while the mail server is off: how it is turned on, for the

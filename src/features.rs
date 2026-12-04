@@ -29,6 +29,7 @@ pub mod service;
 pub mod session;
 pub mod setup_code;
 pub mod storage;
+pub mod suppression;
 pub mod telemetry;
 pub mod time_zone;
 pub mod update;

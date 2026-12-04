@@ -95,9 +95,18 @@ organization's mailboxes: it posts each message as JSON to `OXPLOY_EMAIL_URL`, w
 `OXPLOY_EMAIL_TOKEN` as `Authorization: Bearer <token>`, and `OXPLOY_EMAIL_FROM` names
 the mailbox. A message has `to` and, if it wants, `cc`, each an address or a list of
 them, a `subject`, `text`, `html` or both, and may add `reply_to` and `from_name`, which
-falls back to the display name the mailbox has on its domain's page. oxploy answers `202` once it is queued, `400` with why when it is wrong, `429` with
+falls back to the display name the mailbox has on its domain's page. oxploy answers `202`
+once it is queued, with the addresses it skipped as the suppression list holds them,
+`400` with why when it is wrong, `422` when every address is on that list, `429` with
 `Retry-After` once the app has sent to as many people as its hourly limit allows, and
 `503` while its domain does not publish its DKIM key.
+A message that fails for good gets a notice in the inbox it came from, with what the
+receiving server answered. Each recipient has a return path of its own,
+`bounce+<token>@<domain>`, so that a notice of failure that comes back later names the
+message, and an address a receiving server says does not exist goes on the suppression
+list, which nothing is sent to anymore until it is taken off on the Email or Mail server
+page, or a message to it is taken. The list holds for the whole server, or for the
+organization whose message bounced, as the Mail server page sets.
 A service without a domain the first time it deploys gets one at the server's public
 IPv4 address through [sslip.io](https://sslip.io), such as
 `shop-api.203-0-113-7.sslip.io`, over HTTPS, so it opens without a DNS record. oxploy

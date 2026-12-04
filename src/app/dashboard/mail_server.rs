@@ -1,6 +1,7 @@
 //! The mail server's page, which only the super admin sees: the DNS records its
-//! hostname needs, its own mailboxes, the blocklist it asks about senders, a test email,
-//! and the messages it received and sent. It is turned on and off in Settings. See
+//! hostname needs, its own mailboxes, the blocklist it asks about senders, the
+//! suppression list of addresses that do not exist, a test email, and the messages it
+//! received and sent. It is turned on and off in Settings. See
 //! [`mail_server`](crate::features::mail_server).
 
 use serde::Deserialize;
@@ -22,7 +23,8 @@ use super::projects::created_at;
 use super::require_server_owner;
 use super::settings;
 use crate::app::dashboard::projects::project_id::services::service_id::settings_card;
-use crate::components::button::button;
+use crate::components::button::{ButtonSize, ButtonVariant, button};
+use crate::components::select::select;
 use crate::components::copy_text::copy_text;
 use crate::components::field::{field, field_description, field_label};
 use crate::components::input::input;
@@ -40,10 +42,15 @@ use crate::features::mail_server::receiver::{self, Listening, Received, Receiver
 use crate::features::mail_server::records::{self, Dkim, Dmarc, Spf};
 use crate::features::mail_server::sender::{self, OutgoingState, Sender, Sent};
 use crate::features::mail_server::{self, MailServer, Reverse};
+use crate::features::organization::Organization;
+use crate::features::suppression::Suppression;
 use crate::features::time_zone;
 
 /// What the blocklist is, as its card says.
 const BLOCKLIST_TEXT: &str = "A list of the addresses that send spam, which the mail server asks about each server that connects to deliver email, before it sends anything. It is off until you pick one: each list has terms of use of its own, which you accept by turning it on.";
+
+/// What the suppression list is, as its card says.
+const SUPPRESSION_TEXT: &str = "The addresses a receiving server said do not exist, or whose domain receives no email. oxploy sends them nothing more: an app's message skips them, and the Inbox asks before writing to one. Sending to addresses that are gone is what bought lists do, and it costs the server's address its name with the big providers. An address leaves the list once a message to it is taken, or when you take it off.";
 
 /// What the server's own mailboxes are for, as their card says.
 const MAILBOXES_TEXT: &str = "They always receive email, with no domain or mailbox to make: other mail servers write to postmaster about a problem with this one, and people report spam sent from it to abuse. Their members will get a copy of what each receives, once oxploy forwards email. Send one an email to try the mail server, and it shows under Received.";
@@ -110,6 +117,7 @@ pub async fn page(cx: &Cx) -> Result<impl View> {
                     server_mailboxes(host: &mail.host, mailboxes: &own_mailboxes)
                 )
                 settings_card(title: "Blocklist", text: BLOCKLIST_TEXT, blocklist_form())
+                settings_card(title: "Suppression list", text: SUPPRESSION_TEXT, suppression_card())
                 settings_card(title: "Send a test email", text: &test_text, send_test())
                 settings_card(
                     title: "Received",
@@ -569,6 +577,89 @@ async fn blocklist_form(cx: &Cx) -> Result<impl View> {
     })
 }
 
+/// The suppression list's scope, and every address on it, with the organization whose
+/// message bounced. A shard answers requests of its own, so it checks access itself.
+#[shard]
+async fn suppression_card(cx: &Cx) -> Result<impl View> {
+    require_server_owner(cx).await?;
+    let per_organization = MailServer::get_in(&db(cx))
+        .await?
+        .is_some_and(|server| server.suppresses_per_organization());
+    let mut rows = Vec::new();
+    for entry in Suppression::all_in(&db(cx)).await? {
+        let who = match entry.organization_id {
+            Some(id) => Organization::filter_by_id(id)
+                .first()
+                .exec(&mut db(cx))
+                .await?
+                .map_or_else(|| "An organization gone since".to_owned(), |organization| organization.name),
+            None => "The mail server's own mailboxes".to_owned(),
+        };
+        rows.push(SuppressedRow { id: entry.id, address: entry.address, who, reason: entry.reason, at: entry.created_at });
+    }
+    let scope_url = href!(set_suppression_scope).resolve(cx);
+    let remove_url = href!(remove_suppression).resolve(cx);
+    let scope_id = element_id(cx);
+
+    Ok(view! {
+        <form method="post" action=(&scope_url) class="flex flex-col gap-2 sm:flex-row sm:items-center">
+            <label for=(&scope_id) class="shrink-0 text-sm font-medium">"An address on it holds for"</label>
+            select(
+                attrs: attributes! { id=(&scope_id) name="scope" class="sm:max-w-xs" },
+                <option value="server" selected=((!per_organization).then_some(""))>"The whole server"</option>
+                <option value="organization" selected=(per_organization.then_some(""))>"The organization whose message bounced"</option>
+            )
+            button(variant: ButtonVariant::Outline, size: ButtonSize::Sm, attrs: attributes! { type="submit" }, "Save")
+        </form>
+        field_description(
+            "The whole server keeps every organization from writing to an address one of them found gone, which spares the address all their email leaves from. The other way, each organization keeps its own list."
+        )
+        suppression_list(rows: &rows, remove_url: &remove_url, removes: true, empty: "No address yet. One goes on it when a receiving server says it does not exist.")
+    })
+}
+
+/// An address on the suppression list, as a list of them shows it.
+pub(crate) struct SuppressedRow {
+    pub id: u64,
+    pub address: String,
+    /// Whose message bounced.
+    pub who: String,
+    pub reason: String,
+    /// When it went on the list, in seconds since the Unix epoch.
+    pub at: i64,
+}
+
+/// Addresses on the suppression list, each with why and when, and a button that takes it
+/// off for whoever `removes`, which sends its ID to `remove_url`. `empty` when there are
+/// none.
+#[component]
+pub(crate) async fn suppression_list(rows: &[SuppressedRow], remove_url: &str, removes: bool, empty: &str) -> Result<impl View> {
+    Ok(view! {
+        if rows.is_empty() {
+            <p class="rounded-lg border border-dashed border-border px-4 py-3 text-sm text-muted-foreground">(empty)</p>
+        } else {
+            <ul class="divide-y divide-border rounded-lg border border-border">
+                #[key(row.id)]
+                for row in rows {
+                    <li class="flex flex-col gap-2 p-4 sm:flex-row sm:items-start sm:justify-between">
+                        <div class="flex min-w-0 flex-col gap-0.5">
+                            <span class="font-mono text-sm break-all">(&row.address)</span>
+                            <span class="text-xs break-all text-muted-foreground">(&row.reason)</span>
+                            <span class="text-xs text-muted-foreground">(&row.who) " · " created_at(seconds: row.at)</span>
+                        </div>
+                        if removes {
+                            <form method="post" action=(remove_url) class="shrink-0">
+                                <input type="hidden" name="id" value=(row.id.to_string())>
+                                button(variant: ButtonVariant::Outline, size: ButtonSize::Sm, attrs: attributes! { type="submit" }, "Take off")
+                            </form>
+                        }
+                    </li>
+                }
+            </ul>
+        }
+    })
+}
+
 /// The messages sent, the newest first, why they cannot be read, or `empty` when there
 /// are none.
 #[component]
@@ -855,6 +946,44 @@ async fn set_blocklist(cx: &Cx, Form(form): Form<BlocklistForm>) -> Result<SeeOt
     if let Err(problem) = server.set_blocklist(&db(cx), &form.zone, form.refuses.is_some()).await? {
         return Err(bad_request(problem).into());
     }
+    Ok(see_other(href!(page).resolve(cx)))
+}
+
+/// The suppression list's scope form: `server` or `organization`.
+#[derive(Deserialize)]
+struct SuppressionScopeForm {
+    scope: String,
+}
+
+/// Has an address on the suppression list hold for the whole server, or for the
+/// organization whose message bounced.
+#[route(POST "./set-suppression-scope")]
+async fn set_suppression_scope(cx: &Cx, Form(form): Form<SuppressionScopeForm>) -> Result<SeeOther> {
+    require_server_owner(cx).await?;
+    let Some(mut server) = MailServer::get_in(&db(cx)).await? else {
+        return Err(bad_request("The mail server is off").into());
+    };
+    let per_organization = match form.scope.as_str() {
+        "server" => false,
+        "organization" => true,
+        _ => return Err(bad_request("Pick the whole server, or the organization").into()),
+    };
+    server.set_suppression_scope(&db(cx), per_organization).await?;
+    Ok(see_other(href!(page).resolve(cx)))
+}
+
+/// A form that names an address on the suppression list.
+#[derive(Deserialize)]
+struct SuppressionForm {
+    id: u64,
+}
+
+/// Takes an address off the suppression list.
+#[route(POST "./remove-suppression")]
+async fn remove_suppression(cx: &Cx, Form(form): Form<SuppressionForm>) -> Result<SeeOther> {
+    require_server_owner(cx).await?;
+    let entry = Suppression::find(&db(cx), form.id).await?.ok_or_not_found()?;
+    entry.remove(&db(cx)).await?;
     Ok(see_other(href!(page).resolve(cx)))
 }
 

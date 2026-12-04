@@ -648,6 +648,7 @@ mod tests {
     use crate::db::TestDb;
     use crate::features::email::{EmailDomain, Mailbox};
     use crate::features::mail_server::store::{Outgoing, OutgoingState, TestStore};
+    use crate::features::suppression::Suppression;
 
     /// A receiver on a free port of this machine, for the mailbox `oi@example.com`.
     async fn receiver(
@@ -882,6 +883,8 @@ mod tests {
         let (_, failed) = test.store.by_token(ana.token.clone()).await.unwrap().unwrap();
         assert_eq!(failed.state, OutgoingState::Failed);
         assert_eq!(failed.reply, "550 5.1.1 The email account that you tried to reach does not exist.");
+        let listed: Vec<String> = Suppression::all_in(&db.db).await.unwrap().into_iter().map(|entry| entry.address).collect();
+        assert_eq!(listed, ["ana@example.net"], "the address a notice says is gone goes on the suppression list");
         let (_, still) = test.store.by_token(bia.token.clone()).await.unwrap().unwrap();
         assert_eq!(still.state, OutgoingState::Queued, "an automatic reply fails nothing");
         // oi@ reads the notice of the failure in plain words, and the automatic reply, but
