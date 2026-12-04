@@ -38,6 +38,9 @@ const MAX_ERRORS: usize = 10;
 /// How long the server waits for the sender's next line: RFC 5321 asks for 5 minutes.
 const IDLE: Duration = Duration::from_secs(5 * 60);
 
+/// How long a sending server refused as it connects may stay, to say QUIT.
+const TURNED_AWAY: Duration = Duration::from_secs(30);
+
 /// How long the TLS handshake after `STARTTLS` may take.
 const HANDSHAKE: Duration = Duration::from_secs(60);
 
@@ -72,6 +75,20 @@ pub struct Envelope {
     pub to: Vec<String>,
     /// The message: its header fields, a blank line, and its body.
     pub data: Vec<u8>,
+    /// Why a blocklist lists the sending server's address, if it does.
+    pub listed: Option<String>,
+}
+
+/// What the server makes of the address a sending server connects from.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Screening {
+    /// Nothing against it.
+    Clear,
+    /// A blocklist lists it, for the reason given: its messages are kept as spam.
+    Listed(String),
+    /// It is refused, for the reason given: the greeting says so, and nothing but `QUIT`
+    /// is answered after it.
+    Refused(String),
 }
 
 /// What became of a message that arrived whole.
@@ -94,6 +111,11 @@ pub(super) trait Server {
     /// What `STARTTLS` needs: the host's certificate, once there is one.
     fn tls(&self) -> Option<TlsAcceptor>;
 
+    /// What it makes of the address `peer` connects from, before it greets it.
+    async fn screen(&self, _peer: IpAddr) -> Screening {
+        Screening::Clear
+    }
+
     /// Whether email to `address` is received here.
     async fn recipient(&self, address: &str) -> Recipient;
 
@@ -108,9 +130,14 @@ where
     D: Server,
 {
     let mut stream = BufReader::new(stream);
+    let listed = match server.screen(peer).await {
+        Screening::Clear => None,
+        Screening::Listed(why) => Some(why),
+        Screening::Refused(why) => return turn_away(&mut stream, &why).await,
+    };
     reply(&mut stream, &format!("220 {} ESMTP oxploy", server.host())).await?;
     let acceptor = server.tls();
-    let Next::StartTls = talk(&mut stream, peer, server, acceptor.is_some(), None).await? else {
+    let Next::StartTls = talk(&mut stream, peer, server, acceptor.is_some(), None, &listed).await? else {
         return Ok(());
     };
     let Some(acceptor) = acceptor else {
@@ -124,8 +151,27 @@ where
     };
     let tls = described(stream.get_ref().1);
     let mut stream = BufReader::new(stream);
-    talk(&mut stream, peer, server, false, Some(tls)).await?;
+    talk(&mut stream, peer, server, false, Some(tls), &listed).await?;
     Ok(())
+}
+
+/// Refuses a sending server as it connects, saying `why`: RFC 5321 has the greeting say
+/// 554, and the server answer nothing but QUIT after it.
+async fn turn_away<S: AsyncRead + AsyncWrite + Unpin>(stream: &mut BufReader<S>, why: &str) -> io::Result<()> {
+    reply(stream, &format!("554 {}", why.replace(['\r', '\n'], " "))).await?;
+    let mut line = Vec::new();
+    for _ in 0..MAX_ERRORS {
+        line.clear();
+        match tokio::time::timeout(TURNED_AWAY, (&mut *stream).take(MAX_COMMAND).read_until(b'\n', &mut line)).await {
+            Ok(Ok(read)) if read > 0 => {}
+            _ => return Ok(()),
+        }
+        if line.len() >= 4 && line[..4].eq_ignore_ascii_case(b"QUIT") {
+            return reply(stream, "221 Closing").await;
+        }
+        reply(stream, "503 Nothing but QUIT is taken from this sender").await?;
+    }
+    reply(stream, "421 Too many commands, closing").await
 }
 
 /// How a run of commands ended.
@@ -139,13 +185,15 @@ enum Next {
 /// Answers the sender's commands until it ends the conversation or asks for TLS. The
 /// reply to the hello offers TLS when `offers_tls`. `tls` is the TLS the commands come
 /// over, once the conversation started over after `STARTTLS`: RFC 3207 has both sides
-/// forget what was said before, since anyone on the way could have changed it.
+/// forget what was said before, since anyone on the way could have changed it. `listed`
+/// says why a blocklist lists the sender, if it does, for each message it sends.
 async fn talk<S: AsyncRead + AsyncWrite + Unpin, D: Server>(
     stream: &mut BufReader<S>,
     peer: IpAddr,
     server: &D,
     offers_tls: bool,
     tls: Option<String>,
+    listed: &Option<String>,
 ) -> io::Result<Next> {
     let host = server.host();
     let mut helo: Option<String> = None;
@@ -271,6 +319,7 @@ async fn talk<S: AsyncRead + AsyncWrite + Unpin, D: Server>(
                                 from: from.take().unwrap_or_default(),
                                 to: std::mem::take(&mut to),
                                 data,
+                                listed: listed.clone(),
                             })
                             .await;
                         match kept {
@@ -437,6 +486,8 @@ mod tests {
         keeps: bool,
         /// Why a message is refused, if it is.
         refuses: Option<String>,
+        /// What it makes of the sender's address.
+        screening: Screening,
         /// The certificate STARTTLS presents, if any.
         tls: Option<TlsAcceptor>,
         kept: Mutex<Vec<Envelope>>,
@@ -447,6 +498,7 @@ mod tests {
             Fake {
                 keeps,
                 refuses: None,
+                screening: Screening::Clear,
                 tls,
                 kept: Mutex::new(Vec::new()),
             }
@@ -460,6 +512,10 @@ mod tests {
 
         fn tls(&self) -> Option<TlsAcceptor> {
             self.tls.clone()
+        }
+
+        async fn screen(&self, _peer: IpAddr) -> Screening {
+            self.screening.clone()
         }
 
         async fn recipient(&self, address: &str) -> Recipient {
@@ -585,6 +641,59 @@ mod tests {
             replies.contains("\r\n550 The message fails DMARC, and bank.example asks to reject what fails\r\n250 OK\r\n"),
             "{replies}"
         );
+    }
+
+    #[tokio::test]
+    async fn a_sender_refused_as_it_connects_gets_nothing_but_quit() {
+        let server = Fake {
+            screening: Screening::Refused("192.0.2.1 is listed in Spamhaus ZEN".to_owned()),
+            ..Fake::new(true, None)
+        };
+        let (replies, kept) = play_with(
+            server,
+            concat!(
+                "EHLO sender.example\r\n",
+                "MAIL FROM:<ana@sender.example>\r\n",
+                "QUIT\r\n",
+                "RCPT TO:<oi@example.com>\r\n",
+            ),
+        )
+        .await;
+
+        assert!(kept.is_empty());
+        assert_eq!(
+            replies,
+            concat!(
+                "554 192.0.2.1 is listed in Spamhaus ZEN\r\n",
+                "503 Nothing but QUIT is taken from this sender\r\n",
+                "503 Nothing but QUIT is taken from this sender\r\n",
+                "221 Closing\r\n",
+            )
+        );
+    }
+
+    #[tokio::test]
+    async fn a_listed_senders_messages_say_why() {
+        let server = Fake {
+            screening: Screening::Listed("Listed in Spamhaus ZEN as an infected machine (XBL)".to_owned()),
+            ..Fake::new(true, None)
+        };
+        let (replies, kept) = play_with(
+            server,
+            concat!(
+                "HELO sender.example\r\n",
+                "MAIL FROM:<ana@sender.example>\r\n",
+                "RCPT TO:<oi@example.com>\r\n",
+                "DATA\r\n",
+                "Hi\r\n",
+                ".\r\n",
+            ),
+        )
+        .await;
+
+        assert!(replies.starts_with("220 "), "{replies}");
+        assert!(replies.ends_with("250 OK, kept\r\n"), "{replies}");
+        assert_eq!(kept[0].listed.as_deref(), Some("Listed in Spamhaus ZEN as an infected machine (XBL)"));
     }
 
     #[tokio::test]

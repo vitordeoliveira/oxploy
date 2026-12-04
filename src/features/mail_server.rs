@@ -13,6 +13,9 @@
 //! It sends email too: see [`sender`]. Each domain signs what it sends with a key of its
 //! own, see [`dkim`], and publishes the records of [`records`].
 //!
+//! Whoever runs the server may have it ask a blocklist about each sending server as it
+//! connects: see [`blocklist`].
+//!
 //! The records are checked at the DNS servers in charge of each name, not through this
 //! server's resolver. A resolver keeps an answer for as long as its TTL says, a day for
 //! many PTR records, and keeps "no such name" too, for half an hour at Cloudflare: asked
@@ -38,6 +41,7 @@ use super::project::now;
 use crate::db::db;
 
 pub mod authentication;
+pub mod blocklist;
 pub mod certificate;
 mod client;
 pub mod compose;
@@ -69,6 +73,14 @@ pub struct MailServer {
 
     /// When it was turned on, in seconds since the Unix epoch.
     pub created_at: i64,
+
+    /// The zone of the blocklist each sending server's address is looked up in as it
+    /// connects, such as `zen.spamhaus.org`, or `None` while none is: see [`blocklist`].
+    pub blocklist: Option<String>,
+
+    /// Whether a sending server the blocklist lists is refused as it connects, rather
+    /// than its messages kept as spam. `None` counts as not.
+    pub blocklist_refuses: Option<bool>,
 }
 
 impl MailServer {
@@ -83,14 +95,54 @@ impl MailServer {
         let Some(host) = domain::normalize_host(host) else {
             return Ok(Err(format!("{} is not a hostname, such as mail.example.com", host.trim())));
         };
+        // A new hostname keeps the blocklist the server had.
+        let before = Self::get_in(&db(cx)).await?;
         Self::turn_off(cx).await?;
-        let server = toasty::create!(MailServer {
+        let mut server = toasty::create!(MailServer {
             host,
             created_at: now(),
         })
         .exec(&mut db(cx))
         .await?;
+        if let Some(before) = before
+            && before.blocklist.is_some()
+        {
+            server
+                .update()
+                .blocklist(before.blocklist)
+                .blocklist_refuses(before.blocklist_refuses)
+                .exec(&mut db(cx))
+                .await?;
+        }
         Ok(Ok(server))
+    }
+
+    /// Has the server ask the blocklist of `zone` about each sending server, or none
+    /// when it is empty, and refuse those it lists when `refuses`, rather than keep their
+    /// messages as spam. Returns what is wrong instead, changing nothing, when `zone` is
+    /// not one.
+    pub async fn set_blocklist(
+        &mut self,
+        db: &Db,
+        zone: &str,
+        refuses: bool,
+    ) -> toasty::Result<std::result::Result<(), String>> {
+        let zone = match blocklist::zone(zone) {
+            Ok(zone) => zone,
+            Err(problem) => return Ok(Err(problem)),
+        };
+        let refuses = zone.is_some() && refuses;
+        self.update()
+            .blocklist(zone)
+            .blocklist_refuses(Some(refuses))
+            .exec(&mut db.clone())
+            .await?;
+        Ok(Ok(()))
+    }
+
+    /// Whether a sending server the blocklist lists is refused as it connects.
+    pub fn refuses_listed(&self) -> bool {
+        self.blocklist_refuses == Some(true)
     }
 
     /// Turns the mail server off, which forgets its hostname and the DKIM key of it.
@@ -316,7 +368,30 @@ pub async fn port_25_open() -> bool {
 
 #[cfg(test)]
 mod tests {
+    use topcoat::context::CxTestBuilder;
+
     use super::*;
+    use crate::db::TestDb;
+
+    #[tokio::test]
+    async fn the_blocklist_is_off_until_picked_and_kept_with_a_new_hostname() {
+        let test = TestDb::new().await;
+        let cx = CxTestBuilder::new().app_context(test.db.clone()).build();
+        let mut server = MailServer::turn_on(&cx, "mail.example.com").await.unwrap().unwrap();
+        assert_eq!((server.blocklist.clone(), server.refuses_listed()), (None, false));
+
+        server.set_blocklist(&test.db, " Zen.Spamhaus.org. ", true).await.unwrap().unwrap();
+        let found = MailServer::get_in(&test.db).await.unwrap().unwrap();
+        assert_eq!((found.blocklist.as_deref(), found.refuses_listed()), (Some("zen.spamhaus.org"), true));
+        assert!(server.set_blocklist(&test.db, "not a zone", false).await.unwrap().is_err());
+
+        // A new hostname keeps it, and an empty zone turns it off, refusing nothing.
+        let mut server = MailServer::turn_on(&cx, "mx.example.com").await.unwrap().unwrap();
+        assert_eq!(server.blocklist.as_deref(), Some("zen.spamhaus.org"));
+        server.set_blocklist(&test.db, "", true).await.unwrap().unwrap();
+        let found = MailServer::get_in(&test.db).await.unwrap().unwrap();
+        assert_eq!((found.blocklist.clone(), found.refuses_listed()), (None, false));
+    }
 
     #[tokio::test]
     #[ignore = "needs the internet"]

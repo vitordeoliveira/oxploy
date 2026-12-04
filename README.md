@@ -84,6 +84,12 @@ readable by its user alone, and renews it when a third of its life is left.
 The DKIM keys that sign the email it sends, one for each domain and one for the mail
 server's hostname, oxploy makes itself and keeps in its database. Only their public halves
 leave the server, in the TXT records the panel shows.
+A blocklist of the addresses that send spam, a DNSBL such as Spamhaus ZEN, is off until
+whoever runs the server picks one on the Mail server page, since each list has terms of use
+of its own: Spamhaus's free public mirror is for non-commercial use only, and a company uses
+its Data Query Service, whose zone holds the key it gives. Once one is picked, each server
+that connects to deliver email is looked up in it, and what a listed one sends goes to the
+Spam folder, or it is refused as it connects, as set there.
 An app turned on to send email, in the Email card of its Advanced tab, sends as one of its
 organization's mailboxes: it posts each message as JSON to `OXPLOY_EMAIL_URL`, with
 `OXPLOY_EMAIL_TOKEN` as `Authorization: Bearer <token>`, and `OXPLOY_EMAIL_FROM` names

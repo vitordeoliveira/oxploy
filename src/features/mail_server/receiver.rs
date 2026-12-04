@@ -16,14 +16,19 @@
 //! writes what it found between those two fields: see
 //! [`authentication`](super::authentication). One that fails DMARC is refused, or kept
 //! as spam, when the domain of its `From` field asks so.
+//!
+//! Once whoever runs the server picks a blocklist, each sending server's address is
+//! looked up in it as it connects: one it lists is refused there, or its messages kept as
+//! spam, as the server is set. See [`blocklist`](super::blocklist).
 
 use std::io;
-use std::net::Ipv4Addr;
+use std::net::{IpAddr, Ipv4Addr};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
 use jiff::Timestamp;
 use jiff::tz::TimeZone;
+use hickory_resolver::TokioResolver;
 use mail_auth::MessageAuthenticator;
 use mail_parser::MessageParser;
 use toasty::Db;
@@ -36,8 +41,9 @@ use topcoat::context::{Cx, app_context};
 
 use super::MailServer;
 use super::authentication::{self, Authentication, Disposition};
+use super::blocklist::{self, Answer};
 use super::certificate::{CertificateStatus, Certificates};
-use super::smtp::{self, Envelope, Kept, Recipient};
+use super::smtp::{self, Envelope, Kept, Recipient, Screening};
 use super::store::{Email, MailStore};
 pub use super::store::Folder;
 use crate::features::caddy::Caddy;
@@ -120,6 +126,9 @@ struct Shared {
     /// Checks who sent each message. `None` when this server's DNS resolver cannot be
     /// set up, and in tests, which keep off the network.
     authenticator: Option<MessageAuthenticator>,
+    /// Asks the blocklist, once one is picked. `None` when this server's DNS resolver
+    /// cannot be set up.
+    resolver: Option<TokioResolver>,
     listening: Mutex<Listening>,
     /// The task that accepts connections, while it listens.
     task: tokio::sync::Mutex<Option<JoinHandle<()>>>,
@@ -170,6 +179,7 @@ impl Receiver {
                 db,
                 certificates,
                 authenticator,
+                resolver: super::resolver().ok(),
                 listening: Mutex::new(Listening::Off),
                 task: tokio::sync::Mutex::new(None),
             }),
@@ -320,6 +330,24 @@ impl smtp::Server for Session {
         &self.host
     }
 
+    async fn screen(&self, peer: IpAddr) -> Screening {
+        let Ok(Some(server)) = MailServer::get_in(&self.shared.db).await else {
+            return Screening::Clear;
+        };
+        let (Some(zone), Some(resolver)) = (&server.blocklist, &self.shared.resolver) else {
+            return Screening::Clear;
+        };
+        let Answer::Listed(codes) = blocklist::look_up(resolver, zone, peer).await else {
+            return Screening::Clear;
+        };
+        if server.refuses_listed() {
+            eprintln!("oxploy: refused a sending server at {peer}: {}", blocklist::why(zone, &codes));
+            Screening::Refused(blocklist::refusal(zone, peer, &codes))
+        } else {
+            Screening::Listed(blocklist::why(zone, &codes))
+        }
+    }
+
     fn tls(&self) -> Option<TlsAcceptor> {
         self.shared.certificates.as_ref()?.acceptor(&self.host)
     }
@@ -357,8 +385,12 @@ impl smtp::Server for Session {
             );
             return Kept::Refused(format!("The message fails DMARC, and {domain} asks to reject what fails"));
         }
-        let spam = (disposition == Disposition::Quarantine)
+        let quarantined = (disposition == Disposition::Quarantine)
             .then(|| format!("It failed DMARC, and {domain} asks to quarantine what fails"));
+        let spam = match (quarantined, envelope.listed.clone()) {
+            (Some(quarantined), Some(listed)) => Some(format!("{listed}. {quarantined}")),
+            (quarantined, listed) => quarantined.or(listed),
+        };
         let received_at = now();
         let mut message =
             trace(&envelope, &self.host, received_at, authentication.as_ref()).into_bytes();
@@ -731,6 +763,29 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn a_listed_senders_message_is_kept_as_spam() {
+        let (test, db) = (TestStore::new(), TestDb::new().await);
+        let domain = EmailDomain::add(&db.db, 1, "example.com").await.unwrap().unwrap();
+        Mailbox::add(&db.db, 1, domain.id, "oi").await.unwrap().unwrap();
+        let receiver = Receiver::new(0, test.store.clone(), db.db.clone(), None, None);
+        let session = Session {
+            host: Arc::from("mail.example.com"),
+            shared: receiver.shared.clone(),
+        };
+        let envelope = Envelope {
+            to: vec!["oi@example.com".to_owned()],
+            data: b"Subject: Win\r\n\r\nWin\r\n".to_vec(),
+            listed: Some("Listed in Spamhaus ZEN as an infected machine (XBL)".to_owned()),
+            ..gmail()
+        };
+        assert_eq!(smtp::Server::keep(&session, envelope).await, Kept::Yes);
+
+        assert!(receiver.received_at("oi@example.com", Folder::Inbox).await.unwrap().is_empty());
+        let spam = receiver.received_at("oi@example.com", Folder::Spam).await.unwrap();
+        assert_eq!(spam[0].spam.as_deref(), Some("Listed in Spamhaus ZEN as an infected machine (XBL)"));
+    }
+
     fn gmail() -> Envelope {
         Envelope {
             peer: "209.85.220.41".parse().unwrap(),
@@ -740,6 +795,7 @@ mod tests {
             from: "ana@gmail.com".to_owned(),
             to: vec!["oi@test.example.com".to_owned()],
             data: Vec::new(),
+            listed: None,
         }
     }
 

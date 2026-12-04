@@ -523,6 +523,7 @@ mod tests {
             from: from.to_owned(),
             to: vec!["oi@mail.example.net".to_owned()],
             data,
+            listed: None,
         }
     }
 

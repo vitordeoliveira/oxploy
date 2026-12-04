@@ -1,6 +1,6 @@
 //! The mail server's page, which only the super admin sees: the DNS records its
-//! hostname needs, its own mailboxes, a test email, and the messages it received and
-//! sent. It is turned on and off in Settings. See
+//! hostname needs, its own mailboxes, the blocklist it asks about senders, a test email,
+//! and the messages it received and sent. It is turned on and off in Settings. See
 //! [`mail_server`](crate::features::mail_server).
 
 use serde::Deserialize;
@@ -26,11 +26,13 @@ use crate::components::button::button;
 use crate::components::copy_text::copy_text;
 use crate::components::field::{field, field_description, field_label};
 use crate::components::input::input;
+use crate::components::switch::switch;
 use crate::db::db;
 use crate::features::caddy::Caddy;
 use crate::features::domain::Resolution;
 use crate::features::email::{self, MAX_ADDRESS, ServerMailboxMember};
 use crate::features::mail_server::authentication::{Authentication, Verdict};
+use crate::features::mail_server::blocklist;
 use crate::features::mail_server::certificate::CertificateStatus;
 use crate::features::mail_server::dkim::DkimKey;
 use crate::features::mail_server::receiver::{self, Listening, Received, Receiver};
@@ -38,6 +40,9 @@ use crate::features::mail_server::records::{self, Dkim, Dmarc, Spf};
 use crate::features::mail_server::sender::{self, OutgoingState, Sender, Sent};
 use crate::features::mail_server::{self, MailServer, Reverse};
 use crate::features::time_zone;
+
+/// What the blocklist is, as its card says.
+const BLOCKLIST_TEXT: &str = "A list of the addresses that send spam, which the mail server asks about each server that connects to deliver email, before it sends anything. It is off until you pick one: each list has terms of use of its own, which you accept by turning it on.";
 
 /// What the server's own mailboxes are for, as their card says.
 const MAILBOXES_TEXT: &str = "They always receive email, with no domain or mailbox to make: other mail servers write to postmaster about a problem with this one, and people report spam sent from it to abuse. Their members will get a copy of what each receives, once oxploy forwards email. Send one an email to try the mail server, and it shows under Received.";
@@ -61,7 +66,7 @@ pub async fn page(cx: &Cx) -> Result<impl View> {
         "From postmaster@{host}, signed with the hostname's DKIM key. Send it to a Gmail address, then open it there with Show original to see whether SPF, DKIM and DMARC passed."
     );
     let received_text = format!(
-        "The last {}, for the server's mailboxes and every organization's domains, the newest first, with whether each sender passed SPF, DKIM and DMARC. None is refused for failing them yet. oxploy keeps every message as it arrived, in mail.db in its data folder, but shows what one says only in the Inbox of whoever reads its mailbox: postmaster's and abuse's are yours.",
+        "The last {}, for the server's mailboxes and every organization's domains, the newest first, with whether each sender passed SPF, DKIM and DMARC. One that fails DMARC is refused, or kept as spam, when its domain asks so. oxploy keeps every message as it arrived, in mail.db in its data folder, but shows what one says only in the Inbox of whoever reads its mailbox: postmaster's and abuse's are yours.",
         receiver::LISTED
     );
     let received_empty = format!(
@@ -103,6 +108,7 @@ pub async fn page(cx: &Cx) -> Result<impl View> {
                     text: MAILBOXES_TEXT,
                     server_mailboxes(host: &mail.host, mailboxes: &own_mailboxes)
                 )
+                settings_card(title: "Blocklist", text: BLOCKLIST_TEXT, blocklist_form())
                 settings_card(title: "Send a test email", text: &test_text, send_test())
                 settings_card(
                     title: "Received",
@@ -496,6 +502,72 @@ async fn send_test(cx: &Cx) -> Result<impl View> {
     })
 }
 
+/// The blocklist's form, with whether the list answers this server, which it looks up
+/// once the page is connected, through its test entry. A shard answers requests of its
+/// own, so it checks access itself.
+#[shard]
+async fn blocklist_form(cx: &Cx) -> Result<impl View> {
+    require_server_owner(cx).await?;
+    let server = MailServer::get_in(&db(cx)).await?;
+    let zone = server.as_ref().and_then(|server| server.blocklist.clone());
+    let refuses = server.as_ref().is_some_and(MailServer::refuses_listed);
+    let check = match &zone {
+        None => None,
+        Some(_) if !connected(cx) => Some(Check::Checking),
+        Some(zone) => Some(match mail_server::resolver() {
+            Err(problem) => Check::Bad(format!("This server's DNS resolver cannot be set up: {problem}")),
+            Ok(resolver) => match blocklist::test(&resolver, zone).await {
+                Ok(_) => Check::Good(format!(
+                    "{} answers this server: it lists its test entry 127.0.0.2, as it should.",
+                    blocklist::name(zone)
+                )),
+                Err(why) => Check::Bad(format!("{why}. Until it answers, no sender is held back.")),
+            },
+        }),
+    };
+    let action = href!(set_blocklist).resolve(cx);
+    let (zone_id, zone_about) = (element_id(cx), element_id(cx));
+
+    Ok(view! {
+        <form method="post" action=(&action) class="flex flex-col gap-4">
+            field(
+                field_label(attrs: attributes! { for=(&zone_id) }, "Zone")
+                input(
+                    attrs: attributes! {
+                        id=(&zone_id)
+                        name="zone"
+                        value=(zone.clone().unwrap_or_default())
+                        placeholder=(blocklist::SPAMHAUS)
+                        maxlength="253"
+                        aria-describedby=(&zone_about)
+                        class="font-mono"
+                        spellcheck="false"
+                        autocomplete="off"
+                        autocapitalize="off"
+                    }
+                )
+                field_description(
+                    attrs: attributes! { id=(&zone_about) },
+                    "zen.spamhaus.org is Spamhaus's free public mirror, for non-commercial use only, which refuses lookups that come through public resolvers such as 1.1.1.1. A company uses Spamhaus's Data Query Service instead, with the zone that holds the key it gives: <key>.zen.dq.spamhaus.net. Another list works the same way, with its own zone. Leave it empty to turn it off."
+                )
+            )
+            <label class="flex cursor-pointer items-start gap-3">
+                switch(attrs: attributes! { name="refuses" value="on" checked=(refuses.then_some("")) class="mt-0.5" })
+                <span class="flex flex-col gap-0.5">
+                    <span class="text-sm font-medium">"Refuse listed senders as they connect"</span>
+                    <span class="text-xs text-muted-foreground">"While it is off, what they send is kept in the Spam folder of its mailboxes, with why, so that a mistake of the list loses nothing. Turn it on once the list has made none for a while."</span>
+                </span>
+            </label>
+            <div class="flex justify-end">
+                button(attrs: attributes! { type="submit" }, "Save")
+            </div>
+        </form>
+        if let Some(check) = &check {
+            check_line(check: check)
+        }
+    })
+}
+
 /// The messages sent, the newest first, why they cannot be read, or `empty` when there
 /// are none.
 #[component]
@@ -743,6 +815,28 @@ async fn send_test_email(cx: &Cx, Form(form): Form<TestEmailForm>) -> Result<See
     };
     let from = format!("postmaster@{}", server.host);
     if let Err(problem) = email::send_test(&db(cx), Sender::get(cx), &from, None, &form.to).await? {
+        return Err(bad_request(problem).into());
+    }
+    Ok(see_other(href!(page).resolve(cx)))
+}
+
+/// The blocklist form: its zone, empty for none, and whether listed senders are refused.
+#[derive(Deserialize)]
+struct BlocklistForm {
+    #[serde(default)]
+    zone: String,
+    #[serde(default)]
+    refuses: Option<String>,
+}
+
+/// Picks the blocklist the mail server asks about each sending server, or none.
+#[route(POST "./set-blocklist")]
+async fn set_blocklist(cx: &Cx, Form(form): Form<BlocklistForm>) -> Result<SeeOther> {
+    require_server_owner(cx).await?;
+    let Some(mut server) = MailServer::get_in(&db(cx)).await? else {
+        return Err(bad_request("The mail server is off").into());
+    };
+    if let Err(problem) = server.set_blocklist(&db(cx), &form.zone, form.refuses.is_some()).await? {
         return Err(bad_request(problem).into());
     }
     Ok(see_other(href!(page).resolve(cx)))
