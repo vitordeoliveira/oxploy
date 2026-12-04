@@ -14,7 +14,8 @@
 //!
 //! Before keeping a message, oxploy checks who sent it, with SPF, DKIM and DMARC, and
 //! writes what it found between those two fields: see
-//! [`authentication`](super::authentication).
+//! [`authentication`](super::authentication). One that fails DMARC is refused, or kept
+//! as spam, when the domain of its `From` field asks so.
 
 use std::io;
 use std::net::Ipv4Addr;
@@ -34,9 +35,9 @@ use tokio_rustls::TlsAcceptor;
 use topcoat::context::{Cx, app_context};
 
 use super::MailServer;
-use super::authentication::{self, Authentication};
+use super::authentication::{self, Authentication, Disposition};
 use super::certificate::{CertificateStatus, Certificates};
-use super::smtp::{self, Envelope, Recipient};
+use super::smtp::{self, Envelope, Kept, Recipient};
 use super::store::{Email, MailStore};
 pub use super::store::Folder;
 use crate::features::caddy::Caddy;
@@ -335,13 +336,29 @@ impl smtp::Server for Session {
         }
     }
 
-    async fn keep(&self, envelope: Envelope) -> bool {
+    async fn keep(&self, envelope: Envelope) -> Kept {
         let authentication = match &self.shared.authenticator {
             Some(authenticator) => {
                 Some(authentication::check(authenticator, &envelope, &self.host).await)
             }
             None => None,
         };
+        let disposition = authentication
+            .as_ref()
+            .map_or(Disposition::Deliver, Authentication::disposition);
+        let domain = authentication
+            .as_ref()
+            .map(|authentication| authentication.dmarc.domain.clone())
+            .unwrap_or_default();
+        if disposition == Disposition::Reject {
+            eprintln!(
+                "oxploy: refused an email from {} ([{}]): it fails DMARC, and {domain} asks to reject what fails",
+                envelope.helo, envelope.peer
+            );
+            return Kept::Refused(format!("The message fails DMARC, and {domain} asks to reject what fails"));
+        }
+        let spam = (disposition == Disposition::Quarantine)
+            .then(|| format!("It failed DMARC, and {domain} asks to quarantine what fails"));
         let received_at = now();
         let mut message =
             trace(&envelope, &self.host, received_at, authentication.as_ref()).into_bytes();
@@ -364,13 +381,13 @@ impl smtp::Server for Session {
             rcpt_to: envelope.to,
             message,
             delivered_to,
-            spam: None,
+            spam,
         };
         match self.shared.store.keep(email).await {
-            Ok(_) => true,
+            Ok(_) => Kept::Yes,
             Err(error) => {
                 eprintln!("oxploy: could not keep an email: {error}");
-                false
+                Kept::Later
             }
         }
     }
@@ -675,6 +692,43 @@ mod tests {
         let checks = received[0].authentication.as_ref().unwrap();
         assert_eq!(checks.spf.result, "none");
         assert_eq!(checks.dmarc.result, "none");
+    }
+
+    #[tokio::test]
+    #[ignore = "needs the internet"]
+    async fn a_message_that_fails_dmarc_gets_what_its_domain_asks() {
+        let (test, db) = (TestStore::new(), TestDb::new().await);
+        let (receiver, port) = receiver(&test.store, &db.db, super::super::authenticator().ok()).await;
+        // From this machine, which neither domain's SPF names, and unsigned: both fail
+        // DMARC. paypal.com asks to reject what fails, apple.com to quarantine it. The TXT
+        // records of apple.com are too big for UDP, so this asks over TCP too.
+        let forged = |domain: &'static str| {
+            [
+                "HELO sender.example".to_owned(),
+                format!("MAIL FROM:<service@{domain}>"),
+                "RCPT TO:<oi@example.com>".to_owned(),
+                "DATA".to_owned(),
+                format!("From: service@{domain}\r\nSubject: Pay now\r\n\r\nPay now.\r\n."),
+            ]
+        };
+        let codes = async |commands: [String; 5]| {
+            let commands: Vec<&str> = commands.iter().map(String::as_str).collect();
+            talk(port, &commands).await
+        };
+        let rejected = codes(forged("paypal.com")).await;
+        let quarantined = codes(forged("apple.com")).await;
+        receiver.stop().await;
+
+        assert_eq!(rejected.last().map(String::as_str), Some("550"), "{rejected:?}");
+        assert_eq!(quarantined.last().map(String::as_str), Some("250"), "{quarantined:?}");
+        let inbox = receiver.received_at("oi@example.com", Folder::Inbox).await.unwrap();
+        let spam = receiver.received_at("oi@example.com", Folder::Spam).await.unwrap();
+        assert!(inbox.is_empty(), "the rejected one is not kept, the other is spam: {inbox:?}");
+        assert_eq!(spam.len(), 1);
+        assert_eq!(
+            spam[0].spam.as_deref(),
+            Some("It failed DMARC, and apple.com asks to quarantine what fails")
+        );
     }
 
     fn gmail() -> Envelope {

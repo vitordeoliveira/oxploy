@@ -426,7 +426,7 @@ mod tests {
     use tokio_rustls::TlsAcceptor;
 
     use super::super::certificate;
-    use super::super::smtp::{self, Envelope, Recipient, Server};
+    use super::super::smtp::{self, Envelope, Kept, Recipient, Server};
     use super::*;
 
     /// A receiving server that takes email for example.com, as [`smtp`] answers.
@@ -452,9 +452,9 @@ mod tests {
             }
         }
 
-        async fn keep(&self, envelope: Envelope) -> bool {
+        async fn keep(&self, envelope: Envelope) -> Kept {
             self.kept.lock().unwrap().push(envelope);
-            true
+            Kept::Yes
         }
     }
 

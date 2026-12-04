@@ -74,6 +74,18 @@ pub struct Envelope {
     pub data: Vec<u8>,
 }
 
+/// What became of a message that arrived whole.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Kept {
+    /// It is on disk for good.
+    Yes,
+    /// It could not be kept now, so the sender keeps it and tries again later.
+    Later,
+    /// It is refused for good, for the reason given, which the sending server passes on
+    /// to whoever sent it.
+    Refused(String),
+}
+
 /// The server a conversation runs for.
 pub(super) trait Server {
     /// The hostname it greets with.
@@ -85,8 +97,8 @@ pub(super) trait Server {
     /// Whether email to `address` is received here.
     async fn recipient(&self, address: &str) -> Recipient;
 
-    /// Keeps a message that arrived whole, and returns whether it did.
-    async fn keep(&self, envelope: Envelope) -> bool;
+    /// Keeps a message that arrived whole, or refuses it, and says which.
+    async fn keep(&self, envelope: Envelope) -> Kept;
 }
 
 /// Holds the conversation with one sending server, until it ends it or goes quiet.
@@ -261,11 +273,10 @@ async fn talk<S: AsyncRead + AsyncWrite + Unpin, D: Server>(
                                 data,
                             })
                             .await;
-                        // Not kept, the sender keeps it and tries again later.
-                        if kept {
-                            "250 OK, kept".to_owned()
-                        } else {
-                            "451 Could not keep the message, try again later".to_owned()
+                        match kept {
+                            Kept::Yes => "250 OK, kept".to_owned(),
+                            Kept::Later => "451 Could not keep the message, try again later".to_owned(),
+                            Kept::Refused(why) => format!("550 {}", why.replace(['\r', '\n'], " ")),
                         }
                     }
                 }
@@ -424,6 +435,8 @@ mod tests {
     struct Fake {
         /// Whether keeping a message works.
         keeps: bool,
+        /// Why a message is refused, if it is.
+        refuses: Option<String>,
         /// The certificate STARTTLS presents, if any.
         tls: Option<TlsAcceptor>,
         kept: Mutex<Vec<Envelope>>,
@@ -433,6 +446,7 @@ mod tests {
         fn new(keeps: bool, tls: Option<TlsAcceptor>) -> Fake {
             Fake {
                 keeps,
+                refuses: None,
                 tls,
                 kept: Mutex::new(Vec::new()),
             }
@@ -457,11 +471,15 @@ mod tests {
             }
         }
 
-        async fn keep(&self, envelope: Envelope) -> bool {
-            if self.keeps {
-                self.kept.lock().unwrap().push(envelope);
+        async fn keep(&self, envelope: Envelope) -> Kept {
+            if let Some(why) = &self.refuses {
+                return Kept::Refused(why.clone());
             }
-            self.keeps
+            if !self.keeps {
+                return Kept::Later;
+            }
+            self.kept.lock().unwrap().push(envelope);
+            Kept::Yes
         }
     }
 
@@ -540,6 +558,33 @@ mod tests {
         .await;
 
         assert!(replies.ends_with("451 Could not keep the message, try again later\r\n"));
+    }
+
+    #[tokio::test]
+    async fn a_refused_message_is_refused_for_good_and_the_conversation_goes_on() {
+        let server = Fake {
+            refuses: Some("The message fails DMARC, and bank.example asks to reject what fails".to_owned()),
+            ..Fake::new(true, None)
+        };
+        let (replies, kept) = play_with(
+            server,
+            concat!(
+                "EHLO sender.example\r\n",
+                "MAIL FROM:<ceo@bank.example>\r\n",
+                "RCPT TO:<oi@example.com>\r\n",
+                "DATA\r\n",
+                "From: ceo@bank.example\r\n\r\nPay now\r\n",
+                ".\r\n",
+                "NOOP\r\n",
+            ),
+        )
+        .await;
+
+        assert!(kept.is_empty());
+        assert!(
+            replies.contains("\r\n550 The message fails DMARC, and bank.example asks to reject what fails\r\n250 OK\r\n"),
+            "{replies}"
+        );
     }
 
     #[tokio::test]

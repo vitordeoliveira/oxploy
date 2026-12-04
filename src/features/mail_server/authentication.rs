@@ -9,7 +9,9 @@
 //!   see, and what that domain asks for a message where neither did.
 //!
 //! The results go on top of the message in an `Authentication-Results` field, as RFC 8601
-//! describes and Gmail does. They are only recorded: no message is refused for them yet.
+//! describes and Gmail does. A message that fails DMARC gets what the domain of its
+//! `From` field asks in its DMARC record: refused for `reject`, kept as spam for
+//! `quarantine`. See [`Authentication::disposition`].
 
 use std::time::Duration;
 
@@ -58,6 +60,19 @@ pub struct Authentication {
     /// What the domain of the `From` field asks for a message that fails DMARC: `none`,
     /// `quarantine` or `reject`. Empty when it publishes no DMARC record.
     pub policy: String,
+}
+
+/// What becomes of a message, as the domain of its `From` field asks for one that fails
+/// DMARC.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Disposition {
+    /// It goes to the inboxes: it passed, its domain asks for nothing, or the check could
+    /// not end.
+    Deliver,
+    /// It goes to their spam: its domain asks to quarantine what fails.
+    Quarantine,
+    /// It is refused: its domain asks to reject what fails.
+    Reject,
 }
 
 /// Checks who sent the message of `envelope`, which `host` received. Every lookup goes
@@ -198,6 +213,20 @@ fn dmarc_verdict(dmarc: &DmarcOutput) -> Verdict {
 }
 
 impl Authentication {
+    /// What the domain of the `From` field asks for this message. Only a failure counts:
+    /// a check that could not end, as when a DNS server did not answer, delivers it, so
+    /// that a lookup gone wrong loses no email.
+    pub fn disposition(&self) -> Disposition {
+        if self.dmarc.result != "fail" {
+            return Disposition::Deliver;
+        }
+        match self.policy.as_str() {
+            "reject" => Disposition::Reject,
+            "quarantine" => Disposition::Quarantine,
+            _ => Disposition::Deliver,
+        }
+    }
+
     /// The `Authentication-Results` field of `host`, one check a line. Only the last line
     /// ends without a semicolon, which is how [`Authentication::read`] finds the field's
     /// end.
@@ -586,6 +615,25 @@ mod tests {
         assert_eq!(found.spf.result, "softfail");
         assert_eq!(found.dmarc.result, "fail");
         println!("{}", found.field("mail.example.net"));
+    }
+
+    #[test]
+    fn a_failure_gets_what_its_domain_asks() {
+        let checked = |result: &str, policy: &str| Authentication {
+            spf: Verdict { result: "fail".to_owned(), domain: "bank.example".to_owned(), reason: String::new() },
+            dkim: Vec::new(),
+            dmarc: Verdict { result: result.to_owned(), domain: "bank.example".to_owned(), reason: String::new() },
+            policy: policy.to_owned(),
+        };
+        assert_eq!(checked("fail", "reject").disposition(), Disposition::Reject);
+        assert_eq!(checked("fail", "quarantine").disposition(), Disposition::Quarantine);
+        assert_eq!(checked("fail", "none").disposition(), Disposition::Deliver);
+        assert_eq!(checked("fail", "").disposition(), Disposition::Deliver);
+        assert_eq!(checked("pass", "reject").disposition(), Disposition::Deliver);
+        // A DNS that did not answer, or a record that cannot be read, loses no email.
+        assert_eq!(checked("temperror", "reject").disposition(), Disposition::Deliver);
+        assert_eq!(checked("permerror", "reject").disposition(), Disposition::Deliver);
+        assert_eq!(checked("none", "").disposition(), Disposition::Deliver);
     }
 
     #[test]
