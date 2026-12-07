@@ -7,6 +7,7 @@ edition = "2024"
 ammonia = "4.2.5"
 argon2 = "0.6"
 base64 = "0.23.1"
+flate2 = "1.1.10"
 getrandom = "0.4.3"
 hickory-resolver = "0.26"
 instant-acme = { version = "0.8.5", default-features = false, features = ["ring", "hyper-rustls", "rcgen"] }
@@ -15,6 +16,7 @@ jsonwebtoken = { version = "11.1.0", features = ["aws_lc_rs"] }
 libc = "0.2.191"
 mail-auth = { version = "0.16.1", default-features = false, features = ["dns-hickory", "rust-crypto"] }
 mail-parser = "1.0.3"
+roxmltree = "0.21.2"
 rsa = { version = "0.9.10", features = ["getrandom"] }
 rusqlite = { version = "0.40.2", features = ["bundled"] }
 serde = { version = "1.0.229", features = ["derive"] }
@@ -30,6 +32,7 @@ topcoat = { version = "0.11.0", default-features = false, features = ["asset", "
 topcoat-asset = { version = "0.11.0", features = ["bundler"] }
 ureq = { version = "3.5.1", default-features = false, features = ["json", "rustls"] }
 x509-parser = "0.18.1"
+zip = { version = "9.9.0", default-features = false, features = ["deflate-flate2"] }
 
 [build-dependencies]
 topcoat = { version = "0.11.0", default-features = false, features = ["icon-iconify", "tailwind"] }

@@ -4,13 +4,15 @@
 //!
 //! It holds two tables: each message received as it arrived, with what the sending
 //! server said of it, and each message to send, with how its delivery goes. The format
-//! of a message has not changed in decades, so neither should they.
+//! of a message has not changed in decades, so neither should they. Beside them are who
+//! read each message, and what the DMARC reports that came in say.
 
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use rusqlite::{Connection, params};
 
+use super::dmarc::{Check, Feedback, Record, Report};
 use crate::features::app_files::data_dir;
 
 /// How long a write waits for another to finish.
@@ -85,6 +87,52 @@ CREATE TABLE IF NOT EXISTS reads (
     user_id INTEGER NOT NULL,
     read_at INTEGER NOT NULL,
     PRIMARY KEY (email_id, user_id)
+);
+
+-- The DMARC aggregate reports that came in: how a provider saw the email sent as a domain
+-- here over a day or so. See dmarc.rs.
+CREATE TABLE IF NOT EXISTS dmarc_reports (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    -- The message it came in, in emails.
+    email_id INTEGER NOT NULL,
+    -- The domain of that message's From field, which passed DMARC, such as google.com.
+    reporter TEXT NOT NULL,
+    -- Who the report says made it, and its ID there.
+    org_name TEXT NOT NULL,
+    report_id TEXT NOT NULL,
+    -- The domain it is about, in lowercase, and what its DMARC record asked then.
+    domain TEXT NOT NULL,
+    policy TEXT NOT NULL,
+    -- The time it covers, in seconds since the Unix epoch.
+    begin_at INTEGER NOT NULL,
+    end_at INTEGER NOT NULL,
+    UNIQUE (reporter, report_id)
+);
+
+CREATE INDEX IF NOT EXISTS dmarc_reports_domain ON dmarc_reports (domain, end_at);
+
+-- A report's rows: the messages one server sent as the domain with the same results.
+CREATE TABLE IF NOT EXISTS dmarc_rows (
+    -- The report, in dmarc_reports.
+    report INTEGER NOT NULL,
+    source_ip TEXT NOT NULL,
+    count INTEGER NOT NULL,
+    -- What the provider did with them, and whether DKIM and SPF passed as DMARC counts.
+    disposition TEXT NOT NULL,
+    dkim TEXT NOT NULL,
+    spf TEXT NOT NULL,
+    header_from TEXT NOT NULL,
+    -- Each DKIM signature and SPF check, a line each: method, result, domain and
+    -- selector, apart by tabs.
+    checks TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS dmarc_rows_report ON dmarc_rows (report);
+
+-- The ID of the last message looked at for reports: a single row.
+CREATE TABLE IF NOT EXISTS dmarc_read (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    up_to INTEGER NOT NULL
 );
 ";
 
@@ -714,6 +762,158 @@ impl MailStore {
                 params![id as i64, now, reply, mx],
             )?;
             Ok(changed > 0)
+        })
+        .await
+    }
+
+    /// The ID of the last message looked at for DMARC reports, 0 before the first look.
+    pub async fn dmarc_read_up_to(&self) -> Result<u64, String> {
+        self.run(|connection| {
+            let up_to: Option<i64> = connection
+                .query_row("SELECT up_to FROM dmarc_read WHERE id = 1", [], |row| row.get(0))
+                .map(Some)
+                .or_else(|error| match error {
+                    rusqlite::Error::QueryReturnedNoRows => Ok(None),
+                    error => Err(error),
+                })?;
+            Ok(up_to.unwrap_or_default() as u64)
+        })
+        .await
+    }
+
+    /// Notes that the messages up to the one of `id` were looked at for DMARC reports.
+    pub async fn set_dmarc_read_up_to(&self, id: u64) -> Result<(), String> {
+        self.run(move |connection| {
+            connection.execute(
+                "INSERT INTO dmarc_read (id, up_to) VALUES (1, ?1) ON CONFLICT (id) DO UPDATE SET up_to = excluded.up_to",
+                [id as i64],
+            )?;
+            Ok(())
+        })
+        .await
+    }
+
+    /// Up to `count` messages kept after the one of `after`, the first first, each with
+    /// its ID.
+    pub async fn emails_after(&self, after: u64, count: usize) -> Result<Vec<(u64, Email)>, String> {
+        self.run(move |connection| {
+            let mut statement =
+                connection.prepare(&format!("SELECT {COLUMNS} FROM emails WHERE id > ?1 ORDER BY id LIMIT ?2"))?;
+            let rows = statement.query_map(params![after as i64, count as i64], email)?;
+            rows.collect()
+        })
+        .await
+    }
+
+    /// Keeps the DMARC report `feedback`, which came in the message of `email_id` from
+    /// `reporter`, unless `reporter` sent it already. Returns whether it was new.
+    pub async fn keep_report(&self, email_id: u64, reporter: String, feedback: Feedback) -> Result<bool, String> {
+        self.run(move |connection| {
+            let transaction = connection.unchecked_transaction()?;
+            let added = transaction.execute(
+                "INSERT OR IGNORE INTO dmarc_reports
+                     (email_id, reporter, org_name, report_id, domain, policy, begin_at, end_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                params![
+                    email_id as i64,
+                    reporter,
+                    feedback.org_name,
+                    feedback.report_id,
+                    feedback.domain,
+                    feedback.policy,
+                    feedback.begin,
+                    feedback.end,
+                ],
+            )?;
+            if added == 0 {
+                return Ok(false);
+            }
+            let report = transaction.last_insert_rowid();
+            {
+                let mut row = transaction.prepare(
+                    "INSERT INTO dmarc_rows (report, source_ip, count, disposition, dkim, spf, header_from, checks)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                )?;
+                for record in &feedback.records {
+                    let checks: Vec<String> = record
+                        .checks
+                        .iter()
+                        .map(|check| [&check.method, &check.result, &check.domain, &check.selector].map(|value| value.replace('\t', " ")).join("\t"))
+                        .collect();
+                    row.execute(params![
+                        report,
+                        record.source_ip,
+                        record.count.min(i64::MAX as u64) as i64,
+                        record.disposition,
+                        record.dkim,
+                        record.spf,
+                        record.header_from,
+                        checks.join("\n"),
+                    ])?;
+                }
+            }
+            transaction.commit()?;
+            Ok(true)
+        })
+        .await
+    }
+
+    /// The DMARC reports about `domain` whose time ends at `since` or after, the newest
+    /// first.
+    pub async fn reports_about(&self, domain: String, since: i64) -> Result<Vec<Report>, String> {
+        self.run(move |connection| {
+            let mut reports = connection.prepare(
+                "SELECT id, email_id, reporter, org_name, report_id, domain, policy, begin_at, end_at
+                 FROM dmarc_reports WHERE domain = ?1 AND end_at >= ?2 ORDER BY begin_at DESC, id DESC",
+            )?;
+            let mut rows = connection.prepare(
+                "SELECT source_ip, count, disposition, dkim, spf, header_from, checks
+                 FROM dmarc_rows WHERE report = ?1 ORDER BY rowid",
+            )?;
+            let found = reports.query_map(params![domain, since], |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    Report {
+                        email_id: row.get::<_, i64>(1)? as u64,
+                        reporter: row.get(2)?,
+                        feedback: Feedback {
+                            org_name: row.get(3)?,
+                            report_id: row.get(4)?,
+                            domain: row.get(5)?,
+                            policy: row.get(6)?,
+                            begin: row.get(7)?,
+                            end: row.get(8)?,
+                            records: Vec::new(),
+                        },
+                    },
+                ))
+            })?;
+            let mut kept = Vec::new();
+            for found in found {
+                let (id, mut report) = found?;
+                let records = rows.query_map([id], |row| {
+                    let checks: String = row.get(6)?;
+                    Ok(Record {
+                        source_ip: row.get(0)?,
+                        count: row.get::<_, i64>(1)?.max(0) as u64,
+                        disposition: row.get(2)?,
+                        dkim: row.get(3)?,
+                        spf: row.get(4)?,
+                        header_from: row.get(5)?,
+                        checks: checks
+                            .lines()
+                            .map(|line| {
+                                let mut values = line.split('\t').map(str::to_owned);
+                                let mut next = || values.next().unwrap_or_default();
+                                Check { method: next(), result: next(), domain: next(), selector: next() }
+                            })
+                            .collect(),
+                    })
+                })?;
+                report.feedback.records = records.collect::<rusqlite::Result<_>>()?;
+                kept.push(report);
+            }
+            Ok(kept)
         })
         .await
     }

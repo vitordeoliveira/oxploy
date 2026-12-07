@@ -29,6 +29,9 @@
 //! Once a message is kept, the members of each inbox it went to get a copy at their own
 //! address, and a member's reply to a copy, at `reply+<token>@<domain>`, is sent on to
 //! whoever wrote, as the inbox. See [`forward`](super::forward).
+//!
+//! A DMARC report among what arrives is read, and what it says kept for the domain it is
+//! about. See [`dmarc`](super::dmarc).
 
 use std::io;
 use std::net::{IpAddr, Ipv4Addr};
@@ -53,6 +56,7 @@ use super::authentication::{self, Authentication, Disposition};
 use super::blocklist::{self, Answer};
 use super::bounce;
 use super::certificate::{CertificateStatus, Certificates};
+use super::dmarc;
 use super::forward;
 use super::sender::Sender;
 use super::smtp::{self, Envelope, Kept, Recipient, Screening};
@@ -182,6 +186,8 @@ impl Receiver {
         if let Ok(Some(server)) = MailServer::get_in(db).await {
             receiver.listen(&server.host).await;
         }
+        // The DMARC reports that came while oxploy was off, or before it read them.
+        tokio::spawn(dmarc::catch_up(receiver.shared.store.clone(), db.clone()));
         receiver
     }
 
@@ -279,6 +285,12 @@ impl Receiver {
         let spam = self.shared.store.inbox_ids(addresses, Folder::Spam).await?;
         let count = |ids: &Vec<u64>| ids.iter().filter(|id| !read.contains(id)).count();
         Ok(inbox.iter().zip(&spam).map(|(inbox, spam)| (count(inbox), count(spam))).collect())
+    }
+
+    /// The DMARC reports about `domain` whose time ends at `since` or after, the newest
+    /// first, or why they cannot be read.
+    pub async fn dmarc_reports(&self, domain: &str, since: i64) -> Result<Vec<dmarc::Report>, String> {
+        self.shared.store.reports_about(domain.to_ascii_lowercase(), since).await
     }
 
     /// The IDs of the messages the person of `user_id` read, or why they cannot be read.
@@ -573,6 +585,7 @@ impl Session {
             spam,
         };
         let copied = (email.spam.is_none() && !copied_for.is_empty()).then(|| email.clone());
+        let dmarc_report = authentication.as_ref().and_then(dmarc::passed_as).is_some() && dmarc::may_hold_report(&email.message);
         let id = match self.shared.store.keep(email).await {
             Ok(id) => id,
             Err(error) => {
@@ -586,6 +599,9 @@ impl Session {
                 eprintln!("oxploy: could not send on a member's reply: {error}");
                 return Kept::Later;
             }
+        }
+        if dmarc_report {
+            tokio::spawn(dmarc::catch_up(self.shared.store.clone(), self.shared.db.clone()));
         }
         if let Some(copied) = copied
             && let Err(error) = forward::copies(&self.shared.sender, &self.host, id, &copied, &copied_for).await
@@ -715,6 +731,12 @@ fn read(id: u64, email: Email) -> Received {
         spam: email.spam,
         has_files,
     }
+}
+
+/// What the checks of who sent `message`, as this server keeps it, found. `None` for a
+/// message kept before oxploy checked.
+pub(super) fn checks_of(message: &[u8]) -> Option<Authentication> {
+    trace_of(message).authentication
 }
 
 /// What this server wrote on top of a message, read back.

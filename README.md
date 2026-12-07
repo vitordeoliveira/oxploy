@@ -123,6 +123,14 @@ elsewhere until the reader asks, since such an image tells the sender the messag
 opened. Its files always download, and never open in the panel. Each person reads on their
 own, and sees who else read a message and who answered it, from the panel or, as a member,
 from their own email.
+The DMARC reports that providers such as Gmail and Outlook send each day to the address in
+a domain's DMARC record, `postmaster@<domain>` in the one the panel shows, are read as they
+arrive, zipped, gzipped or as plain XML. The DMARC tab of the domain's page sums up the
+last 30 days: which servers sent as the domain, with their names, whether each message
+passed DMARC, SPF and DKIM, and who reported it. Before the record asks to quarantine or
+reject what fails, it tells whether anything other than this server sends as the domain. A
+report counts only when its own message passed DMARC, and it shows as its sender's domain,
+such as `google.com`, whatever the file says made it.
 A service without a domain the first time it deploys gets one at the server's public
 IPv4 address through [sslip.io](https://sslip.io), such as
 `shop-api.203-0-113-7.sslip.io`, over HTTPS, so it opens without a DNS record. oxploy

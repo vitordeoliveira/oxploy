@@ -1,9 +1,10 @@
 //! One of the organization's email domains, in tabs: its mailboxes with their members
 //! and its catch-all, the DNS records it needs with what its DNS holds and a test email,
-//! and what came in and went out.
+//! what the DMARC reports about it say, and what came in and went out.
 
 pub mod tab;
 
+use std::collections::HashMap;
 use std::fmt;
 use std::str::FromStr;
 
@@ -40,7 +41,9 @@ use crate::features::email::{
     self, EmailDomain, MAX_ADDRESS, MAX_DISPLAY_NAME, MAX_LOCAL_PART, Mail, Mailbox, MailboxMember,
 };
 use crate::features::inbox;
+use crate::features::caddy::Caddy;
 use crate::features::mail_server::dkim::DkimKey;
+use crate::features::mail_server::dmarc::{self, Report, Source};
 use crate::features::mail_server::receiver::Receiver;
 use crate::features::mail_server::records;
 use crate::features::mail_server::sender::Sender;
@@ -67,19 +70,21 @@ pub async fn current_domain(cx: &Cx, access: Access) -> Result<EmailDomain> {
 pub enum DomainTab {
     Mailboxes,
     Dns,
+    Dmarc,
     Received,
     Sent,
 }
 
 impl DomainTab {
     /// Every tab, in the order they are shown.
-    const ALL: [DomainTab; 4] = [Self::Mailboxes, Self::Dns, Self::Received, Self::Sent];
+    const ALL: [DomainTab; 5] = [Self::Mailboxes, Self::Dns, Self::Dmarc, Self::Received, Self::Sent];
 
     /// The tab's segment in the URL.
     fn slug(self) -> &'static str {
         match self {
             Self::Mailboxes => "mailboxes",
             Self::Dns => "dns",
+            Self::Dmarc => "dmarc",
             Self::Received => "received",
             Self::Sent => "sent",
         }
@@ -89,6 +94,7 @@ impl DomainTab {
         match self {
             Self::Mailboxes => "Mailboxes",
             Self::Dns => "DNS",
+            Self::Dmarc => "DMARC",
             Self::Received => "Received",
             Self::Sent => "Sent",
         }
@@ -221,6 +227,9 @@ async fn domain_view(cx: &Cx, tab: DomainTab) -> Result<impl View> {
                         }
                         DomainTab::Dns => {
                             dns_tab(domain: &domain, server_on: server.is_some())
+                        }
+                        DomainTab::Dmarc => {
+                            dmarc_tab(domain: &domain)
                         }
                         DomainTab::Received => {
                             received_tab(domain: &domain)
@@ -437,6 +446,360 @@ async fn dns_tab(cx: &Cx, domain: &EmailDomain, server_on: bool) -> Result<impl 
             )
         }
     })
+}
+
+/// How many days back the DMARC tab looks.
+const DMARC_DAYS: i64 = 30;
+
+/// The most reports the DMARC tab lists.
+const MAX_REPORTS_SHOWN: usize = 100;
+
+/// The most servers whose name the DMARC tab looks up.
+const MAX_NAMES: usize = 25;
+
+/// When the DMARC tab's time starts, in seconds since the Unix epoch.
+fn dmarc_since() -> i64 {
+    jiff::Timestamp::now().as_second() - DMARC_DAYS * 86_400
+}
+
+/// What the DMARC reports of the last days say of the domain: whether anything other
+/// than this server sends as it, which must be known before its DMARC record asks to
+/// quarantine what fails.
+#[component]
+async fn dmarc_tab(cx: &Cx, domain: &EmailDomain) -> Result<impl View> {
+    let (reports, error) = match Receiver::get(cx).dmarc_reports(&domain.name, dmarc_since()).await {
+        Ok(reports) => (reports, String::new()),
+        Err(error) => (Vec::new(), error),
+    };
+    let summary = dmarc::summarize(&reports);
+    let failed = summary.messages - summary.passed;
+    // Rounded down, so that 100% means that every message passed.
+    let percent = (summary.passed * 100).checked_div(summary.messages).unwrap_or_default();
+    let messages = summary.messages.to_string();
+    let percent = format!("{percent}%");
+    let passed = format!("{} of {}", summary.passed, summary.messages);
+    let report_count = summary.reports.to_string();
+    let reporters = format!("from {}", summary.reporters.join(", "));
+    let since = summary.since.map(utc_day).unwrap_or_default();
+    let reports_since = match summary.reports {
+        1 => format!("by the report of {since}"),
+        count => format!("by {count} reports since {since}"),
+    };
+    let asks = match summary.policy.as_deref() {
+        Some(policy @ ("quarantine" | "reject")) => Some(policy.to_owned()),
+        _ => None,
+    };
+    let (good, title, text) = match (failed, asks) {
+        (0, None) => (
+            true,
+            "Only this domain's own email so far".to_owned(),
+            format!(
+                "Every message sent as {} in the last {DMARC_DAYS} days passed DMARC, {reports_since}. Once that holds for a few weeks, its DMARC record can ask to quarantine what fails: change p=none to p=quarantine on the DNS tab's record. A message that fails then goes to spam, so nobody else can pass for the domain.",
+                domain.name
+            ),
+        ),
+        (0, Some(policy)) => (
+            true,
+            "Only this domain's own email".to_owned(),
+            format!("Every message sent as {} in the last {DMARC_DAYS} days passed DMARC, {reports_since}, and its DMARC record asks to {policy} what fails.", domain.name),
+        ),
+        (failed, asks) => (
+            false,
+            format!("{failed} of {} messages failed DMARC", summary.messages),
+            format!(
+                "{} Each server below other than this server either sends as the domain without its say, or is a service of the domain's own, such as a newsletter, that needs to be in its SPF record or to sign with DKIM. A message someone forwarded can fail too, from their provider's servers. {}",
+                reports_since[..1].to_uppercase() + &reports_since[1..] + ".",
+                match asks {
+                    Some(policy) => format!("The DMARC record asks to {policy} what fails, so the providers keep those out."),
+                    None => "Keep p=none until each one is known.".to_owned(),
+                }
+            ),
+        ),
+    };
+    let (symbol, tone) = if good {
+        (iconify_icon!("lucide:circle-check"), "border-emerald-600/30 bg-emerald-500/10 text-emerald-700 dark:text-emerald-400")
+    } else {
+        (iconify_icon!("lucide:triangle-alert"), "border-amber-600/30 bg-amber-500/10 text-amber-800 dark:text-amber-400")
+    };
+    let lines: Vec<(usize, String, String, String, String, &'static str)> = reports
+        .iter()
+        .take(MAX_REPORTS_SHOWN)
+        .enumerate()
+        .map(|(index, report)| {
+            let (reporter, detail, days, result, color) = report_line(report);
+            (index, reporter, detail, days, result, color)
+        })
+        .collect();
+
+    Ok(view! {
+        settings_card(
+            title: "DMARC reports",
+            text: "Gmail, Outlook and other providers send a report a day to the address in the rua tag of the domain's DMARC record, for each day they got email from it: which servers sent as the domain, and whether each message passed. oxploy reads them as they arrive. Here is what the last 30 days say.",
+            if !error.is_empty() {
+                <p class="rounded-lg bg-muted px-4 py-3 text-sm text-destructive">"The reports cannot be read: " (&error)</p>
+            } else if reports.is_empty() {
+                <p class="rounded-lg border border-dashed border-border px-4 py-3 text-sm text-muted-foreground">
+                    "No report yet. The first comes the day after a provider gets email from the domain, once its DMARC record names where reports go, as the one on the DNS tab does."
+                </p>
+            } else {
+                <div class="grid grid-cols-1 gap-3 sm:grid-cols-3">
+                    <div class="flex flex-col gap-0.5 rounded-lg border border-border px-4 py-3">
+                        <span class="text-xs text-muted-foreground">"Messages"</span>
+                        <span class="text-2xl font-semibold tabular-nums">(&messages)</span>
+                        <span class="text-xs text-muted-foreground">"sent as the domain"</span>
+                    </div>
+                    <div class="flex flex-col gap-0.5 rounded-lg border border-border px-4 py-3">
+                        <span class="text-xs text-muted-foreground">"Passed DMARC"</span>
+                        <span class=(if good { "text-2xl font-semibold tabular-nums text-emerald-600 dark:text-emerald-400" } else { "text-2xl font-semibold tabular-nums text-amber-700 dark:text-amber-400" })>(&percent)</span>
+                        <span class="text-xs text-muted-foreground">(&passed)</span>
+                    </div>
+                    <div class="flex flex-col gap-0.5 rounded-lg border border-border px-4 py-3">
+                        <span class="text-xs text-muted-foreground">"Reports"</span>
+                        <span class="text-2xl font-semibold tabular-nums">(&report_count)</span>
+                        <span class="truncate text-xs text-muted-foreground" title=(&reporters)>(&reporters)</span>
+                    </div>
+                </div>
+                <div class=(format!("flex items-start gap-3 rounded-lg border px-4 py-3 {tone}"))>
+                    icon(data: symbol, size: 18, attrs: attributes! { class="mt-0.5 shrink-0" })
+                    <div class="flex min-w-0 flex-col gap-1">
+                        <p class="text-sm font-medium">(&title)</p>
+                        <p class="text-sm text-foreground/80">(&text)</p>
+                    </div>
+                </div>
+            }
+        )
+        if !reports.is_empty() {
+            settings_card(
+                title: "Who sends as the domain",
+                text: "Each server that sent email with the domain in its From field, by the reports of the last 30 days, the one that sent the most first.",
+                dmarc_sources(domain_id: domain.id)
+            )
+            settings_card(
+                title: "Reports",
+                text: "The newest first, each with who sent it. A report covers a day, in UTC.",
+                <div class="flex flex-col divide-y divide-border rounded-lg border border-border">
+                    #[key(*index)]
+                    for (index, reporter, detail, days, result, color) in &lines {
+                        <div class="flex items-start justify-between gap-3 px-4 py-3">
+                            <div class="flex min-w-0 flex-col gap-0.5">
+                                <span class="truncate font-mono text-sm">(reporter)</span>
+                                <span class="truncate text-xs text-muted-foreground" title=(detail)>(detail)</span>
+                            </div>
+                            <div class="flex shrink-0 flex-col items-end gap-0.5 text-xs">
+                                <span>(days)</span>
+                                <span class=(*color)>(result)</span>
+                            </div>
+                        </div>
+                    }
+                </div>
+            )
+        }
+    })
+}
+
+/// A report as the DMARC tab lists it: who sent it, its ID, the days it covers, and how
+/// many of its messages passed, with that line's color.
+fn report_line(report: &Report) -> (String, String, String, String, &'static str) {
+    let feedback = &report.feedback;
+    let detail = if feedback.org_name.is_empty() || feedback.org_name.eq_ignore_ascii_case(&report.reporter) {
+        format!("Report {}", feedback.report_id)
+    } else {
+        format!("Report {} · as {}", feedback.report_id, feedback.org_name)
+    };
+    let messages: u64 = feedback.records.iter().map(|record| record.count).sum();
+    let passed: u64 = feedback.records.iter().filter(|record| record.passed()).map(|record| record.count).sum();
+    let counted = match messages {
+        1 => "1 message".to_owned(),
+        count => format!("{count} messages"),
+    };
+    let (result, color) = if passed == messages {
+        let all = if messages == 1 { "passed" } else { "all passed" };
+        (format!("{counted}, {all}"), "text-emerald-600 dark:text-emerald-400")
+    } else {
+        (format!("{counted}, {} failed", messages - passed), "text-amber-700 dark:text-amber-400")
+    };
+    (report.reporter.clone(), detail, utc_days(feedback.begin, feedback.end), result, color)
+}
+
+/// The day of `at` seconds since the Unix epoch, in UTC, as in `Dec 3, 2026`.
+fn utc_day(at: i64) -> String {
+    jiff::Timestamp::from_second(at)
+        .unwrap_or_default()
+        .to_zoned(jiff::tz::TimeZone::UTC)
+        .strftime("%b %-d, %Y")
+        .to_string()
+}
+
+/// The days from `begin` up to `end`, in UTC, as in `Dec 3, 2026` for a report of one
+/// day, which ends at the next midnight or a second before.
+fn utc_days(begin: i64, end: i64) -> String {
+    let first = utc_day(begin);
+    let last = utc_day((end - 1).max(begin));
+    if first == last {
+        return first;
+    }
+    let day = |at: i64| {
+        jiff::Timestamp::from_second(at)
+            .unwrap_or_default()
+            .to_zoned(jiff::tz::TimeZone::UTC)
+            .strftime("%b %-d")
+            .to_string()
+    };
+    if first[first.len() - 4..] == last[last.len() - 4..] {
+        format!("{} – {last}", day(begin))
+    } else {
+        format!("{first} – {last}")
+    }
+}
+
+/// Each server that sent as the domain of `domain_id`, by the reports of the DMARC tab's
+/// time, with its name in the reverse DNS, looked up once the page is connected, since a
+/// lookup can take seconds. A shard answers requests of its own, so it checks access
+/// itself.
+#[shard]
+async fn dmarc_sources(cx: &Cx, domain_id: u64) -> Result<impl View> {
+    let organization = require_access(cx, Area::Email, Access::View).await?;
+    let domain = EmailDomain::find_of(&db(cx), organization.id, domain_id)
+        .await?
+        .ok_or_not_found()?;
+    let reports = Receiver::get(cx)
+        .dmarc_reports(&domain.name, dmarc_since())
+        .await
+        .unwrap_or_default();
+    let sources = dmarc::summarize(&reports).sources;
+    let ours = crate::features::mail_server::address(&Caddy::get(cx).ports().public_ips).map(|address| address.to_string());
+    let names = if connected(cx) { Some(reverse_names(&sources).await) } else { None };
+    let lines: Vec<SourceLine> = sources
+        .iter()
+        .map(|source| source_line(source, ours.as_deref(), names.as_ref()))
+        .collect();
+
+    Ok(view! {
+        <div class="flex flex-col divide-y divide-border rounded-lg border border-border">
+            #[key(line.ip.clone())]
+            for line in &lines {
+                <div class="flex flex-col gap-2 px-4 py-3">
+                    <div class="flex items-start justify-between gap-3">
+                        <div class="flex min-w-0 flex-col gap-0.5">
+                            <div class="flex flex-wrap items-center gap-2">
+                                <span class="font-mono text-sm break-all">(&line.ip)</span>
+                                if line.ours {
+                                    <span class="rounded-full bg-primary/10 px-2 py-0.5 text-xs font-medium text-primary">"This server"</span>
+                                }
+                            </div>
+                            <span class="font-mono text-xs break-words text-muted-foreground">(&line.name)</span>
+                        </div>
+                        <div class="flex shrink-0 flex-col items-end gap-0.5 text-xs">
+                            <span class="font-medium">(&line.messages)</span>
+                            <span class=(line.color)>(&line.verdict)</span>
+                        </div>
+                    </div>
+                    <dl class="grid grid-cols-1 gap-x-4 gap-y-1 text-xs sm:grid-cols-[7rem_minmax(0,1fr)]">
+                        #[key(*name)]
+                        for (name, text) in &line.details {
+                            <dt class="font-medium">(*name)</dt>
+                            <dd class="break-words text-muted-foreground">(text)</dd>
+                        }
+                    </dl>
+                </div>
+            }
+        </div>
+    })
+}
+
+/// A server that sent as a domain, as the DMARC tab shows it.
+struct SourceLine {
+    ip: String,
+    /// Whether it is this server.
+    ours: bool,
+    /// Its name in the reverse DNS, or why there is none.
+    name: String,
+    /// How many messages it sent, and how many of them passed DMARC, with that line's
+    /// color.
+    messages: String,
+    verdict: String,
+    color: &'static str,
+    /// DKIM's and SPF's results, what the providers kept out, and who reported it.
+    details: Vec<(&'static str, String)>,
+}
+
+/// How the DMARC tab shows `source`, given this server's address, `ours`, and the names
+/// of the servers, once looked up.
+fn source_line(source: &Source, ours: Option<&str>, names: Option<&HashMap<String, Option<String>>>) -> SourceLine {
+    let name = match names {
+        None => "Looking up its name…".to_owned(),
+        Some(names) => names
+            .get(&source.ip)
+            .cloned()
+            .flatten()
+            .unwrap_or_else(|| "No name in its reverse DNS".to_owned()),
+    };
+    let messages = match source.messages {
+        1 => "1 message".to_owned(),
+        count => format!("{count} messages"),
+    };
+    let (verdict, color) = if source.passed == source.messages {
+        ("All passed DMARC".to_owned(), "text-emerald-600 dark:text-emerald-400")
+    } else if source.passed == 0 {
+        ("None passed DMARC".to_owned(), "text-amber-700 dark:text-amber-400")
+    } else {
+        (format!("{} of {} passed DMARC", source.passed, source.messages), "text-amber-700 dark:text-amber-400")
+    };
+    let result = |passed: u64, domains: &[String], nothing: &str| {
+        let count = format!("passed for {passed} of {}", source.messages);
+        if domains.is_empty() {
+            format!("{count} · {nothing}")
+        } else {
+            format!("{count} · {}", domains.join(", "))
+        }
+    };
+    let mut details = vec![
+        ("DKIM", result(source.dkim, &source.signers, "not signed")),
+        ("SPF", result(source.spf, &source.envelopes, "no domain checked")),
+    ];
+    if source.kept_out > 0 {
+        details.push(("Kept out", format!("{} sent to spam or refused by the providers", source.kept_out)));
+    }
+    details.push(("Reported by", source.reporters.join(", ")));
+    SourceLine {
+        ip: source.ip.clone(),
+        ours: ours == Some(source.ip.as_str()),
+        name,
+        messages,
+        verdict,
+        color,
+        details,
+    }
+}
+
+/// The names the reverse DNS gives the addresses of `sources`, each looked up at once,
+/// the first [`MAX_NAMES`] of them. An address it gives none, or that took too long, has
+/// `None`.
+async fn reverse_names(sources: &[Source]) -> HashMap<String, Option<String>> {
+    let mut lookups = tokio::task::JoinSet::new();
+    for source in sources.iter().take(MAX_NAMES) {
+        let ip = source.ip.clone();
+        lookups.spawn(async move {
+            let name = match ip.parse() {
+                Ok(address) => tokio::time::timeout(
+                    std::time::Duration::from_secs(8),
+                    crate::features::mail_server::reverse_name(address),
+                )
+                .await
+                .ok()
+                .flatten(),
+                Err(_) => None,
+            };
+            (ip, name.map(|name| name.trim_end_matches('.').to_owned()))
+        });
+    }
+    let mut names = HashMap::new();
+    while let Some(found) = lookups.join_next().await {
+        if let Ok((ip, name)) = found {
+            names.insert(ip, name);
+        }
+    }
+    names
 }
 
 /// What came in for the domain.

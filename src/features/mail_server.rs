@@ -17,6 +17,9 @@
 //! The members of a mailbox get a copy of what it receives at their own address, and may
 //! reply from there as the mailbox: see [`forward`].
 //!
+//! The DMARC reports that providers send about a domain are read as they arrive: see
+//! [`dmarc`].
+//!
 //! Whoever runs the server may have it ask a blocklist about each sending server as it
 //! connects: see [`blocklist`].
 //!
@@ -52,6 +55,7 @@ mod client;
 pub mod compose;
 pub mod content;
 pub mod dkim;
+pub mod dmarc;
 pub mod forward;
 pub mod receiver;
 pub mod records;
@@ -219,7 +223,7 @@ pub enum Reverse {
 
 /// Looks up the PTR record of `address` and compares it with `host`.
 pub async fn reverse(address: Ipv4Addr, host: &str) -> Reverse {
-    reverse_of(reverse_name(address).await.as_deref(), host)
+    reverse_of(reverse_name(IpAddr::V4(address)).await.as_deref(), host)
 }
 
 /// Compares the name the reverse DNS gave, if any, with `host`.
@@ -233,8 +237,8 @@ fn reverse_of(found: Option<&str>, host: &str) -> Reverse {
 
 /// The name the reverse DNS of `address` gives. `None` when it gives none, or the
 /// lookup fails or takes too long.
-async fn reverse_name(address: Ipv4Addr) -> Option<String> {
-    lookup(Name::from(IpAddr::V4(address)), RecordType::PTR)
+pub(crate) async fn reverse_name(address: IpAddr) -> Option<String> {
+    lookup(Name::from(address), RecordType::PTR)
         .await
         .unwrap_or_default()
         .into_iter()
