@@ -5,11 +5,11 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use topcoat::context::Cx;
 
-use super::tokens::{describe, picks_named};
+use super::tokens::{describe, picks_named, projects_named};
 use crate::app::dashboard::panel_url;
 use crate::db::db;
 use crate::features::mcp::{
-    ClaudeScope, IssueError, MAX_NAME_LEN, McpToken, NewToken, claude_code_command, client_name, variable_name,
+    ClaudeScope, IssueError, MAX_NAME_LEN, McpToken, NewToken, Picks, claude_code_command, client_name, variable_name,
 };
 use crate::features::organization::Organization;
 
@@ -18,9 +18,12 @@ pub const NAME: &str = "create_mcp_token";
 
 /// What the tool does, for the agent deciding whether to call it.
 const DESCRIPTION: &str = "Makes an MCP token for one client of an organization, such \
-    as a bot, as the panel's New token button does. It reaches the tools picked for it, \
-    each named as list_mcp_tokens lists them, <app_name>__<tool>, or, with all, every \
-    tool turned on in the organization's apps. It returns the token's secret this once, \
+    as a bot, as the panel's New token button does. It reaches every tool turned on in \
+    the apps of the projects picked whole for it, each by its id as list_mcp_tokens \
+    lists the organization's projects, including the tools turned on later, and the \
+    tools picked for it one by one, each named as list_mcp_tokens lists them, \
+    <app_name>__<tool>; or, with all, every tool turned on in the organization's apps. \
+    It returns the token's secret this once, \
     as oxploy keeps only its hash, with the commands that connect Claude Code to it, in \
     the project it runs in or in every project of its user: hand them to the client \
     they are for, and never repeat the secret in a reply. With for_apps, it is for a \
@@ -51,12 +54,17 @@ pub fn definition() -> Value {
                 "all": {
                     "type": "boolean",
                     "default": false,
-                    "description": "Whether it reaches every tool turned on, rather than only the ones in tools.",
+                    "description": "Whether it reaches every tool turned on, rather than only those of projects and tools.",
+                },
+                "projects": {
+                    "type": "array",
+                    "items": { "type": "integer" },
+                    "description": "The projects whose apps' tools it reaches, now and later, by their ids, when all is false.",
                 },
                 "tools": {
                     "type": "array",
                     "items": { "type": "string" },
-                    "description": "The tools it reaches, such as porta-global__list_requests, when all is false.",
+                    "description": "Other tools it reaches, one by one, such as porta-global__list_requests, when all is false.",
                 },
                 "for_apps": {
                     "type": "boolean",
@@ -84,6 +92,8 @@ pub(super) struct Arguments {
     pub name: String,
     #[serde(default)]
     pub all: bool,
+    #[serde(default)]
+    pub projects: Vec<u64>,
     #[serde(default)]
     pub tools: Vec<String>,
     #[serde(default)]
@@ -113,20 +123,25 @@ pub(super) async fn issue(cx: &Cx, arguments: Arguments, endpoint: &str) -> topc
             arguments.organization_id
         )));
     };
-    if arguments.all && !arguments.tools.is_empty() {
-        return Ok(Err("Give tools only when all is false.".to_owned()));
+    if arguments.all && !(arguments.projects.is_empty() && arguments.tools.is_empty()) {
+        return Ok(Err("Give projects and tools only when all is false.".to_owned()));
     }
     let picked = if arguments.all {
         None
     } else {
-        match picks_named(cx, organization.id, &arguments.tools).await? {
-            Ok(picked) => Some(picked),
+        let projects = match projects_named(cx, organization.id, &arguments.projects).await? {
+            Ok(projects) => projects,
             Err(refusal) => return Ok(Err(refusal)),
-        }
+        };
+        let tools = match picks_named(cx, organization.id, &arguments.tools).await? {
+            Ok(tools) => tools,
+            Err(refusal) => return Ok(Err(refusal)),
+        };
+        Some(Picks { projects, tools })
     };
     let new = NewToken {
         name: &arguments.name,
-        picked: picked.as_deref(),
+        picked: picked.as_ref(),
         manages: false,
         for_apps: arguments.for_apps,
     };

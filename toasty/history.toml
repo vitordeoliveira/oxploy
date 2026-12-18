@@ -199,3 +199,8 @@ snapshot_name = "0038_snapshot.toml"
 id = 714468885129937346
 name = "0039_add_suppressions.sql"
 snapshot_name = "0039_snapshot.toml"
+
+[[migrations]]
+id = 3479390667155331964
+name = "0040_add_mcp_token_projects.sql"
+snapshot_name = "0040_snapshot.toml"

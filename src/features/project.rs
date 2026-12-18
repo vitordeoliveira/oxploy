@@ -4,6 +4,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use topcoat::{Result, context::Cx};
 
+use super::mcp::McpTokenProject;
 use super::service::Service;
 use crate::db::db;
 
@@ -108,6 +109,7 @@ impl Project {
     /// shared.
     pub async fn remove(self, cx: &Cx) -> Result<()> {
         Service::remove_all_in(cx, self.id).await?;
+        McpTokenProject::remove_all(&db(cx), self.id).await?;
         Project::filter_by_id(self.id)
             .delete()
             .exec(&mut db(cx))

@@ -1,6 +1,6 @@
 //! The tools of an organization's apps, which the organization's tokens reach. Each app's
 //! own MCP server lists them, the user turned them on in the app's MCP tab, and a token
-//! reaches all of them or only the ones picked for it. They are named
+//! reaches all of them or only those of the projects and the tools picked for it. They are named
 //! `<app_name>__<tool>`, and a call goes to the app's server with the tool's own name.
 //! See [`app_mcp`].
 
@@ -24,7 +24,7 @@ const SEPARATOR: &str = "__";
 pub async fn definitions(cx: &Cx, organization_id: u64, reach: &Reach) -> topcoat::Result<Vec<Value>> {
     let mut reached = Vec::new();
     for mut app in app_mcp::serving(cx, organization_id).await? {
-        app.enabled = reach.reached(app.service.id, app.enabled);
+        app.enabled = reach.reached(app.service.project_id, app.service.id, app.enabled);
         if !app.enabled.is_empty() {
             reached.push(app);
         }
@@ -101,7 +101,8 @@ async fn reached_app(
     {
         return Ok(None);
     }
-    let reached = reach.reached(service.id, McpTool::enabled_of(cx, service.id).await?);
+    let enabled = McpTool::enabled_of(cx, service.id).await?;
+    let reached = reach.reached(service.project_id, service.id, enabled);
     Ok(reached.iter().any(|reached| reached == tool).then_some(service))
 }
 
@@ -140,6 +141,7 @@ pub(super) mod tests {
     use super::super::{Scope, answer};
     use super::*;
     use crate::db::TestDb;
+    use crate::features::mcp::Picks;
     use crate::features::project::Details;
 
     /// An app of the organization that serves MCP, with `list_requests` and `purge`
@@ -177,11 +179,14 @@ pub(super) mod tests {
         let cx = CxTestBuilder::new().app_context(test.db.clone()).build();
         let app = app_with_tools(&cx, 7, "Porta Global").await;
         let other = app_with_tools(&cx, 8, "Shop").await;
-        let picked = Reach::Picked(vec![
-            (app.id, "list_requests".to_owned()),
-            (app.id, "export".to_owned()),
-            (other.id, "purge".to_owned()),
-        ]);
+        let picked = Reach::Picked(Picks {
+            projects: Vec::new(),
+            tools: vec![
+                (app.id, "list_requests".to_owned()),
+                (app.id, "export".to_owned()),
+                (other.id, "purge".to_owned()),
+            ],
+        });
 
         assert!(may_call(&cx, &Reach::All, &app, "list_requests").await);
         assert!(may_call(&cx, &Reach::All, &app, "purge").await);
@@ -197,6 +202,28 @@ pub(super) mod tests {
     }
 
     #[tokio::test]
+    async fn a_project_picked_whole_opens_every_tool_turned_on_in_its_apps() {
+        let test = TestDb::new().await;
+        let cx = CxTestBuilder::new().app_context(test.db.clone()).build();
+        let app = app_with_tools(&cx, 7, "Porta Global").await;
+        let shop = app_with_tools(&cx, 7, "Shop").await;
+        let other = app_with_tools(&cx, 8, "Elsewhere").await;
+        let whole = Reach::Picked(Picks {
+            projects: vec![app.project_id, other.project_id],
+            tools: Vec::new(),
+        });
+
+        assert!(may_call(&cx, &whole, &app, "list_requests").await);
+        assert!(may_call(&cx, &whole, &app, "purge").await);
+        // Still not a tool turned off in the app's MCP tab.
+        assert!(!may_call(&cx, &whole, &app, "export").await);
+        // Another project of the organization, not picked.
+        assert!(!may_call(&cx, &whole, &shop, "list_requests").await);
+        // A project of another organization, even picked.
+        assert!(!may_call(&cx, &whole, &other, "purge").await);
+    }
+
+    #[tokio::test]
     async fn a_tool_the_token_does_not_reach_is_unknown_as_a_missing_one_is() {
         let test = TestDb::new().await;
         let cx = CxTestBuilder::new().app_context(test.db.clone()).build();
@@ -204,7 +231,10 @@ pub(super) mod tests {
         let scope = Scope::Organization {
             id: 7,
             name: "Porta Global".to_owned(),
-            reach: Reach::Picked(vec![(app.id, "list_requests".to_owned())]),
+            reach: Reach::Picked(Picks {
+                projects: Vec::new(),
+                tools: vec![(app.id, "list_requests".to_owned())],
+            }),
             token: "Telegram bot".to_owned(),
         };
         let call = |tool: &str| {

@@ -14,7 +14,8 @@ pub const NAME: &str = "set_app_tools";
 /// What the tool does, for the agent deciding whether to call it.
 const DESCRIPTION: &str = "Turns tools of an app's MCP server on or off, as the \
     switches in its MCP tab in the panel do. A tool turned on reaches the tokens of the \
-    app's organization that reach every tool, and the ones that have it picked; one \
+    app's organization that reach every tool, and the ones that have it or its project \
+    picked; one \
     turned off reaches no token, and comes back to the ones that had it picked when it \
     is turned on again. Tools are named as the app names them, without the app's name \
     in front, as app_mcp_tools lists them. Turning one on needs the app running, to \

@@ -6,11 +6,12 @@ use serde_json::{Value, json};
 use topcoat::context::Cx;
 
 use super::moment;
-use super::tokens::{described, turned_on};
+use super::tokens::{described, listed, turned_on};
 use crate::db::db;
 use crate::features::app_mcp;
 use crate::features::mcp::McpToken;
 use crate::features::organization::Organization;
+use crate::features::project::Project;
 
 /// The name agents call the tool by.
 pub const NAME: &str = "list_mcp_tokens";
@@ -18,11 +19,12 @@ pub const NAME: &str = "list_mcp_tokens";
 /// What the tool does, for the agent deciding whether to call it.
 const DESCRIPTION: &str = "The MCP tokens clients reach oxploy with. Server tokens \
     read the server, and the ones that manage also install oxploy's updates and manage \
-    the organizations' tokens. Each organization comes with its id, the tools turned on \
-    in its apps, named as its tokens' clients call them, <app_name>__<tool>, and its \
-    tokens, each with its id, whether it reaches all the tools turned on or only the \
-    ones picked for it, the tools it reaches now, and, when it is available to the \
-    organization's apps, the variable they take it as. Never the tokens' secrets.";
+    the organizations' tokens. Each organization comes with its id, its projects, each \
+    with its id, the tools turned on in its apps, named as its tokens' clients call \
+    them, <app_name>__<tool>, and its tokens, each with its id, whether it reaches all \
+    the tools turned on or only those of the projects and the tools picked for it, the \
+    projects it reaches whole, the tools it reaches now, and, when it is available to \
+    the organization's apps, the variable they take it as. Never the tokens' secrets.";
 
 /// The tool's name, description and arguments, for `tools/list`.
 pub fn definition() -> Value {
@@ -71,13 +73,15 @@ pub async fn call(cx: &Cx, arguments: Value) -> topcoat::Result<Result<Value, St
         .await?;
     for organization in all {
         let apps = app_mcp::serving(cx, organization.id).await?;
+        let projects = Project::in_organization(cx, organization.id).await?;
         let mut theirs = Vec::new();
         for token in tokens.iter().filter(|token| token.organization_id == Some(organization.id)) {
-            theirs.push(described(token, &token.reach(cx).await?, &apps));
+            theirs.push(described(token, &token.reach(cx).await?, &apps, &projects));
         }
         organizations.push(json!({
             "id": organization.id,
             "name": organization.name,
+            "projects": listed(&projects),
             "tools_turned_on": turned_on(&apps),
             "tokens": theirs,
         }));

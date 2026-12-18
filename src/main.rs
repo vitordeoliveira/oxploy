@@ -1,3 +1,7 @@
+// The views nest deeply enough, as in the MCP page's tools dialog, that checking their
+// async types needs more than the compiler's default depth of 128.
+#![recursion_limit = "256"]
+
 mod app;
 // Installed components come with variants and helpers the app may not use yet.
 #[allow(dead_code)]

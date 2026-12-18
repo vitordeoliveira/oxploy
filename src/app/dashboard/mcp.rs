@@ -3,8 +3,9 @@
 //!
 //! The super admin makes server tokens here, which read the machine, oxploy itself and
 //! every app it runs. Each organization makes tokens of its own, which reach the tools
-//! of its apps that were turned on in each app's MCP tab: all of them, or only the ones
-//! picked for the token, which a new token starts with.
+//! of its apps that were turned on in each app's MCP tab: all of them, or only those of
+//! the projects picked whole for the token and the tools picked for it one by one, which
+//! a new token starts with.
 //!
 //! Making a token sends the browser on to this page with an ID, which shows the token
 //! once. Reloading the page sends the form no more, so it makes no second token.
@@ -40,7 +41,7 @@ use crate::components::switch::switch;
 use crate::db::db;
 use crate::features::app_mcp::{self, Effect, McpTool};
 use crate::features::mcp::{
-    ClaudeScope, IssueError, MAX_NAME_LEN, McpToken, NewToken, claude_code_command, client_name,
+    ClaudeScope, IssueError, MAX_NAME_LEN, McpToken, NewToken, Picks, Reach, claude_code_command, client_name,
 };
 use crate::features::project::Project;
 use crate::features::service::Service;
@@ -94,14 +95,14 @@ struct Issued {
     variable: Option<String>,
 }
 
-/// A name the form turned down, shown again in its dialog with why, and with the tools
-/// it picked.
+/// A name the form turned down, shown again in its dialog with why, and with what it
+/// picked.
 struct Refused {
     kind: Kind,
     name: String,
     problem: IssueError,
-    /// The tools picked, or `None` for every tool turned on.
-    picked: Option<Vec<(u64, String)>>,
+    /// The projects and the tools picked, or `None` for every tool turned on.
+    picked: Option<Picks>,
     /// Whether a server token was to manage.
     manages: bool,
     /// Whether an organization's token was to be available to its apps.
@@ -137,9 +138,9 @@ pub async fn page(cx: &Cx) -> Result<impl View> {
 ///
 /// The form sends `kind` and `name`. A server token also manages when it sends
 /// `manages`. An organization's token reaches every tool turned on when it sends `all`,
-/// and otherwise only the tools it sends as `tool`, each as `<service_id>:<name>`, of
-/// those turned on in the organization's apps, and is available to its apps when it
-/// sends `for_apps`.
+/// and otherwise only those of the projects it sends as `project`, each by its ID, and
+/// the tools it sends as `tool`, each as `<service_id>:<name>`, of those turned on in
+/// the organization's apps. It is available to its apps when it sends `for_apps`.
 #[route(POST "./issue")]
 async fn issue(cx: &Cx, Form(fields): Form<Vec<(String, String)>>) -> Result<SeeOther> {
     let value_of = |key: &str| {
@@ -159,8 +160,19 @@ async fn issue(cx: &Cx, Form(fields): Form<Vec<(String, String)>>) -> Result<See
             let picked = if fields.iter().any(|(name, _)| name == "all") {
                 None
             } else {
+                let theirs = Project::in_organization(cx, organization.id).await?;
+                let mut projects = Vec::new();
+                let sent = fields
+                    .iter()
+                    .filter(|(name, _)| name == "project")
+                    .filter_map(|(_, value)| value.parse::<u64>().ok());
+                for id in sent {
+                    if theirs.iter().any(|project| project.id == id) && !projects.contains(&id) {
+                        projects.push(id);
+                    }
+                }
                 let offered = app_mcp::serving(cx, organization.id).await?;
-                let picked: Vec<_> = fields
+                let tools: Vec<_> = fields
                     .iter()
                     .filter(|(name, _)| name == "tool")
                     .filter_map(|(_, value)| tool_choice(value))
@@ -170,7 +182,7 @@ async fn issue(cx: &Cx, Form(fields): Form<Vec<(String, String)>>) -> Result<See
                             .any(|app| app.service.id == *service_id && app.enabled.contains(name))
                     })
                     .collect();
-                Some(picked)
+                Some(Picks { projects, tools })
             };
             (Some(organization.name), picked)
         }
@@ -180,7 +192,7 @@ async fn issue(cx: &Cx, Form(fields): Form<Vec<(String, String)>>) -> Result<See
     let for_apps = kind == Kind::Organization && sent("for_apps");
     let new = NewToken {
         name: &name,
-        picked: picked.as_deref(),
+        picked: picked.as_ref(),
         manages,
         for_apps,
     };
@@ -204,6 +216,12 @@ async fn issue(cx: &Cx, Form(fields): Form<Vec<(String, String)>>) -> Result<See
     let id = once::leave(signed_in.user.id, shown);
     Ok(see_other(format!("{}?shown={id}", href!(page).resolve(cx))))
 }
+
+/// What a new token's dialog starts with: no project and no tool.
+static NOTHING_PICKED: Picks = Picks {
+    projects: Vec::new(),
+    tools: Vec::new(),
+};
 
 /// A tool as the forms send it, `<service_id>:<name>`, split into the two.
 fn tool_choice(value: &str) -> Option<(u64, String)> {
@@ -283,11 +301,12 @@ async fn reach_all(cx: &Cx, token_id: u64, all: bool) -> Result<bool> {
 }
 
 /// Picks one of an app's tools for an organization's token, or leaves it out, from the
-/// switch in its row of the token's tools dialog, and returns whether it is picked now.
-/// It answers requests of its own, so it checks that the token and the app are both of
-/// the organization the browser works in.
+/// switch in its row of the token's tools dialog, and returns how many of the tools
+/// turned on the token reaches now while it does not reach all of them. It answers
+/// requests of its own, so it checks that the token and the app are both of the
+/// organization the browser works in.
 #[procedure]
-async fn pick_tool(cx: &Cx, token_id: u64, service_id: u64, name: String, on: bool) -> Result<bool> {
+async fn pick_tool(cx: &Cx, token_id: u64, service_id: u64, name: String, on: bool) -> Result<usize> {
     let organization = require_access(cx, Area::Mcp, Access::Manage).await?;
     let token = McpToken::find_of(cx, Some(organization.id), token_id)
         .await?
@@ -303,12 +322,43 @@ async fn pick_tool(cx: &Cx, token_id: u64, service_id: u64, name: String, on: bo
     if !token.pick(cx, service.id, &name, on).await? {
         return Err(bad_request("That is not a tool's name").into());
     }
-    Ok(on)
+    reached_count(cx, organization.id, &token).await
+}
+
+/// Picks one of the organization's projects whole for one of its tokens, or leaves it
+/// out, from the switch in the project's part of the token's tools dialog, and returns
+/// how many of the tools turned on the token reaches now while it does not reach all of
+/// them. It answers requests of its own, so it checks that the token and the project
+/// are both of the organization the browser works in.
+#[procedure]
+async fn pick_project(cx: &Cx, token_id: u64, project_id: u64, on: bool) -> Result<usize> {
+    let organization = require_access(cx, Area::Mcp, Access::Manage).await?;
+    let token = McpToken::find_of(cx, Some(organization.id), token_id)
+        .await?
+        .ok_or_not_found()?;
+    let project = Project::find_in(cx, organization.id, project_id)
+        .await?
+        .ok_or_not_found()?;
+    token.pick_project(cx, project.id, on).await?;
+    reached_count(cx, organization.id, &token).await
+}
+
+/// How many of the tools turned on in the organization's apps `token` reaches with what
+/// was picked for it, as its row counts them.
+async fn reached_count(cx: &Cx, organization_id: u64, token: &McpToken) -> Result<usize> {
+    let reach = Reach::Picked(token.picked(cx).await?);
+    Ok(app_mcp::serving(cx, organization_id)
+        .await?
+        .into_iter()
+        .map(|app| reach.reached(app.service.project_id, app.service.id, app.enabled).len())
+        .sum())
 }
 
 /// A tool turned on in one of the organization's apps, which its tokens are picked from.
 struct Offered {
     service_id: u64,
+    /// The name of the app's service.
+    app: String,
     name: String,
     /// What it does, as the app describes it, when the app's server could be asked.
     about: Option<String>,
@@ -316,19 +366,28 @@ struct Offered {
     effect: Option<Effect>,
 }
 
-/// One of the organization's apps with tools turned on, and those tools.
-struct OfferingApp {
-    /// The project and the service, as `Project / Service`.
-    label: String,
+/// One of the organization's projects, with the tools turned on in its apps, which its
+/// tokens pick whole or one by one.
+struct OfferingProject {
+    id: u64,
+    name: String,
     tools: Vec<Offered>,
 }
 
-/// The tools turned on in the organization's apps, by app, each described as its app's
-/// server lists it now. An app that is not running, or cannot be reached, still offers
-/// its tools, only without what they do.
-async fn offered_tools(cx: &Cx, organization_id: u64) -> Result<Vec<OfferingApp>> {
+/// The organization's projects, those with tools turned on in their apps first, each
+/// with those tools described as their app's server lists them now. An app that is not
+/// running, or cannot be reached, still offers its tools, only without what they do.
+async fn offered_tools(cx: &Cx, organization_id: u64) -> Result<Vec<OfferingProject>> {
+    let mut offered: Vec<_> = Project::in_organization(cx, organization_id)
+        .await?
+        .into_iter()
+        .map(|project| OfferingProject {
+            id: project.id,
+            name: project.name,
+            tools: Vec::new(),
+        })
+        .collect();
     let apps = app_mcp::serving(cx, organization_id).await?;
-    let mut offered = Vec::new();
     for (app, listing) in app_mcp::list_each(cx, apps).await {
         let listed = match &listing {
             Some(Ok(listing)) => listing.tools.as_slice(),
@@ -341,6 +400,7 @@ async fn offered_tools(cx: &Cx, organization_id: u64) -> Result<Vec<OfferingApp>
                 let listed = listed.iter().find(|tool| &tool.name == name);
                 Offered {
                     service_id: app.service.id,
+                    app: app.service.name.clone(),
                     name: name.clone(),
                     about: listed.and_then(|tool| tool.description.clone().or_else(|| tool.title.clone())),
                     effect: listed.map(|tool| tool.effect),
@@ -352,24 +412,24 @@ async fn offered_tools(cx: &Cx, organization_id: u64) -> Result<Vec<OfferingApp>
             let at = listed.iter().position(|listed| listed.name == tool.name);
             (at.unwrap_or(usize::MAX), tool.name.clone())
         });
-        offered.push(OfferingApp {
-            label: format!("{} / {}", app.project, app.service.name),
-            tools,
-        });
+        if let Some(project) = offered.iter_mut().find(|project| project.id == app.service.project_id) {
+            project.tools.extend(tools);
+        }
     }
+    offered.sort_by_key(|project| project.tools.is_empty());
     Ok(offered)
 }
 
-/// How many of the tools `offered` are in `picked`.
-fn picked_on(offered: &[OfferingApp], picked: &[(u64, String)]) -> usize {
+/// How many of the tools `offered` a token reaches with `picked`.
+fn reached_on(offered: &[OfferingProject], picked: &Picks) -> usize {
     offered
         .iter()
-        .flat_map(|app| &app.tools)
-        .filter(|tool| is_picked(picked, tool))
+        .flat_map(|project| project.tools.iter().map(move |tool| (project.id, tool)))
+        .filter(|(project_id, tool)| picked.has(*project_id, tool.service_id, &tool.name))
         .count()
 }
 
-/// Whether `tool` is in `picked`.
+/// Whether `tool` is in `picked`, the tools picked one by one.
 fn is_picked(picked: &[(u64, String)], tool: &Offered) -> bool {
     picked
         .iter()
@@ -382,8 +442,12 @@ fn is_picked(picked: &[(u64, String)], tool: &Offered) -> bool {
 struct Reaching {
     /// Whether it reaches every tool turned on.
     all: Signal<bool>,
-    /// How many of the tools turned on are picked for it.
-    picked: Signal<usize>,
+    /// How many of the tools turned on it reaches with what was picked for it.
+    reached: Signal<usize>,
+    /// How many projects are picked whole for it.
+    wholes: Signal<usize>,
+    /// For each project offered, in order, whether it is picked whole for it.
+    whole: Vec<Signal<bool>>,
     /// Whether its tools dialog is open.
     choosing: Signal<bool>,
 }
@@ -440,7 +504,7 @@ async fn mcp_view(cx: &Cx, shown: Option<&Shown>) -> Result<impl View> {
             tokens_section(
                 kind: Kind::Organization,
                 title: &organization.name,
-                text: "Reaches the tools of this organization's apps that are turned on in each app's MCP tab: all of them, or only the ones picked for the token. Other organizations have tokens of their own.",
+                text: "Reaches the tools of this organization's apps that are turned on in each app's MCP tab: all of them, or only those of the projects and the tools picked for the token. Other organizations have tokens of their own.",
                 symbol: iconify_icon!("lucide:boxes"),
                 endpoint: &endpoint,
                 issued: issued_organization,
@@ -465,7 +529,7 @@ async fn tokens_section(
     endpoint: &str,
     issued: Option<&Issued>,
     refused: Option<&Refused>,
-    offered: Option<&[OfferingApp]>,
+    offered: Option<&[OfferingProject]>,
     #[default] child: Child<'_>,
 ) -> Result<impl View> {
     let (owner, manages) = match kind {
@@ -480,10 +544,10 @@ async fn tokens_section(
     for token in &tokens {
         picked.push(match offered {
             Some(_) => token.picked(cx).await?,
-            None => Vec::new(),
+            None => Picks::default(),
         });
     }
-    let total = offered.map_or(0, |apps| apps.iter().map(|app| app.tools.len()).sum());
+    let total = offered.map_or(0, |projects| projects.iter().map(|project| project.tools.len()).sum());
     // A name turned down opens the dialog again, to be changed.
     let issuing = signal(cx, || refused.is_some());
     let open_issuing = issuing.clone();
@@ -504,9 +568,23 @@ async fn tokens_section(
         .zip(&picked)
         .map(|(token, picked)| {
             let offered = offered?;
+            let whole = offered
+                .iter()
+                .map(|project| {
+                    let key = format!("{}:{}", token.id, project.id);
+                    signal(&cx.keyed(key), || picked.projects.contains(&project.id))
+                })
+                .collect();
             Some(Reaching {
                 all: signal(&cx.keyed(token.id), || !token.picks_tools()),
-                picked: signal(&cx.keyed(token.id), || picked_on(offered, picked)),
+                reached: signal(&cx.keyed(token.id), || reached_on(offered, picked)),
+                wholes: signal(&cx.keyed(token.id), || {
+                    offered
+                        .iter()
+                        .filter(|project| picked.projects.contains(&project.id))
+                        .count()
+                }),
+                whole,
                 choosing: signal(&cx.keyed(token.id), || false),
             })
         })
@@ -546,6 +624,7 @@ async fn tokens_section(
                             token: token,
                             revoking: &revoking[index],
                             reaching: reaching[index].as_ref(),
+                            projects: offered.unwrap_or_default(),
                             total: total,
                             sharing: sharing[index].as_ref(),
                             manages: manages
@@ -678,6 +757,7 @@ async fn token_row(
     token: &McpToken,
     revoking: &Signal<bool>,
     reaching: Option<&Reaching>,
+    projects: &[OfferingProject],
     total: usize,
     sharing: Option<&Signal<bool>>,
     manages: bool,
@@ -702,7 +782,7 @@ async fn token_row(
                     }
                 </span>
                 if let Some(reaching) = reaching {
-                    reach_summary(reaching: reaching, total: total)
+                    reach_summary(reaching: reaching, projects: projects, total: total)
                 } else if token.manages() {
                     <span class="flex items-center gap-1 text-xs font-medium text-primary">
                         icon(data: iconify_icon!("lucide:shield-check"), size: 12, attrs: attributes! { class="shrink-0" })
@@ -764,12 +844,14 @@ async fn token_row(
     })
 }
 
-/// Which of the `total` tools turned on an organization's token reaches, which its tools
-/// dialog changes without a reload, with a warning when it reaches none.
+/// Which of the `total` tools turned on an organization's token reaches, and which of
+/// the organization's `projects` it reaches whole, which its tools dialog changes without
+/// a reload, with a warning when it reaches nothing.
 #[component]
-async fn reach_summary(reaching: &Reaching, total: usize) -> Result<impl View> {
+async fn reach_summary(reaching: &Reaching, projects: &[OfferingProject], total: usize) -> Result<impl View> {
     let all = reaching.all.clone();
-    let picked = reaching.picked.clone();
+    let reached = reaching.reached.clone();
+    let wholes = reaching.wholes.clone();
     let every = match total {
         1 => "Reaches the 1 tool turned on".to_owned(),
         total => format!("Reaches all {total} tools turned on"),
@@ -781,37 +863,66 @@ async fn reach_summary(reaching: &Reaching, total: usize) -> Result<impl View> {
 
     Ok(view! {
         <span class="text-xs text-muted-foreground" :hidden=$(if all.get() { total == 0 } else { true })>(every)</span>
-        <span class="text-xs text-muted-foreground" :hidden=$(if all.get() { true } else { picked.get() == 0 })>
-            "Reaches " $(picked.get()) (of_total)
+        <span
+            class="text-xs text-muted-foreground"
+            :hidden=$(if all.get() { true } else if reached.get() > 0 { false } else { wholes.get() == 0 })
+        >
+            "Reaches " $(reached.get()) (of_total)
         </span>
         <span
             class="flex items-center gap-1 text-xs font-medium text-amber-700 dark:text-amber-400"
-            :hidden=$(if all.get() { total > 0 } else { picked.get() > 0 })
+            :hidden=$(if all.get() { total > 0 } else if reached.get() > 0 { true } else { wholes.get() > 0 })
         >
             icon(data: iconify_icon!("lucide:triangle-alert"), size: 12, attrs: attributes! { class="shrink-0" })
             "Reaches no tool"
         </span>
+        <span
+            class="flex flex-wrap items-center gap-1 text-xs text-muted-foreground"
+            :hidden=$(if all.get() { true } else { wholes.get() == 0 })
+        >
+            icon(data: iconify_icon!("lucide:folder"), size: 12, attrs: attributes! { class="shrink-0" })
+            "Whole projects:"
+            #[key(project.id)]
+            for (index, project) in projects.iter().enumerate() {
+                whole_project_chip(name: &project.name, whole: &reaching.whole[index])
+            }
+        </span>
     })
 }
 
-/// A dialog that picks which of the tools `offered` in the organization's apps `token`
-/// reaches, saving each switch as it changes. `picked` are the tools picked for it.
+/// The name of a project in a token's row, shown while the project is picked whole for
+/// the token.
+#[component]
+async fn whole_project_chip(name: &str, whole: &Signal<bool>) -> Result<impl View> {
+    let whole = whole.clone();
+
+    Ok(view! {
+        <span class="rounded bg-foreground/5 px-1.5 py-0.5 font-medium text-foreground" :hidden=$(!whole.get())>
+            (name)
+        </span>
+    })
+}
+
+/// A dialog that picks which of the projects and the tools `offered` in the
+/// organization's apps `token` reaches, saving each switch as it changes. `picked` is
+/// what was picked for it.
 #[component]
 async fn tools_dialog(
     cx: &Cx,
     token: &McpToken,
     reaching: &Reaching,
-    offered: &[OfferingApp],
-    picked: &[(u64, String)],
+    offered: &[OfferingProject],
+    picked: &Picks,
 ) -> Result<impl View> {
     let open = reaching.choosing.clone();
     let close = open.clone();
     let all = reaching.all.clone();
-    let picked_count = reaching.picked.clone();
+    let reached = reaching.reached.clone();
+    let wholes = reaching.wholes.clone();
     let title_id = element_id(cx);
     let all_id = element_id(cx);
     let token_id = token.id;
-    let nothing_offered = offered.is_empty();
+    let nothing_offered = offered.iter().all(|project| project.tools.is_empty());
 
     Ok(view! {
         dialog(
@@ -821,14 +932,14 @@ async fn tools_dialog(
                 dialog_header(
                     dialog_title(attrs: attributes! { id=(&title_id) }, "Tools of " (&token.name))
                     dialog_description(
-                        "Which of the tools turned on in this organization's apps it reaches. Each switch saves at once, and clients already connected see a change once they reconnect."
+                        "Which of the tools turned on in this organization's apps it reaches: whole projects, or tools one by one. Each switch saves at once, and clients already connected see a change once they reconnect."
                     )
                 )
                 <div class="flex items-start justify-between gap-4 rounded-lg border border-border p-3">
                     <div class="flex flex-col gap-0.5">
                         <label for=(&all_id) class="text-sm font-medium">"Every tool turned on"</label>
                         <p class="text-xs text-muted-foreground">
-                            "Also each tool turned on later in an app's MCP tab. Turn it off to pick the ones it reaches."
+                            "Also each tool turned on later in an app's MCP tab. Turn it off to pick projects or tools."
                         </p>
                     </div>
                     switch(
@@ -846,12 +957,12 @@ async fn tools_dialog(
                 <div class="flex flex-col gap-3" :hidden=$(all.get())>
                     <p
                         class="flex items-center gap-1.5 text-sm text-amber-700 dark:text-amber-400"
-                        :hidden=$(if nothing_offered { true } else { picked_count.get() > 0 })
+                        :hidden=$(if nothing_offered { true } else if reached.get() > 0 { true } else { wholes.get() > 0 })
                     >
                         icon(data: iconify_icon!("lucide:triangle-alert"), size: 14, attrs: attributes! { class="shrink-0" })
-                        "It reaches no tool. Pick the ones its client needs."
+                        "It reaches no tool. Pick the projects or the tools its client needs."
                     </p>
-                    tool_picker(offered: offered, picked: picked, saving: Some((token_id, &reaching.picked)))
+                    tool_picker(offered: offered, picked: picked, saving: Some((token_id, reaching)))
                 </div>
                 dialog_footer(
                     button(
@@ -864,53 +975,171 @@ async fn tools_dialog(
     })
 }
 
-/// The tools `offered` in the organization's apps, grouped by what they do to their app's
-/// data, each with the app it comes from and a switch that picks it, on for those in
-/// `picked`.
+/// The organization's projects `offered`, each with a switch that picks it whole and the
+/// tools turned on in its apps, grouped by what they do to their app's data, each with a
+/// switch that picks it by itself. The switches are on for what is in `picked`.
 ///
-/// With `saving`, a token's ID and its count of tools picked, each switch saves at once
-/// and keeps the count. Without it, the switches are fields of the form they are in,
-/// named `tool`, as [`issue`] reads them.
+/// With `saving`, a token's ID and what it reaches, each switch saves at once and keeps
+/// what it reaches. Without it, the switches are fields of the form they are in, named
+/// `project` and `tool`, as [`issue`] reads them.
 #[component]
 async fn tool_picker(
-    offered: &[OfferingApp],
-    picked: &[(u64, String)],
-    saving: Option<(u64, &Signal<usize>)>,
+    offered: &[OfferingProject],
+    picked: &Picks,
+    saving: Option<(u64, &Reaching)>,
 ) -> Result<impl View> {
+    Ok(view! {
+        if offered.is_empty() {
+            <p class="text-sm text-muted-foreground">
+                "This organization has no projects yet."
+            </p>
+        } else {
+            <div class="flex max-h-96 flex-col gap-3 overflow-y-auto">
+                #[key(project.id)]
+                for (index, project) in offered.iter().enumerate() {
+                    project_choice(project: project, index: index, picked: picked, saving: saving)
+                }
+            </div>
+        }
+    })
+}
+
+/// One project to pick, the `index`th offered: its name, the switch that picks it whole,
+/// and, while it is not picked whole, its tools to pick one by one. See [`tool_picker`].
+#[component]
+async fn project_choice(
+    cx: &Cx,
+    project: &OfferingProject,
+    index: usize,
+    picked: &Picks,
+    saving: Option<(u64, &Reaching)>,
+) -> Result<impl View> {
+    let switch_id = element_id(cx);
+    let whole = match saving {
+        Some((_, reaching)) => reaching.whole[index].clone(),
+        None => signal(cx, || picked.projects.contains(&project.id)),
+    };
+    let count = match project.tools.len() {
+        0 => "No tool turned on in its apps yet".to_owned(),
+        1 => "1 tool turned on".to_owned(),
+        count => format!("{count} tools turned on"),
+    };
+
+    Ok(view! {
+        <div class="flex flex-col gap-3 rounded-lg border border-border p-3">
+            <div class="flex items-start justify-between gap-4">
+                <div class="flex min-w-0 flex-col gap-0.5">
+                    <h3 class="flex items-center gap-1.5 text-sm font-semibold">
+                        icon(data: iconify_icon!("lucide:folder"), size: 14, attrs: attributes! { class="shrink-0" })
+                        <span class="truncate">(&project.name)</span>
+                    </h3>
+                    <p class="text-xs text-muted-foreground">(count)</p>
+                </div>
+                <div class="flex shrink-0 items-center gap-2">
+                    <label for=(&switch_id) class="cursor-pointer text-xs font-medium">"Whole project"</label>
+                    project_switch(id: &switch_id, project_id: project.id, whole: &whole, saving: saving)
+                </div>
+            </div>
+            <p class="text-xs text-muted-foreground" :hidden=$(!whole.get())>
+                "It reaches every tool turned on in the project's apps, including the ones turned on later and those of apps added to it."
+            </p>
+            if !project.tools.is_empty() {
+                <div class="flex flex-col gap-3" :hidden=$(whole.get())>
+                    project_tools(tools: &project.tools, picked: picked, saving: saving)
+                </div>
+            }
+        </div>
+    })
+}
+
+/// The switch that picks a project whole: one that saves at once with `saving`, and
+/// otherwise a field of the form it is in, named `project`.
+#[component]
+async fn project_switch(
+    id: &str,
+    project_id: u64,
+    whole: &Signal<bool>,
+    saving: Option<(u64, &Reaching)>,
+) -> Result<impl View> {
+    let whole = whole.clone();
+
+    Ok(view! {
+        if let Some((token_id, reaching)) = saving {
+            saved_project_switch(id: id, token_id: token_id, project_id: project_id, whole: &whole, reaching: reaching)
+        } else {
+            switch(
+                attrs: attributes! {
+                    id=(id)
+                    name="project"
+                    value=(project_id.to_string())
+                    :checked=$(whole.get())
+                    @change=$(|_e: Event| whole.set(!whole.get()))
+                }
+            )
+        }
+    })
+}
+
+/// A project's `tools` to pick one by one, grouped by what they do to their app's data.
+/// See [`tool_picker`].
+#[component]
+async fn project_tools(tools: &[Offered], picked: &Picks, saving: Option<(u64, &Reaching)>) -> Result<impl View> {
     let groups: Vec<_> = EFFECT_GROUPS
         .into_iter()
         .map(|effect| {
-            let tools: Vec<_> = offered
-                .iter()
-                .flat_map(|app| app.tools.iter().map(move |tool| (app, tool)))
-                .filter(|(_, tool)| tool.effect == effect)
-                .collect();
+            let tools: Vec<_> = tools.iter().filter(|tool| tool.effect == effect).collect();
             (effect, tools)
         })
         .filter(|(_, tools)| !tools.is_empty())
         .collect();
 
     Ok(view! {
-        if offered.is_empty() {
-            <p class="text-sm text-muted-foreground">
-                "No app of this organization has tools turned on yet. Turn them on in each app's MCP tab."
-            </p>
-        } else {
-            <div class="flex max-h-96 flex-col gap-4 overflow-y-auto">
-                #[key(group_key(*effect))]
-                for (effect, tools) in &groups {
-                    <div class="flex flex-col gap-1.5">
-                        effect_heading(effect: *effect, count: tools.len())
-                        <ul class="flex flex-col divide-y divide-border rounded-lg border border-border">
-                            #[key(format!("{}:{}", tool.service_id, tool.name))]
-                            for (app, tool) in tools {
-                                tool_choice_row(app: app, tool: tool, on: is_picked(picked, tool), saving: saving)
-                            }
-                        </ul>
-                    </div>
-                }
+        #[key(group_key(*effect))]
+        for (effect, tools) in &groups {
+            <div class="flex flex-col gap-1.5">
+                effect_heading(effect: *effect, count: tools.len(), brief: true)
+                <ul class="flex flex-col divide-y divide-border rounded-lg border border-border">
+                    #[key(format!("{}:{}", tool.service_id, tool.name))]
+                    for tool in tools {
+                        tool_choice_row(tool: tool, on: is_picked(&picked.tools, tool), saving: saving)
+                    }
+                </ul>
             </div>
         }
+    })
+}
+
+/// The switch that picks a project whole for a token, saving at once and keeping what
+/// the token reaches.
+#[component]
+async fn saved_project_switch(
+    id: &str,
+    token_id: u64,
+    project_id: u64,
+    whole: &Signal<bool>,
+    reaching: &Reaching,
+) -> Result<impl View> {
+    let whole = whole.clone();
+    let wholes = reaching.wholes.clone();
+    let reached = reaching.reached.clone();
+
+    Ok(view! {
+        switch(
+            attrs: attributes! {
+                id=(id)
+                :checked=$(whole.get())
+                @change=$(async |_e: Event| {
+                    let count = pick_project(token_id, project_id, !whole.get()).await;
+                    if whole.get() {
+                        wholes.decrement()
+                    } else {
+                        wholes.increment()
+                    }
+                    whole.set(!whole.get());
+                    reached.set(count);
+                })
+            }
+        )
     })
 }
 
@@ -919,10 +1148,9 @@ async fn tool_picker(
 #[component]
 async fn tool_choice_row(
     cx: &Cx,
-    app: &OfferingApp,
     tool: &Offered,
     on: bool,
-    saving: Option<(u64, &Signal<usize>)>,
+    saving: Option<(u64, &Reaching)>,
 ) -> Result<impl View> {
     let switch_id = element_id(cx);
     let value = format!("{}:{}", tool.service_id, tool.name);
@@ -932,14 +1160,14 @@ async fn tool_choice_row(
             <div class="flex min-w-0 flex-1 flex-col gap-0.5">
                 <div class="flex flex-wrap items-baseline gap-x-2">
                     <label for=(&switch_id) class="cursor-pointer font-mono text-sm break-all">(&tool.name)</label>
-                    <span class="text-xs text-muted-foreground">(&app.label)</span>
+                    <span class="text-xs text-muted-foreground">(&tool.app)</span>
                 </div>
                 if let Some(about) = &tool.about {
                     <p class="line-clamp-1 text-xs text-muted-foreground">(about)</p>
                 }
             </div>
-            if let Some((token_id, count)) = saving {
-                saved_switch(id: &switch_id, token_id: token_id, tool: tool, on: on, count: count)
+            if let Some((token_id, reaching)) = saving {
+                saved_switch(id: &switch_id, token_id: token_id, tool: tool, on: on, reaching: reaching)
             } else {
                 switch(attrs: attributes! { id=(&switch_id) name="tool" value=(&value) checked=(on.then_some("")) })
             }
@@ -947,8 +1175,8 @@ async fn tool_choice_row(
     })
 }
 
-/// The switch that picks `tool` for a token, saving at once and keeping `count`, the
-/// number of tools picked for it.
+/// The switch that picks `tool` for a token by itself, saving at once and keeping what
+/// the token reaches.
 #[component]
 async fn saved_switch(
     cx: &Cx,
@@ -956,10 +1184,10 @@ async fn saved_switch(
     token_id: u64,
     tool: &Offered,
     on: bool,
-    count: &Signal<usize>,
+    reaching: &Reaching,
 ) -> Result<impl View> {
     let picked = signal(&cx.keyed(format!("{}:{}", tool.service_id, tool.name)), || on);
-    let count = count.clone();
+    let reached = reaching.reached.clone();
     let service_id = tool.service_id;
     let name = tool.name.clone();
 
@@ -969,13 +1197,9 @@ async fn saved_switch(
                 id=(id)
                 :checked=$(picked.get())
                 @change=$(async |_e: Event| {
-                    let saved = pick_tool(token_id, service_id, name, !picked.get()).await;
-                    picked.set(saved);
-                    if saved {
-                        count.increment()
-                    } else {
-                        count.decrement()
-                    }
+                    let count = pick_tool(token_id, service_id, name, !picked.get()).await;
+                    picked.set(!picked.get());
+                    reached.set(count);
                 })
             }
         )
@@ -1003,9 +1227,10 @@ pub fn group_key(effect: Option<Effect>) -> String {
 }
 
 /// The heading of a group of [`EFFECT_GROUPS`], with how many tools it has. The groups
-/// are what each app declares, which oxploy cannot check.
+/// are what each app declares, which oxploy cannot check. A `brief` one, repeated in a
+/// list, says what the group means only when pointed at.
 #[component]
-pub async fn effect_heading(effect: Option<Effect>, count: usize) -> Result<impl View> {
+pub async fn effect_heading(effect: Option<Effect>, count: usize, #[default] brief: bool) -> Result<impl View> {
     let (symbol, title, about, tone) = match effect {
         Some(Effect::ReadOnly) => (
             iconify_icon!("lucide:eye"),
@@ -1035,20 +1260,25 @@ pub async fn effect_heading(effect: Option<Effect>, count: usize) -> Result<impl
 
     Ok(view! {
         <div class="flex flex-col gap-0.5">
-            <h4 class=(format!("flex items-center gap-1.5 text-sm font-medium {tone}"))>
+            <h4
+                class=(format!("flex items-center gap-1.5 text-sm font-medium {tone}"))
+                title=(brief.then_some(about))
+            >
                 icon(data: symbol, size: 14, attrs: attributes! { class="shrink-0" })
                 (title)
                 <span class="text-xs font-normal text-muted-foreground">(count.to_string())</span>
             </h4>
-            <p class="text-xs text-muted-foreground">(about)</p>
+            if !brief {
+                <p class="text-xs text-muted-foreground">(about)</p>
+            }
         </div>
     })
 }
 
 /// A dialog that names a new token of `kind`, for `title`: the server, or the
 /// organization's name. An organization's token reaches every tool turned on, or only
-/// the ones picked of those `offered`, none at first. A name just turned down comes back
-/// in it, with why and what was picked.
+/// those of the projects and the tools picked of those `offered`, nothing at first. A
+/// name just turned down comes back in it, with why and what was picked.
 #[component]
 async fn issue_dialog(
     cx: &Cx,
@@ -1056,14 +1286,16 @@ async fn issue_dialog(
     kind: Kind,
     title: &str,
     refused: Option<&Refused>,
-    offered: Option<&[OfferingApp]>,
+    offered: Option<&[OfferingProject]>,
 ) -> Result<impl View> {
     let open = open.clone();
     let title_id = element_id(cx);
     let name_id = element_id(cx);
     let hint_id = element_id(cx);
     let all_id = element_id(cx);
-    let picked = refused.and_then(|refused| refused.picked.as_deref());
+    let picked = refused
+        .and_then(|refused| refused.picked.as_ref())
+        .unwrap_or(&NOTHING_PICKED);
     let all = signal(cx, || refused.is_some_and(|refused| refused.picked.is_none()));
     let manages_id = element_id(cx);
     let manages = refused.is_some_and(|refused| refused.manages);
@@ -1083,7 +1315,7 @@ async fn issue_dialog(
         ),
         Kind::Organization => (
             format!("New token for {title}"),
-            "A token for one client, such as a bot. It reaches the tools you pick of those turned on in this organization's apps, and is shown only once.",
+            "A token for one client, such as a bot. It reaches the projects and the tools you pick, of those turned on in this organization's apps, and is shown only once.",
         ),
     };
 
@@ -1150,7 +1382,7 @@ async fn issue_dialog(
                                 <div class="flex flex-col gap-0.5">
                                     <label for=(&all_id) class="text-sm font-medium">"Every tool turned on"</label>
                                     <p class="text-xs text-muted-foreground">
-                                        "Also each tool turned on later in an app's MCP tab. Leave it off to pick the ones it reaches."
+                                        "Also each tool turned on later in an app's MCP tab. Leave it off to pick projects or tools."
                                     </p>
                                 </div>
                                 switch(
@@ -1164,8 +1396,8 @@ async fn issue_dialog(
                                 )
                             </div>
                             <div class="flex flex-col gap-2" :hidden=$(all.get())>
-                                <p class="text-sm font-medium">"Tools it reaches"</p>
-                                tool_picker(offered: offered, picked: picked.unwrap_or_default(), saving: None)
+                                <p class="text-sm font-medium">"What it reaches"</p>
+                                tool_picker(offered: offered, picked: picked, saving: None)
                             </div>
                         </div>
                     }

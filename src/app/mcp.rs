@@ -115,7 +115,7 @@ enum Scope {
     /// when the token named `token` `manages`.
     Server { token: String, manages: bool },
     /// The tools of one organization's apps that were turned on, all of them or only
-    /// the ones picked for the token, named `token`.
+    /// those of the projects and the tools picked for the token, named `token`.
     Organization {
         id: u64,
         name: String,

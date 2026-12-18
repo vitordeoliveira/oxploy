@@ -1,11 +1,11 @@
-//! The `set_token_tools` tool: which of its organization's tools a token reaches, as
-//! its Tools dialog in the panel sets it.
+//! The `set_token_tools` tool: which of its organization's projects and tools a token
+//! reaches, as its Tools dialog in the panel sets it.
 
 use serde::Deserialize;
 use serde_json::{Value, json};
 use topcoat::context::Cx;
 
-use super::tokens::{describe, picks_named};
+use super::tokens::{describe, picks_named, projects_named};
 use crate::features::mcp::McpToken;
 
 /// The name agents call the tool by.
@@ -14,10 +14,13 @@ pub const NAME: &str = "set_token_tools";
 /// What the tool does, for the agent deciding whether to call it.
 const DESCRIPTION: &str = "Sets which tools an organization's token reaches, as its \
     Tools dialog in the panel does: every tool turned on in the organization's apps, \
-    including the ones turned on later, or only the ones picked for it. tools, when \
-    given, replaces the tools picked, each named as list_mcp_tokens lists them, \
-    <app_name>__<tool>, and each turned on in one of the organization's apps; the \
-    tools picked are kept while the token reaches all of them. Server tokens are \
+    including the ones turned on later, or only those of the projects and the tools \
+    picked for it. projects, when given, replaces the projects picked whole, each by its \
+    id as list_mcp_tokens lists the organization's projects: the token reaches every \
+    tool turned on in their apps, including the ones turned on later. tools, when \
+    given, replaces the tools picked one by one, each named as list_mcp_tokens lists \
+    them, <app_name>__<tool>, and each turned on in one of the organization's apps. \
+    What was picked is kept while the token reaches all of them. Server tokens are \
     managed in the panel. Clients already connected see a change once they reconnect.";
 
 /// The tool's name, description and arguments, for `tools/list`.
@@ -35,12 +38,17 @@ pub fn definition() -> Value {
                 },
                 "all": {
                     "type": "boolean",
-                    "description": "Whether it reaches every tool turned on, rather than only the ones picked.",
+                    "description": "Whether it reaches every tool turned on, rather than only those of the projects and the tools picked.",
+                },
+                "projects": {
+                    "type": "array",
+                    "items": { "type": "integer" },
+                    "description": "The projects to pick whole, by their ids, replacing the ones picked.",
                 },
                 "tools": {
                     "type": "array",
                     "items": { "type": "string" },
-                    "description": "The tools to pick, replacing the ones picked, such as porta-global__list_requests.",
+                    "description": "The tools to pick one by one, replacing the ones picked, such as porta-global__list_requests.",
                 },
             },
             "required": ["token_id", "all"],
@@ -61,6 +69,7 @@ pub fn definition() -> Value {
 struct Arguments {
     token_id: u64,
     all: bool,
+    projects: Option<Vec<u64>>,
     tools: Option<Vec<String>>,
 }
 
@@ -75,12 +84,21 @@ pub async fn call(cx: &Cx, arguments: Value) -> topcoat::Result<Result<Value, St
     let Some((mut token, organization_id)) = McpToken::find_of_organization(cx, arguments.token_id).await? else {
         return Ok(Err(no_such_token(arguments.token_id)));
     };
-    if let Some(tools) = &arguments.tools {
-        let picked = match picks_named(cx, organization_id, tools).await? {
-            Ok(picked) => picked,
+    let mut picks = token.picked(cx).await?;
+    if let Some(projects) = &arguments.projects {
+        picks.projects = match projects_named(cx, organization_id, projects).await? {
+            Ok(projects) => projects,
             Err(refusal) => return Ok(Err(refusal)),
         };
-        token.set_picked(cx, &picked).await?;
+    }
+    if let Some(tools) = &arguments.tools {
+        picks.tools = match picks_named(cx, organization_id, tools).await? {
+            Ok(tools) => tools,
+            Err(refusal) => return Ok(Err(refusal)),
+        };
+    }
+    if arguments.projects.is_some() || arguments.tools.is_some() {
+        token.set_picked(cx, &picks).await?;
     }
     token.set_picks_tools(cx, !arguments.all).await?;
     Ok(Ok(json!({ "token": describe(cx, &token, organization_id).await? })))

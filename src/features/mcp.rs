@@ -4,8 +4,8 @@
 //! Each token is shown once when it is made. Only its hash is stored, as with the
 //! sign-in sessions, so a leaked database cannot be used. A token reaches one of two
 //! things: the server, for the super admin, with the machine, oxploy itself and every
-//! app it runs; or one organization, with the tools of its apps that were turned on, all
-//! of them or only the ones picked for it. See [`Reach`].
+//! app it runs; or one organization, with the tools of its apps that were turned on: all
+//! of them, or only those of the projects and the tools picked for it. See [`Reach`].
 //!
 //! A server token reads, and one made to manage also installs oxploy's updates and
 //! manages the organizations' tokens and the tools turned on in their apps. Server
@@ -55,9 +55,10 @@ pub struct McpToken {
     /// [`LAST_USED_PRECISION`].
     pub last_used_at: Option<i64>,
 
-    /// Whether it reaches only the tools picked for it, of those turned on in its
-    /// organization's apps, rather than all of them. `None`, as for a server token or an
-    /// organization's token made before tools could be picked, is no.
+    /// Whether it reaches only the tools of the projects and the tools picked for it, of
+    /// those turned on in its organization's apps, rather than all of them. `None`, as
+    /// for a server token or an organization's token made before tools could be picked,
+    /// is no.
     pub picks_tools: Option<bool>,
 
     /// Whether a server token also manages: installs oxploy's updates, and manages the
@@ -76,9 +77,9 @@ pub struct McpToken {
 pub struct NewToken<'a> {
     /// What the user calls it, such as the client that uses it.
     pub name: &'a str,
-    /// For an organization's token, the tools it reaches, each by its app's service and
-    /// its name, or `None` for every tool turned on.
-    pub picked: Option<&'a [(u64, String)]>,
+    /// For an organization's token, the projects and the tools it reaches, or `None` for
+    /// every tool turned on.
+    pub picked: Option<&'a Picks>,
     /// For a server token, whether it also manages.
     pub manages: bool,
     /// For an organization's token, whether its apps can use it, as a variable.
@@ -107,22 +108,59 @@ pub struct McpTokenTool {
     pub picked_at: i64,
 }
 
+/// A project of an organization picked whole for one of its tokens: the token reaches
+/// every tool turned on in the project's apps, including the ones turned on later and
+/// those of apps added to it later.
+#[derive(Debug, toasty::Model)]
+pub struct McpTokenProject {
+    #[key]
+    #[auto]
+    pub id: u64,
+
+    #[index]
+    pub token_id: u64,
+
+    #[index]
+    pub project_id: u64,
+
+    /// When it was picked, in seconds since the Unix epoch.
+    pub picked_at: i64,
+}
+
+/// What was picked for an organization's token, of the tools turned on in its apps.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Picks {
+    /// The projects picked whole, by their IDs.
+    pub projects: Vec<u64>,
+    /// The tools picked one by one, each by its app's service and its name. Those of a
+    /// project picked whole are kept, so leaving the project out finds them as they were.
+    pub tools: Vec<(u64, String)>,
+}
+
+impl Picks {
+    /// Whether the tool of the service, in the project, is picked, whole or by itself.
+    pub fn has(&self, project_id: u64, service_id: u64, name: &str) -> bool {
+        self.projects.contains(&project_id)
+            || self.tools.iter().any(|(id, picked)| *id == service_id && picked == name)
+    }
+}
+
 /// Which of the tools turned on in an organization's apps a token reaches.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Reach {
     /// All of them, and each one turned on later.
     All,
-    /// Only the ones picked for it, each by its app's service and its name.
-    Picked(Vec<(u64, String)>),
+    /// Only those of the projects picked whole for it, and the tools picked for it.
+    Picked(Picks),
 }
 
 impl Reach {
     /// The names of the service's tools the token reaches, of the names `enabled` in
-    /// the app's MCP tab. Listing the tools and calling one both go through it, so a
-    /// token never calls a tool it is not shown.
-    pub fn reached(&self, service_id: u64, mut enabled: Vec<String>) -> Vec<String> {
-        if let Reach::Picked(picked) = self {
-            enabled.retain(|name| picked.iter().any(|(id, picked)| *id == service_id && picked == name));
+    /// the app's MCP tab, for a service in the project `project_id`. Listing the tools
+    /// and calling one both go through it, so a token never calls a tool it is not shown.
+    pub fn reached(&self, project_id: u64, service_id: u64, mut enabled: Vec<String>) -> Vec<String> {
+        if let Reach::Picked(picks) = self {
+            enabled.retain(|name| picks.has(project_id, service_id, name));
         }
         enabled
     }
@@ -203,7 +241,7 @@ impl McpToken {
         })
         .exec(&mut db(cx))
         .await?;
-        token.set_picked(cx, picked.unwrap_or_default()).await?;
+        token.set_picked(cx, picked.unwrap_or(&Picks::default())).await?;
         Ok(Ok((token, secret)))
     }
 
@@ -245,7 +283,7 @@ impl McpToken {
             .collect())
     }
 
-    /// Whether it reaches only the tools picked for it.
+    /// Whether it reaches only the projects and the tools picked for it.
     pub fn picks_tools(&self) -> bool {
         self.picks_tools == Some(true)
     }
@@ -261,13 +299,18 @@ impl McpToken {
         Ok(token.and_then(|token| token.organization_id.map(|organization_id| (token, organization_id))))
     }
 
-    /// The tools picked for it, each by its app's service and its name, whether or not
-    /// it reaches only those.
-    pub async fn picked(&self, cx: &Cx) -> Result<Vec<(u64, String)>> {
-        let picked = McpTokenTool::filter_by_token_id(self.id)
+    /// The projects and the tools picked for it, whether or not it reaches only those.
+    pub async fn picked(&self, cx: &Cx) -> Result<Picks> {
+        let projects = McpTokenProject::filter_by_token_id(self.id)
             .exec(&mut db(cx))
             .await?;
-        Ok(picked.into_iter().map(|tool| (tool.service_id, tool.name)).collect())
+        let tools = McpTokenTool::filter_by_token_id(self.id)
+            .exec(&mut db(cx))
+            .await?;
+        Ok(Picks {
+            projects: projects.into_iter().map(|project| project.project_id).collect(),
+            tools: tools.into_iter().map(|tool| (tool.service_id, tool.name)).collect(),
+        })
     }
 
     /// Which of its organization's tools it reaches.
@@ -279,19 +322,47 @@ impl McpToken {
         })
     }
 
-    /// Has it reach only the tools picked for it, or all of them. The tools picked are
-    /// kept either way, so going back to picking finds them as they were.
+    /// Has it reach only the projects and the tools picked for it, or all of them. What
+    /// was picked is kept either way, so going back to picking finds it as it was.
     pub async fn set_picks_tools(&mut self, cx: &Cx, picks: bool) -> Result<()> {
         self.update().picks_tools(Some(picks)).exec(&mut db(cx)).await?;
         Ok(())
     }
 
-    /// Has the tools in `picked` be the ones picked for it, each by its app's service and
-    /// its name, in place of those picked before.
-    pub async fn set_picked(&self, cx: &Cx, picked: &[(u64, String)]) -> Result<()> {
+    /// Has the projects and the tools in `picked` be the ones picked for it, in place of
+    /// those picked before.
+    pub async fn set_picked(&self, cx: &Cx, picked: &Picks) -> Result<()> {
+        McpTokenProject::filter_by_token_id(self.id).delete().exec(&mut db(cx)).await?;
+        for project_id in &picked.projects {
+            self.pick_project(cx, *project_id, true).await?;
+        }
         McpTokenTool::filter_by_token_id(self.id).delete().exec(&mut db(cx)).await?;
-        for (service_id, name) in picked {
+        for (service_id, name) in &picked.tools {
             self.pick(cx, *service_id, name, true).await?;
+        }
+        Ok(())
+    }
+
+    /// Picks the project whole for it, or leaves it out. The tools of the project picked
+    /// one by one stay picked either way.
+    pub async fn pick_project(&self, cx: &Cx, project_id: u64, on: bool) -> Result<()> {
+        let mut db = db(cx);
+        let existing = McpTokenProject::filter_by_token_id(self.id)
+            .exec(&mut db)
+            .await?
+            .into_iter()
+            .filter(|project| project.project_id == project_id);
+        for project in existing {
+            McpTokenProject::filter_by_id(project.id).delete().exec(&mut db).await?;
+        }
+        if on {
+            toasty::create!(McpTokenProject {
+                token_id: self.id,
+                project_id,
+                picked_at: now(),
+            })
+            .exec(&mut db)
+            .await?;
         }
         Ok(())
     }
@@ -324,9 +395,10 @@ impl McpToken {
         Ok(true)
     }
 
-    /// Deletes the token, with the tools picked for it. Clients that send it are turned
-    /// away from then on.
+    /// Deletes the token, with the projects and the tools picked for it. Clients that send
+    /// it are turned away from then on.
     pub async fn revoke(self, cx: &Cx) -> Result<()> {
+        McpTokenProject::filter_by_token_id(self.id).delete().exec(&mut db(cx)).await?;
         McpTokenTool::filter_by_token_id(self.id).delete().exec(&mut db(cx)).await?;
         McpToken::filter_by_id(self.id).delete().exec(&mut db(cx)).await?;
         Ok(())
@@ -345,6 +417,16 @@ impl McpTokenTool {
     /// Forgets the tools of a service picked for any token, as when it is deleted.
     pub async fn remove_all(db: &Db, service_id: u64) -> toasty::Result<()> {
         McpTokenTool::filter_by_service_id(service_id)
+            .delete()
+            .exec(&mut db.clone())
+            .await
+    }
+}
+
+impl McpTokenProject {
+    /// Forgets a project picked whole for any token, as when it is deleted.
+    pub async fn remove_all(db: &Db, project_id: u64) -> toasty::Result<()> {
+        McpTokenProject::filter_by_project_id(project_id)
             .delete()
             .exec(&mut db.clone())
             .await
@@ -531,19 +613,71 @@ mod tests {
     #[test]
     fn a_token_reaches_the_tools_turned_on_or_only_those_picked_of_them() {
         let enabled = || vec!["list_requests".to_owned(), "archive".to_owned(), "purge".to_owned()];
-        assert_eq!(Reach::All.reached(3, enabled()), enabled());
+        assert_eq!(Reach::All.reached(1, 3, enabled()), enabled());
 
-        let picked = Reach::Picked(vec![
-            (3, "list_requests".to_owned()),
-            // Picked, but turned off in the app's MCP tab.
-            (3, "export".to_owned()),
-            // A tool of the same name of another app.
-            (4, "purge".to_owned()),
-        ]);
-        assert_eq!(picked.reached(3, enabled()), ["list_requests"]);
-        assert_eq!(picked.reached(4, enabled()), ["purge"]);
-        assert!(picked.reached(5, enabled()).is_empty());
-        assert!(Reach::Picked(Vec::new()).reached(3, enabled()).is_empty());
+        let picked = Reach::Picked(Picks {
+            projects: Vec::new(),
+            tools: vec![
+                (3, "list_requests".to_owned()),
+                // Picked, but turned off in the app's MCP tab.
+                (3, "export".to_owned()),
+                // A tool of the same name of another app.
+                (4, "purge".to_owned()),
+            ],
+        });
+        assert_eq!(picked.reached(1, 3, enabled()), ["list_requests"]);
+        assert_eq!(picked.reached(1, 4, enabled()), ["purge"]);
+        assert!(picked.reached(1, 5, enabled()).is_empty());
+        assert!(Reach::Picked(Picks::default()).reached(1, 3, enabled()).is_empty());
+    }
+
+    #[test]
+    fn a_project_picked_whole_brings_every_tool_turned_on_in_its_apps() {
+        let enabled = || vec!["list_requests".to_owned(), "purge".to_owned()];
+        let picked = Reach::Picked(Picks {
+            projects: vec![1],
+            tools: vec![(5, "purge".to_owned())],
+        });
+        // Every app of the project, with each tool turned on, picked or not.
+        assert_eq!(picked.reached(1, 3, enabled()), enabled());
+        assert_eq!(picked.reached(1, 4, enabled()), enabled());
+        // Still nothing turned off in the app's MCP tab.
+        assert_eq!(picked.reached(1, 3, vec!["list_requests".to_owned()]), ["list_requests"]);
+        // Another project gives only its tools picked one by one.
+        assert_eq!(picked.reached(2, 5, enabled()), ["purge"]);
+        assert!(picked.reached(2, 6, enabled()).is_empty());
+    }
+
+    #[tokio::test]
+    async fn keeps_the_projects_and_the_tools_picked_for_a_token() {
+        let test = TestDb::new().await;
+        let cx = CxTestBuilder::new().app_context(test.db.clone()).build();
+        let picks = Picks {
+            projects: vec![1],
+            tools: vec![(3, "list_requests".to_owned())],
+        };
+        let new = NewToken { name: "Employee", picked: Some(&picks), ..NewToken::default() };
+        let (token, _) = McpToken::issue(&cx, Some(7), &new).await.unwrap().unwrap();
+        assert!(token.picks_tools());
+        assert_eq!(token.picked(&cx).await.unwrap(), picks);
+        assert_eq!(token.reach(&cx).await.unwrap(), Reach::Picked(picks.clone()));
+
+        token.pick_project(&cx, 2, true).await.unwrap();
+        token.pick_project(&cx, 1, false).await.unwrap();
+        // Picking it again keeps one.
+        token.pick_project(&cx, 2, true).await.unwrap();
+        let picked = token.picked(&cx).await.unwrap();
+        assert_eq!(picked.projects, [2]);
+        assert_eq!(picked.tools, picks.tools);
+
+        // A project deleted is forgotten.
+        McpTokenProject::remove_all(&test.db, 2).await.unwrap();
+        assert!(token.picked(&cx).await.unwrap().projects.is_empty());
+
+        token.pick_project(&cx, 1, true).await.unwrap();
+        token.revoke(&cx).await.unwrap();
+        assert!(McpTokenProject::all().exec(&mut test.db.clone()).await.unwrap().is_empty());
+        assert!(McpTokenTool::all().exec(&mut test.db.clone()).await.unwrap().is_empty());
     }
 
     #[test]

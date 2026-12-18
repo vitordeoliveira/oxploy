@@ -242,11 +242,15 @@ in each app's **MCP** tab, as described below. Each is named after its app, such
 not running lists none. Other organizations' tokens see none of them.
 
 Each of the organization's tokens reaches all the tools turned on, including the ones
-turned on later, or only the ones picked for it. A new token starts with the ones picked
-in the dialog that makes it, none unless some are; its **Tools** button changes them
-later, and its row warns when it reaches no tool. Turning a tool off in the app's tab
-takes it from every token, and turning it back on gives it back to the tokens that had
-it picked. A call to a tool the token does not reach gets the same error as a tool that
+turned on later, or only what was picked for it: whole projects, whose apps' tools it
+reaches including the ones turned on later and those of apps added later, and tools one
+by one. The dialog lists the tools by project, then by what they do, and each project
+has a **Whole project** switch. A new token starts with what is picked in the dialog that
+makes it, nothing unless something is; its **Tools** button changes it later, its row
+names the projects it reaches whole, and it warns when the token reaches no tool. The
+tools picked one by one in a project stay picked while the project is whole, so leaving
+it out finds them as they were. Turning a tool off in the app's tab takes it from every
+token, and turning it back on gives it back to the tokens that had it picked. A call to a tool the token does not reach gets the same error as a tool that
 does not exist, and each call an organization's token makes is logged with the token,
 the tool, how it went and how long it took, but not its arguments. Tokens made before
 tools could be picked reach all of them.
@@ -283,8 +287,8 @@ to, and each call is logged with the token, the tool, how it went and how long i
 | --- | --- |
 | `update_oxploy` | Installs oxploy's newest release, as the Update button does, and answers at once |
 | `set_app_tools` | Turns tools of an app's MCP server on or off, as its MCP tab does |
-| `set_token_tools` | Has an organization's token reach every tool turned on, or only the ones given |
-| `create_mcp_token` | Makes an organization's token with the tools picked, and returns its secret and the `claude mcp add` commands once |
+| `set_token_tools` | Has an organization's token reach every tool turned on, or only the projects and tools given |
+| `create_mcp_token` | Makes an organization's token with the projects and tools picked, and returns its secret and the `claude mcp add` commands once |
 | `revoke_mcp_token` | Revokes an organization's token |
 
 Server tokens are only made and revoked on the page, so an agent cannot make itself a
@@ -323,7 +327,7 @@ tab turns that on at a path, `/mcp` unless set otherwise. oxploy then gives the 
 domains, so only oxploy reaches it. An app that reads another variable takes the token
 with a line such as `MCP_TOKEN=${OXPLOY_MCP_TOKEN}` in its Environment tab. The tab lists
 the app's tools, each off until it is turned on, and the organization's tokens reach the
-ones turned on, all of them or the ones picked for each token. The tab and a token's
+ones turned on, all of them or those of the projects and tools picked for each token. The tab and a token's
 tools group them by what the app declares they do to its data: read-only, writes, or
 destructive, where a tool that declares nothing counts as destructive, as the protocol
 says. `src/features/app_mcp.rs` is the client, which takes answers in plain JSON

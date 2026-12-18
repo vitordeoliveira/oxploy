@@ -1,5 +1,5 @@
 //! What the tools that read and manage the organizations' MCP tokens share: how they
-//! describe a token, and how they find the tools an agent names.
+//! describe a token, and how they find the projects and the tools an agent names.
 
 use serde_json::{Value, json};
 use topcoat::context::Cx;
@@ -8,6 +8,7 @@ use super::apps::{split, tool_name};
 use super::moment;
 use crate::features::app_mcp::{self, Serving};
 use crate::features::mcp::{McpToken, Reach};
+use crate::features::project::Project;
 
 /// The tools turned on in `apps`, by the names agents call them, such as
 /// `porta-global__list_requests`.
@@ -17,23 +18,42 @@ pub fn turned_on(apps: &[Serving]) -> Vec<String> {
         .collect()
 }
 
+/// The organization's projects, `projects`, each with its id and its name, as agents
+/// pick them whole for a token.
+pub fn listed(projects: &[Project]) -> Value {
+    projects
+        .iter()
+        .map(|project| json!({ "id": project.id, "name": project.name }))
+        .collect()
+}
+
 /// An organization's token as the tools describe it: whether it reaches every tool
-/// turned on in `apps`, its organization's apps, or only the ones picked for it, and the
-/// tools it reaches now. Never its secret, which oxploy does not keep.
-pub fn described(token: &McpToken, reach: &Reach, apps: &[Serving]) -> Value {
+/// turned on in `apps`, its organization's apps, or only those of the projects and the
+/// tools picked for it, the projects of `projects`, its organization's, it reaches
+/// whole, and the tools it reaches now. Never its secret, which oxploy does not keep.
+pub fn described(token: &McpToken, reach: &Reach, apps: &[Serving], projects: &[Project]) -> Value {
     let tools: Vec<_> = apps
         .iter()
         .flat_map(|app| {
             reach
-                .reached(app.service.id, app.enabled.clone())
+                .reached(app.service.project_id, app.service.id, app.enabled.clone())
                 .into_iter()
                 .map(|tool| tool_name(&app.service.app_name, &tool))
         })
         .collect();
+    let whole: Vec<_> = match reach {
+        Reach::All => Vec::new(),
+        Reach::Picked(picks) => projects
+            .iter()
+            .filter(|project| picks.projects.contains(&project.id))
+            .map(|project| json!({ "id": project.id, "name": project.name }))
+            .collect(),
+    };
     json!({
         "id": token.id,
         "name": token.name,
         "reaches": if token.picks_tools() { "picked" } else { "all" },
+        "projects": whole,
         "tools": tools,
         "variable": token.variable(),
         "created_at": moment(token.created_at),
@@ -44,7 +64,30 @@ pub fn described(token: &McpToken, reach: &Reach, apps: &[Serving]) -> Value {
 /// [`described`], for a token of the organization `organization_id`.
 pub async fn describe(cx: &Cx, token: &McpToken, organization_id: u64) -> topcoat::Result<Value> {
     let apps = app_mcp::serving(cx, organization_id).await?;
-    Ok(described(token, &token.reach(cx).await?, &apps))
+    let projects = Project::in_organization(cx, organization_id).await?;
+    Ok(described(token, &token.reach(cx).await?, &apps, &projects))
+}
+
+/// The projects `ids` names, as a token picks them whole, each once. Each must be one of
+/// the organization's; the inner error says which one is not.
+pub async fn projects_named(
+    cx: &Cx,
+    organization_id: u64,
+    ids: &[u64],
+) -> topcoat::Result<Result<Vec<u64>, String>> {
+    let projects = Project::in_organization(cx, organization_id).await?;
+    let mut picked = Vec::new();
+    for id in ids {
+        if !projects.iter().any(|project| project.id == *id) {
+            return Ok(Err(format!(
+                "There is no project with the id {id} in this organization. list_mcp_tokens lists its projects."
+            )));
+        }
+        if !picked.contains(id) {
+            picked.push(*id);
+        }
+    }
+    Ok(Ok(picked))
 }
 
 /// The tools `names` names, such as `porta-global__list_requests`, each by its app's
@@ -85,7 +128,7 @@ mod tests {
     use super::super::apps::tests::app_with_tools;
     use super::super::{create_mcp_token, revoke_mcp_token, set_token_tools};
     use crate::db::{TestDb, db};
-    use crate::features::mcp::{McpToken, NewToken};
+    use crate::features::mcp::{McpToken, NewToken, Picks};
     use crate::features::organization::Organization;
 
     /// An organization named `name`.
@@ -105,6 +148,7 @@ mod tests {
             organization_id,
             name: name.to_owned(),
             all: false,
+            projects: Vec::new(),
             tools: tools.iter().map(|tool| (*tool).to_owned()).collect(),
             for_apps: false,
         }
@@ -159,7 +203,8 @@ mod tests {
         let cx = CxTestBuilder::new().app_context(test.db.clone()).build();
         let shop = organization(&cx, "Porta Global").await;
         let app = app_with_tools(&cx, shop.id, "Porta Global").await;
-        let bot = NewToken { name: "Telegram bot", picked: Some(&[]), ..NewToken::default() };
+        let none = Picks::default();
+        let bot = NewToken { name: "Telegram bot", picked: Some(&none), ..NewToken::default() };
         let (bot, _) = McpToken::issue(&cx, Some(shop.id), &bot).await.unwrap().unwrap();
         let server = NewToken { name: "Claude Local", manages: true, ..NewToken::default() };
         let (server, _) = McpToken::issue(&cx, None, &server).await.unwrap().unwrap();
@@ -173,6 +218,23 @@ mod tests {
         let changed = set_token_tools::call(&cx, set).await.unwrap().unwrap();
         assert_eq!(changed["token"]["reaches"], "all");
         assert_eq!(changed["token"]["tools"].as_array().unwrap().len(), 2);
+
+        // A project picked whole brings every tool turned on in its apps.
+        let set = json!({ "token_id": bot.id, "all": false, "projects": [app.project_id] });
+        let changed = set_token_tools::call(&cx, set).await.unwrap().unwrap();
+        assert_eq!(changed["token"]["reaches"], "picked");
+        assert_eq!(changed["token"]["projects"], json!([{ "id": app.project_id, "name": "Porta Global" }]));
+        assert_eq!(changed["token"]["tools"].as_array().unwrap().len(), 2);
+        // The tools picked one by one stay picked.
+        assert_eq!(bot.picked(&cx).await.unwrap().tools, [(app.id, "purge".to_owned())]);
+        let set = json!({ "token_id": bot.id, "all": false, "projects": [] });
+        let changed = set_token_tools::call(&cx, set).await.unwrap().unwrap();
+        assert_eq!(changed["token"]["tools"], json!([purge]));
+        // Not a project of another organization.
+        let elsewhere = organization(&cx, "Elsewhere").await;
+        let theirs = app_with_tools(&cx, elsewhere.id, "Theirs").await;
+        let set = json!({ "token_id": bot.id, "all": false, "projects": [theirs.project_id] });
+        assert!(set_token_tools::call(&cx, set).await.unwrap().is_err());
 
         // A server token is changed and revoked only in the panel.
         let set = json!({ "token_id": server.id, "all": true });
